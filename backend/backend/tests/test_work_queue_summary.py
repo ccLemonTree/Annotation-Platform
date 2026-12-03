@@ -39,3 +39,34 @@ async def test_pipeline_roots_group_children_before_pagination(client,auth_heade
     assert any(item['original_name'].startswith('original-') for item in detail['items'])
     child=await s.db.get(ProjectWorkJob,child_ids[0]);child_detail=await service.summary(s.db,child,True)
     assert child_detail['parent']['job_id']==str(root.id) and child_detail['parent']['original_name']=='original-0.jpg'
+
+
+
+@pytest.mark.asyncio
+async def test_terminal_summary_reuses_aggregates_and_invalidates_after_enqueue(work_env,monkeypatch):
+    from services import project_work as service,project_workflow
+
+    s=work_env
+    job=ProjectWorkJob(project_id=s.project.id,user_id=s.user.id,operation='crop',
+        model={'id':str(s.models[0].id),'revision':1},options={})
+    s.db.add(job)
+    await s.db.flush()
+    s.db.add(ProjectWorkItem(job_id=job.id,asset_id=None,content_hash='fixture',status='completed',
+        result={'filtered_count':2}))
+    await s.db.commit()
+
+    first=await service.summary(s.db,job)
+    first['counts'].clear()
+    aggregate=service._summaries
+    seen=[]
+    async def track(db,jobs):
+        seen.extend(row.id for row in jobs)
+        return await aggregate(db,jobs)
+    monkeypatch.setattr(service,'_summaries',track)
+    assert (await service.summary(s.db,job))['counts']=={'completed':1}
+    assert seen==[]
+    assert await project_workflow.enqueue(s.db,job,[])>0
+    await s.db.commit()
+    state=await service.summary(s.db,job)
+    assert state['counts']['pending']>0 and state['filtered_crop_count']==2
+    assert seen==[job.id]

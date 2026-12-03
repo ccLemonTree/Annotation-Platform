@@ -1,6 +1,7 @@
 """Bounded local staging, safe archive reads and durable per-image import checkpoints."""
 import asyncio,hashlib,io,json,logging,os,shutil,stat,tarfile,zipfile
 from datetime import datetime,timedelta
+from time import monotonic
 from pathlib import Path,PurePosixPath,PureWindowsPath
 from uuid import UUID
 from fastapi import HTTPException,UploadFile
@@ -213,84 +214,100 @@ async def process_one(sessions):
             iterator=yolo_import.import_items(path,job.filename,job.cursor,on_total=set_archive_total)
         else:iterator=import_items(path,job.filename,job.cursor,checked=archive_total is not None,
             on_total=set_archive_total,annotation_format=external_labels)
-        while True:
-            read=asyncio.create_task(asyncio.to_thread(next_item,iterator))
-            try:item=await asyncio.shield(read)
-            except asyncio.CancelledError:
-                await read
-                raise
-            if item is None:break
-            index,name,content,skip=item[:4]
+        exhausted=False
+        while not exhausted:
             async with sessions() as db:
                 current=await db.scalar(select(ImageUpload).where(ImageUpload.id==id).with_for_update())
                 if current is None or current.status!='processing' or current.attempt!=attempt:return True
                 external=current.user_id is None
                 if (external or job.project_id or current.result.get('project_association_complete')) and current.project_id is None:
                     raise ValueError('目标项目已删除')
-                result={**current.result,'errors':list(current.result.get('errors',[]))}
-                if archive_total is not None:result['archive_total']=archive_total
-                if skip:
-                    result[skip]+=1
-                    if len(item)>5 and len(result['errors'])<20:result['errors'].append(item[5][:500])
-                else:
-                    from api.asset_routes import read_upload
-                    from services.image_ingest import ResolutionFiltered
-                    from services.image_library import register_image,assign_collection
-                    filename=PurePosixPath(name).name
-                    image_kind=annotation_kinds.get(filename.lower(),current.image_kind)
-                    minimum=0 if external_labels=='json' and image_kind=='crops' else current.min_long_edge
-                    try:values=await read_upload(UploadFile(filename=filename,file=io.BytesIO(content)),minimum)
-                    except ResolutionFiltered:result['filtered']+=1
-                    except HTTPException:
-                        result['invalid']+=1
-                        if len(result['errors'])<20:result['errors'].append(name[:255]+'：图片格式、大小或内容无效')
-                    else:
-                        if current.project_id:
-                            from api.asset_routes import scoped_project
-                            from services.upload_follow import lock_follow_job
-                            actor=await db.get(User,current.user_id) if current.user_id is not None else None
-                            if current.user_id is not None:
-                                if not actor or not actor.is_active or actor.tenant_id!=current.tenant_id:
-                                    raise ValueError('上传用户已停用或租户变化')
-                                db.info['current_user']={'id':actor.id,'role':actor.role,'tenant_id':actor.tenant_id}
-                            project=await scoped_project(db,current.project_id,current.tenant_id)
-                            follow=None if external_labels else await lock_follow_job(db,current.project_id)
-                        image=await register_image(db,current.tenant_id,values,str(id))
-                        member=await db.get(ImageCollectionMember,(current.collection_id,image.id))
-                        result['duplicates' if member else 'imported']+=1
-                        group=await db.get(ImageCollection,current.collection_id)
-                        await assign_collection(db,current.tenant_id,[image.id],group.name)
-                        if current.annotation_format and not external:
-                            from services.yolo_import import save
-                            await save(db,current,image,item[4],result)
-                        if await db.get(ImageUploadItem,(id,image.id)) is None:
-                            if current.project_id:
-                                from services.image_library import attach_images
-                                from services.upload_follow import enqueue_uploads,find_streaming_follow_job
-                                try:
-                                    assets,created=await attach_images(db,current.project_id,current.tenant_id,[image.id],image_kind=image_kind)
-                                except HTTPException as exc:
-                                    if exc.status_code!=409:raise
-                                    result['project_conflicts']=result.get('project_conflicts',0)+1
-                                    if len(result['errors'])<20:result['errors'].append(name[:255]+'：'+str(exc.detail))
+                group=project=actor=follow=None
+                deadline=monotonic()+.5
+                for _ in range(8):
+                    # Keep successful items and their cursor together if reading the next item fails.
+                    read=asyncio.create_task(asyncio.to_thread(next_item,iterator))
+                    try:
+                        item=await asyncio.shield(read)
+                    except asyncio.CancelledError:
+                        await read
+                        raise
+                    except Exception:
+                        await db.commit()
+                        raise
+                    if item is None:
+                        exhausted=True
+                        break
+                    index,name,content,skip=item[:4]
+                    try:
+                        async with db.begin_nested():
+                            result={**current.result,'errors':list(current.result.get('errors',[]))}
+                            if archive_total is not None:result['archive_total']=archive_total
+                            if skip:
+                                result[skip]+=1
+                                if len(item)>5 and len(result['errors'])<20:result['errors'].append(item[5][:500])
+                            else:
+                                from api.asset_routes import read_upload
+                                from services.image_ingest import ResolutionFiltered
+                                from services.image_library import register_image,assign_collection
+                                filename=PurePosixPath(name).name
+                                image_kind=annotation_kinds.get(filename.lower(),current.image_kind)
+                                minimum=0 if external_labels=='json' and image_kind=='crops' else current.min_long_edge
+                                try:values=await read_upload(UploadFile(filename=filename,file=io.BytesIO(content)),minimum)
+                                except ResolutionFiltered:result['filtered']+=1
+                                except HTTPException:
+                                    result['invalid']+=1
+                                    if len(result['errors'])<20:result['errors'].append(name[:255]+'：图片格式、大小或内容无效')
                                 else:
-                                    if current.annotation_format and not external and project.task_type=='detection':
-                                        from services.yolo_import import copy_to_project
-                                        imported=await copy_to_project(db,assets,actor)
-                                        for key,value in imported.items():result['project_'+key]=result.get('project_'+key,0)+value
-                                    result['added_count']=result.get('added_count',0)+len(created)
-                                    result['project_duplicates']=result.get('project_duplicates',0)+int(not created)
-                                    if external_labels:
-                                        for asset in created:
-                                            asset.device_info={**(asset.device_info or {}),'archive_upload_id':str(id)}
-                                    else:
-                                        crop_entry_locked=follow is not None
-                                        if follow is None and created:follow=await find_streaming_follow_job(db,current.project_id)
-                                        queued,warning=await enqueue_uploads(db,follow,created,crop_entry_locked=crop_entry_locked)
-                                        result['queued_count']=result.get('queued_count',0)+queued
-                                        if warning:result['queue_warning']=warning
-                            db.add(ImageUploadItem(upload_id=id,image_id=image.id))
-                current.result=result;current.cursor=index+1;current.updated_at=datetime.utcnow()
+                                    if current.project_id and project is None:
+                                        from api.asset_routes import scoped_project
+                                        from services.upload_follow import lock_follow_job
+                                        actor=await db.get(User,current.user_id) if current.user_id is not None else None
+                                        if current.user_id is not None:
+                                            if not actor or not actor.is_active or actor.tenant_id!=current.tenant_id:
+                                                raise ValueError('上传用户已停用或租户变化')
+                                            db.info['current_user']={'id':actor.id,'role':actor.role,'tenant_id':actor.tenant_id}
+                                        project=await scoped_project(db,current.project_id,current.tenant_id)
+                                        follow=None if external_labels else await lock_follow_job(db,current.project_id)
+                                    image=await register_image(db,current.tenant_id,values,str(id))
+                                    member=await db.get(ImageCollectionMember,(current.collection_id,image.id))
+                                    result['duplicates' if member else 'imported']+=1
+                                    if group is None:group=await db.get(ImageCollection,current.collection_id)
+                                    await assign_collection(db,current.tenant_id,[image.id],group.name)
+                                    if current.annotation_format and not external:
+                                        from services.yolo_import import save
+                                        await save(db,current,image,item[4],result)
+                                    if await db.get(ImageUploadItem,(id,image.id)) is None:
+                                        if current.project_id:
+                                            from services.image_library import attach_images
+                                            from services.upload_follow import enqueue_uploads,find_streaming_follow_job
+                                            try:
+                                                assets,created=await attach_images(db,current.project_id,current.tenant_id,[image.id],image_kind=image_kind)
+                                            except HTTPException as exc:
+                                                if exc.status_code!=409:raise
+                                                result['project_conflicts']=result.get('project_conflicts',0)+1
+                                                if len(result['errors'])<20:result['errors'].append(name[:255]+'：'+str(exc.detail))
+                                            else:
+                                                if current.annotation_format and not external and project.task_type=='detection':
+                                                    from services.yolo_import import copy_to_project
+                                                    imported=await copy_to_project(db,assets,actor)
+                                                    for key,value in imported.items():result['project_'+key]=result.get('project_'+key,0)+value
+                                                result['added_count']=result.get('added_count',0)+len(created)
+                                                result['project_duplicates']=result.get('project_duplicates',0)+int(not created)
+                                                if external_labels:
+                                                    for asset in created:
+                                                        asset.device_info={**(asset.device_info or {}),'archive_upload_id':str(id)}
+                                                else:
+                                                    streaming=follow if follow is not None else await find_streaming_follow_job(db,current.project_id) if created else None
+                                                    queued,warning=await enqueue_uploads(db,streaming,created,crop_entry_locked=follow is not None)
+                                                    result['queued_count']=result.get('queued_count',0)+queued
+                                                    if warning:result['queue_warning']=warning
+                                        db.add(ImageUploadItem(upload_id=id,image_id=image.id))
+                            current.result=result;current.cursor=index+1;current.updated_at=datetime.utcnow()
+                    except Exception:
+                        await db.commit()
+                        raise
+                    if monotonic()>=deadline:break
                 await db.commit()
         async with sessions() as db:
             active=select(ImageUpload).where(ImageUpload.id==id,ImageUpload.status=='processing',ImageUpload.attempt==attempt)

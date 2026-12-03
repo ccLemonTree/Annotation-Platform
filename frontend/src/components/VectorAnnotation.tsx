@@ -1,3 +1,4 @@
+import {preloadImageBlob} from '../utils/imageBlobCache';
 import { useEffect,useRef,useState } from 'react';
 import { Link,useSearchParams } from 'react-router-dom';
 import { Alert,Button,Card,Checkbox,Col,DatePicker,Input,InputNumber,Modal,Radio,Row,Select,Space,Tag,Typography } from 'antd';
@@ -8,7 +9,7 @@ import { getImages,uploadImages,type LibraryImage } from '../api/images';
 import { getModelServices,isModelOffline,type ModelService } from '../api/modelServices';
 import type { Project } from '../api/projects';
 import { searchMatches,getMatchQueries,judgeMatch,getSmartSearchPlatforms,searchSmartMatches,type MatchQuery,type Judgment,type MatchHit,type SmartSearchReference } from '../api/projectWork';
-import AssetImage from './AssetImage';
+import AssetImage,{resolveAssetContentUrl} from './AssetImage';
 import DeleteCropButton from './DeleteCropButton';
 import DeleteSelectedImages from './DeleteSelectedImages';
 import useAnnotationShortcuts from './useAnnotationShortcuts';
@@ -67,6 +68,12 @@ export default function VectorAnnotation({project,mode}:{project:Project;mode:'t
   };
   const active=query?.hits.find(hit=>focused?.queryId===query.id&&focused.assetId===hit.asset_id)||query?.hits[0];
   const activeIndex=query&&active?query.hits.indexOf(active):-1;
+  useEffect(()=>{
+    for(const offset of [-1,1]){
+      const assetId=query?.hits[activeIndex+offset]?.asset_id;
+      if(assetId)preloadImageBlob(resolveAssetContentUrl({assetId}));
+    }
+  },[query,activeIndex]);
   const move=(offset:number)=>{
     if(!query||writing.current)return;const hit=query.hits[activeIndex+offset];if(!hit)return;
     setFocused({queryId:query.id,assetId:hit.asset_id});

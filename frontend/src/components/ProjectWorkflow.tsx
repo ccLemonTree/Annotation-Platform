@@ -1,3 +1,4 @@
+import {preloadRoute} from '../routePreload';
 import { Link, useSearchParams } from 'react-router-dom';
 import type { Project } from '../api/projects';
 import { useCurrentUser } from './currentUser';
@@ -22,7 +23,7 @@ export default function ProjectWorkflow({project,active}:{project:Project;active
         <Link to={admin?'/projects':'/annotations'}>{admin?'全部项目':'标注项目'}</Link></div>
     </div>
     <nav aria-label="项目导航">
-      {stages.map(item=><Link key={item.key} to={item.to} aria-current={(active==='annotate'?'review':active)===item.key?'page':undefined}>
+      {stages.map(item=><Link key={item.key} to={item.to} onMouseEnter={()=>preloadRoute(item.to)} onFocus={()=>preloadRoute(item.to)} aria-current={(active==='annotate'?'review':active)===item.key?'page':undefined}>
         {item.label}
       </Link>)}
     </nav>

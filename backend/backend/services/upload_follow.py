@@ -41,8 +41,7 @@ async def crop_accepts_originals(db, job):
 
 async def set_follow_uploads(db, job, enabled):
     if enabled:
-        project = await db.scalar(select(Project).where(Project.id == job.project_id)
-            .with_for_update().execution_options(populate_existing=True))
+        project = await db.get(Project,job.project_id)
         if project is None:
             raise HTTPException(404, '项目不存在')
         actor = await db.get(User, job.user_id)
@@ -70,15 +69,22 @@ async def set_follow_uploads(db, job, enabled):
                 ProjectWorkItem.result['attribute_job_id'].as_string() == str(job.id)).limit(1)):
                 raise HTTPException(400, '请在原图检测切图主批次开启接收新图')
             snapshots = [job.model, job.options.get('attribute_model')]
+        await validate_snapshots(db, project.tenant_id, snapshots, lock=False)
+        project = await db.scalar(select(Project).where(Project.id==job.project_id)
+            .with_for_update(key_share=True).execution_options(populate_existing=True))
+        if project is None:
+            raise HTTPException(404,'项目不存在')
         if not matching_config(job, project):
             raise HTTPException(409, '项目配置已修改，请创建新的预标注任务')
-        await validate_snapshots(db, project.tenant_id, snapshots, lock=False)
         for model in (AutomationJob, ProjectWorkJob):
             query = select(model.id).where(model.project_id == job.project_id, model.follow_uploads.is_(True))
             if isinstance(job, model):
                 query = query.where(model.id != job.id)
             if await db.scalar(query.limit(1)):
                 raise HTTPException(409, '已有任务在自动接收新图，请先关闭该任务的开关')
+    if isinstance(job,ProjectWorkJob):
+        from services.project_work import mark_summary_changed
+        mark_summary_changed(db,job.id)
     job.follow_uploads = enabled
     return {'follow_uploads': enabled}
 
@@ -168,8 +174,10 @@ async def enqueue_uploads(db, job, new_assets, *, crop_entry_locked=True):
         if eligible and job.status != 'running':
             job.status = 'pending'
     else:
+        from services.project_work import mark_summary_changed
         eligible = new_assets if job.operation in ('crop', 'index', 'quality') else [
             asset for asset in new_assets if asset.id not in latest]
+        if eligible:mark_summary_changed(db,job.id)
         quality_events = dict((await db.execute(select(AnnotationEvent.asset_id, func.count())
             .where(AnnotationEvent.asset_id.in_(ids)).group_by(AnnotationEvent.asset_id))).all()) if job.operation == 'quality' else {}
         for asset in eligible:

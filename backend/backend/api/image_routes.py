@@ -1,7 +1,7 @@
 """Independent image library, filtered browsing and project references."""
 from datetime import datetime,timezone,timedelta
 from uuid import UUID,uuid4
-from fastapi import APIRouter,Depends,File,Form,UploadFile,HTTPException,Response
+from fastapi import Request, APIRouter,Depends,File,Form,UploadFile,HTTPException,Response
 from sqlalchemy import select,func,delete,true,case,literal,or_
 from sqlalchemy.ext.asyncio import AsyncSession
 from api.deps import get_current_user,get_tenant_id,get_current_superuser
@@ -423,9 +423,9 @@ async def scoped_image(db,image_id,tenant_id,lock=False):
     return image
 
 @router.get('/{image_id}/content')
-async def get_image_content(image_id:UUID,preview:bool=False,tenant_id:int=Depends(get_tenant_id),
+async def get_image_content(image_id:UUID,request:Request,preview:bool=False,tenant_id:int=Depends(get_tenant_id),
     db:AsyncSession=Depends(get_db_session),user:User=Depends(get_current_user)):
-    response=await image_content(await scoped_image(db,image_id,tenant_id),preview=preview,max_edge=480)
+    response=await image_content(await scoped_image(db,image_id,tenant_id),preview=preview,max_edge=480,if_none_match=request.headers.get("if-none-match"))
     await db.rollback()
     return response
 

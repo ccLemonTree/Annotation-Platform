@@ -15,17 +15,22 @@ from config.settings import settings
 logger=logging.getLogger(__name__)
 _worker=None
 
-async def infer_scene_labels(content,config,client):
-    if not config.classification_enabled:raise ValueError('场景分类已关闭，请开启后重试')
+def scene_image_url(content):
     with Image.open(BytesIO(content)) as picture:
         picture=picture.convert('RGB');picture.thumbnail((1024,1024))
         output=BytesIO();picture.save(output,format='JPEG',quality=85)
+    return 'data:image/jpeg;base64,'+base64.b64encode(output.getvalue()).decode()
+
+
+async def infer_scene_labels(content,config,client):
+    if not config.classification_enabled:raise ValueError('场景分类已关闭，请开启后重试')
+    image_url=await asyncio.to_thread(scene_image_url,content)
     prompt=config.scene_prompt+'\n场景大类及具体场景：'+json.dumps([group.model_dump() for group in config.scene_groups],ensure_ascii=False)+'\n系统候选名称：'+json.dumps(config.scenes,ensure_ascii=False)+\
         '\n输出约束：只返回JSON对象 {"labels":["候选名称"]}；labels只能使用候选名称，没有匹配时为空数组。'
     headers={'Authorization':'Bearer '+settings.QWEN_API_KEY} if settings.QWEN_API_KEY else {}
     response=await client.post(config.base_url+'/chat/completions',headers=headers,json={
         'model':config.model,'messages':[{'role':'user','content':[{'type':'text','text':prompt},
-            {'type':'image_url','image_url':{'url':'data:image/jpeg;base64,'+base64.b64encode(output.getvalue()).decode()}}]}],
+            {'type':'image_url','image_url':{'url':image_url}}]}],
         'temperature':0,'max_tokens':512,'response_format':{'type':'json_object'},
         'chat_template_kwargs':{'enable_thinking':False}})
     response.raise_for_status()
@@ -52,7 +57,8 @@ async def classify_one(sessions,client):
     labels=None;error=None
     try:
         with await get_storage().get_file(path) as file:
-            labels=await infer_scene_labels(file.read(),config,client)
+            content=await asyncio.to_thread(file.read)
+        labels=await infer_scene_labels(content,config,client)
     except httpx.TimeoutException:error='场景分类超时，图片已保留，可重试'
     except httpx.HTTPError:error='模型服务请求失败，图片已保留，请检查服务后重试'
     except (OSError,ValueError,KeyError,TypeError,IndexError):error='模型结果无效或图片读取失败，图片已保留，可重试'

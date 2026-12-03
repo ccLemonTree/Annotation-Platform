@@ -1,3 +1,4 @@
+import {previewImageUrl} from '../api/modelPreview';
 import { lazy,Suspense,useEffect,useRef,useState } from 'react';
 import { Link,useSearchParams } from 'react-router-dom';
 import { Alert,Button,Card,Checkbox,Empty,Form,InputNumber,Pagination,Popconfirm,Progress,Select,Space,Spin,Tag,Tabs } from 'antd';
@@ -91,7 +92,7 @@ function DetectionModelPreviewPage({embeddedProject}:{embeddedProject?:Project})
   },[runId,imagePage,refresh]);
   const open=(id:string)=>{setParams(previous=>{const next=new URLSearchParams(previous);next.delete('page');if(id)next.set('run_id',id);else next.delete('run_id');return next;});};
   const changePage=(page:number)=>setParams(previous=>{const next=new URLSearchParams(previous);next.set('page',String(page));return next;});
-  const navigation=useImageNavigation({scope:runId,items:pageReady?detail?.items:undefined,page:imagePage,pageSize:20,total:detail?.total||0,onPage:changePage,enabled:!busy});
+  const navigation=useImageNavigation({scope:runId,items:pageReady?detail?.items:undefined,page:imagePage,pageSize:20,total:detail?.total||0,onPage:changePage,enabled:!busy,imageUrl:id=>previewImageUrl(runId,id)});
   const item=navigation.item||(shown?.runId===runId?shown.item:undefined);
   useEffect(()=>{if(navigation.item)setShown({runId,item:navigation.item});},[runId,navigation.item]);
   useEffect(()=>{

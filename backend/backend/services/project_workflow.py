@@ -84,14 +84,17 @@ async def dataset_scope(db, project, work_job_id, image_kind):
 
 async def enqueue(db, job, inputs, deduplicate=False):
     item_id = func.gen_random_uuid() if db.bind.dialect.name == 'postgresql' else func.lower(func.hex(func.randomblob(16)))
-    rows = select(item_id, literal(job.id, type_=Uuid), Asset.id, Asset.content_hash).where(
-        Asset.project_id == job.project_id, *inputs,
-    ).order_by(Asset.id)
+    from services.project_work import mark_summary_changed
+    rows = select(item_id, literal(job.id, type_=Uuid), Asset.id, Asset.content_hash,
+        literal(0),literal('pending'),literal(0)).where(Asset.project_id == job.project_id, *inputs)
     factory = (pg_insert if db.bind.dialect.name == 'postgresql' else sqlite_insert) if deduplicate else insert
-    statement = factory(ProjectWorkItem).from_select(['id', 'job_id', 'asset_id', 'content_hash'], rows)
+    statement = factory(ProjectWorkItem).from_select(
+        ['id','job_id','asset_id','content_hash','base_version','status','attempt'],rows)
     if deduplicate:
         statement = statement.on_conflict_do_nothing(index_elements=['job_id', 'asset_id'])
-    return (await db.execute(statement)).rowcount
+    count=(await db.execute(statement)).rowcount
+    if count:mark_summary_changed(db,job.id)
+    return count
 
 
 async def create(db, project, request, user_id):
@@ -261,9 +264,10 @@ async def delete_history(db, project, workflow_id):
 
 
 async def cancel_steps(db, steps):
-    from services.project_work import retrying_items
+    from services.project_work import retrying_items, mark_summary_changed
 
     for step in steps:
+        mark_summary_changed(db,step.id)
         step.follow_uploads = False
         step.options = {**step.options, 'workflow_cancelled': True}
     changed = await db.execute(

@@ -1,6 +1,6 @@
 """Asset CRUD and image uploads through the shared storage backend."""
+import asyncio
 import hashlib
-import warnings
 from io import BytesIO
 from pathlib import Path
 from urllib.parse import quote
@@ -10,11 +10,11 @@ from services.annotation_scope import eligible_assets,require_annotation_asset
 from services.project_access import project_condition
 from services.scene_categories import scene_result_status
 
-from fastapi import APIRouter, Depends, File, HTTPException, Query, UploadFile, status, Response
+from fastapi import APIRouter, Depends, File, HTTPException, Query, UploadFile, status, Response, Request
 from fastapi.responses import FileResponse, StreamingResponse
 from PIL import Image, UnidentifiedImageError
 from pydantic import StringConstraints
-from sqlalchemy import and_, select, update, func, case, cast, or_, DateTime, String, literal
+from sqlalchemy import and_, select, update, func, case, cast, or_, String
 from sqlalchemy.ext.asyncio import AsyncSession
 from starlette.background import BackgroundTask
 from starlette.concurrency import run_in_threadpool
@@ -69,14 +69,17 @@ async def validate_image_upload(file):
     content = await file.read(settings.MAX_UPLOAD_SIZE + 1)
     if len(content) > settings.MAX_UPLOAD_SIZE:
         raise HTTPException(status_code=413, detail="图片超过上传大小限制")
+    return await asyncio.to_thread(validate_image_bytes, name, content)
+
+def validate_image_bytes(name, content):
     try:
-        with warnings.catch_warnings():
-            warnings.simplefilter("error", Image.DecompressionBombWarning)
-            with Image.open(BytesIO(content)) as image:
-                width, height, image_format = image.width, image.height, image.format
-                image.verify()
-            with Image.open(BytesIO(content)) as image:
-                image.load()
+        with Image.open(BytesIO(content)) as image:
+            width, height, image_format = image.width, image.height, image.format
+            if Image.MAX_IMAGE_PIXELS is not None and width * height > Image.MAX_IMAGE_PIXELS:
+                raise Image.DecompressionBombError("Image exceeds the pixel limit")
+            image.verify()
+        with Image.open(BytesIO(content)) as image:
+            image.load()
         if image_format not in IMAGE_TYPES:
             raise ValueError("Unsupported image format")
     except (UnidentifiedImageError, OSError, ValueError, Image.DecompressionBombError, Image.DecompressionBombWarning):
@@ -292,8 +295,10 @@ async def asset_neighbors(asset_id: UUID, response:Response,label:str|None=Query
                           scene:str|None=Query(None,min_length=1,max_length=60),
                           review_status:Literal['pending','approved','rejected']|None=None,collection_id:UUID|None=None,work_job_id:UUID|None=None,tenant_id: int = Depends(get_tenant_id),
                           db: AsyncSession = Depends(get_db), current_user: User = Depends(get_current_user)):
-    asset = await scoped_asset(db, asset_id, tenant_id)
-    project=await scoped_project(db,asset.project_id,tenant_id)
+    row=(await db.execute(select(Asset,Project).join(Project).where(
+        Asset.id==asset_id,Project.tenant_id==tenant_id,project_condition(db)))).one_or_none()
+    if row is None:raise HTTPException(404,'资产不存在')
+    asset,project=row
     require_annotation_asset(project,asset)
     conditions=await asset_conditions(db,project,'annotation',image_kind,label=label,review_status=review_status,collection_id=collection_id,
         scene=scene,attributes=attributes,work_job_id=work_job_id,include_source_collections=True,annotation_kind=annotation_kind,ai_pending=ai_pending,crop_label=crop_label)
@@ -303,31 +308,23 @@ async def asset_neighbors(asset_id: UUID, response:Response,label:str|None=Query
     if review_status:response.headers['X-Annotation-Review-Filter']='1'
     if collection_id:response.headers['X-Asset-Collection-Filter']='1'
     if scene:response.headers['X-Asset-Scene-Filter']='1'
-    if asset.created_at is None:
-        anchor_created = select(Asset.created_at).where(Asset.id == asset.id).correlate(None).scalar_subquery()
-    else:
-        # Existing databases can use timestamptz even when the ORM column is timezone-naive.
-        anchor_created = literal(asset.created_at, type_=DateTime(timezone=asset.created_at.tzinfo is not None))
+    # Compare against the stored timestamp, including SQLite's legacy timestamp representation.
+    anchor_created = select(Asset.created_at).where(Asset.id == asset.id).correlate(None).scalar_subquery()
     ahead = or_(Asset.created_at > anchor_created, and_(Asset.created_at == anchor_created, Asset.id > asset.id))
     behind = or_(Asset.created_at < anchor_created, and_(Asset.created_at == anchor_created, Asset.id < asset.id))
-    is_matched = (await db.scalar(select(Asset.id).where(*conditions, Asset.id == asset.id).limit(1))) is not None
-    has_filter = bool(review_status or ai_pending or label or crop_label or collection_id or scene or attributes.attribute_key or work_job_id or image_kind != 'all')
-    if not is_matched:
-        if has_filter:
-            total = await db.scalar(select(func.count(Asset.id)).where(*conditions)) or 0
-            previous = await db.scalar(select(Asset.id).where(*conditions, ahead).order_by(Asset.created_at.asc(), Asset.id.asc()).limit(1)) if total else None
-            following = await db.scalar(select(Asset.id).where(*conditions, behind).order_by(*ASSET_ORDER).limit(1)) if total else None
-            return dict(position=0, total=total, previous_id=previous, next_id=following, matched=False)
-        raise HTTPException(404, '资产不存在')
-    total = await db.scalar(select(func.count(Asset.id)).where(*conditions)) or 0
-    previous = await db.scalar(select(Asset.id).where(*conditions, ahead).order_by(Asset.created_at.asc(), Asset.id.asc()).limit(1)) if total > 1 else None
-    following = await db.scalar(select(Asset.id).where(*conditions, behind).order_by(*ASSET_ORDER).limit(1)) if total > 1 else None
-    if previous is None:
-        position = 1
-    elif following is None:
-        position = total
-    else:
-        position = (await db.scalar(select(func.count(Asset.id)).where(*conditions, ahead)) or 0) + 1
+    order = select(Asset.id).where(*conditions)
+    total, preceding, matched, previous, following = (await db.execute(
+        select(func.count(Asset.id), func.count(Asset.id).filter(ahead),
+            func.count(Asset.id).filter(Asset.id==asset.id),
+            order.where(ahead).order_by(Asset.created_at.asc(),Asset.id.asc()).limit(1).correlate(None).scalar_subquery(),
+            order.where(behind).order_by(*ASSET_ORDER).limit(1).correlate(None).scalar_subquery()).where(*conditions)
+    )).one()
+    if not matched:
+        has_filter = bool(review_status or ai_pending or label or crop_label or collection_id or scene or attributes.attribute_key or work_job_id or image_kind != 'all')
+        if not has_filter:
+            raise HTTPException(404, '资产不存在')
+        return dict(position=0,total=total,previous_id=previous,next_id=following,matched=False)
+    position = preceding + 1
     include_matched = bool(review_status or ai_pending or crop_label or collection_id or scene or attributes.attribute_key or work_job_id or image_kind != 'all')
     return {**dict(position=position, total=total, previous_id=previous, next_id=following), **({'matched': True} if include_matched else {})}
 
@@ -367,17 +364,17 @@ async def asset_source(asset_id:UUID,tenant_id:int=Depends(get_tenant_id),db:Asy
 
 
 @router.get('/{asset_id}/source/content')
-async def asset_source_content(asset_id:UUID,preview:bool=False,tenant_id:int=Depends(get_tenant_id),db:AsyncSession=Depends(get_db),current_user:User=Depends(get_current_user)):
+async def asset_source_content(asset_id:UUID,request:Request,preview:bool=False,tenant_id:int=Depends(get_tenant_id),db:AsyncSession=Depends(get_db),current_user:User=Depends(get_current_user)):
     original,_=await original_source(db,await scoped_asset(db,asset_id,tenant_id),tenant_id)
-    response=await image_content(original,preview)
+    response=await image_content(original,preview,if_none_match=request.headers.get("if-none-match"))
     await db.rollback()
     return response
 
 
 @router.get("/{asset_id}/content")
-async def asset_content(asset_id: UUID, preview: bool = False, tenant_id: int = Depends(get_tenant_id),
+async def asset_content(asset_id: UUID, request: Request, preview: bool = False, tenant_id: int = Depends(get_tenant_id),
                         db: AsyncSession = Depends(get_db), current_user: User = Depends(get_current_user)):
-    response=await image_content(await scoped_asset(db, asset_id, tenant_id),preview)
+    response=await image_content(await scoped_asset(db, asset_id, tenant_id),preview,if_none_match=request.headers.get("if-none-match"))
     await db.rollback()
     return response
 
@@ -389,27 +386,57 @@ def image_preview(data, max_edge=1280):
         return output.getvalue()
 
 
-async def image_content(asset,preview=False,*,max_edge=1280):
-    storage = get_storage()
-    media_type = IMAGE_TYPES.get(asset.format, ("", "application/octet-stream"))[1]
+def local_image_path(storage, blob_path):
     try:
-        data = await storage.get_file(asset.blob_path)
-    except (FileNotFoundError, ValueError):
-        # Existing uploads may still use paths under the old, configured upload root.
-        legacy = Path(asset.blob_path).resolve()
-        if not (isinstance(storage, LocalStorage) and legacy.is_relative_to(Path(settings.UPLOAD_DIR).resolve()) and legacy.is_file()):
-            raise HTTPException(status_code=404, detail="图片文件不存在")
-        if not preview:return FileResponse(legacy, media_type=media_type)
-        data=legacy.open('rb')
+        path=storage.resolve_path(blob_path)
+        if path.is_file():return path
+    except ValueError:
+        pass
+    # Existing uploads may still use paths under the old, configured upload root.
+    legacy=Path(blob_path).resolve()
+    if legacy.is_relative_to(Path(settings.UPLOAD_DIR).resolve()) and legacy.is_file():
+        return legacy
+    raise HTTPException(404,"图片文件不存在")
+
+
+async def image_content(asset,preview=False,*,max_edge=1280,if_none_match=None):
+    digest=asset.content_hash
+    if len(digest)!=64 or any(char not in '0123456789abcdef' for char in digest):
+        digest=hashlib.sha256(digest.encode()).hexdigest()
+    etag=f'"{digest}-preview-{max_edge}"' if preview else f'"{digest}"'
+    headers={"ETag":etag,"Cache-Control":"private, max-age=86400, immutable","Vary":"Authorization"}
+    if if_none_match and any(tag.strip().removeprefix('W/') in (etag,'*') for tag in if_none_match.split(',')):
+        return Response(status_code=304,headers=headers)
+
+    storage=get_storage()
+    media_type=IMAGE_TYPES.get(asset.format, ("", "application/octet-stream"))[1]
+    cache_key=f'.previews/{digest[:2]}/{digest}_{max_edge}.jpg'
+    if isinstance(storage,LocalStorage):
+        if preview and await storage.file_exists(cache_key):
+            return FileResponse(storage.resolve_path(cache_key),media_type='image/jpeg',headers=headers)
+        path=await asyncio.to_thread(local_image_path,storage,asset.blob_path)
+        if not preview:
+            headers["Content-Disposition"]="inline; filename*=UTF-8''"+quote(asset.original_name,safe="")
+            return FileResponse(path,media_type=media_type,headers=headers)
+        data=path
+    else:
+        try:
+            data=await storage.get_file(asset.blob_path)
+        except (FileNotFoundError,ValueError) as exc:
+            raise HTTPException(404,"图片文件不存在") from exc
     if preview:
         try:
-            with data:
-                return Response(await run_in_threadpool(image_preview,data,max_edge),media_type='image/jpeg')
+            content=await asyncio.to_thread(image_preview,data,max_edge)
         except (OSError,ValueError,Image.DecompressionBombError) as exc:
             raise HTTPException(422,'图片预览生成失败，可加载原尺寸查看') from exc
-    return StreamingResponse(iter(lambda: data.read(65536), b""), media_type=media_type,
-                             headers={"Content-Disposition": "inline; filename*=UTF-8''" + quote(asset.original_name, safe="")},
-                             background=BackgroundTask(data.close))
+        finally:
+            if not isinstance(data,Path):data.close()
+        if isinstance(storage,LocalStorage):
+            await storage.save_file(BytesIO(content),cache_key)
+        return Response(content,media_type='image/jpeg',headers=headers)
+    headers["Content-Disposition"]="inline; filename*=UTF-8''"+quote(asset.original_name,safe="")
+    return StreamingResponse(iter(lambda: data.read(65536), b""),media_type=media_type,headers=headers,
+        background=BackgroundTask(data.close))
 
 @router.delete("/{asset_id}", status_code=status.HTTP_204_NO_CONTENT)
 async def delete_asset(asset_id: UUID, tenant_id: int = Depends(get_tenant_id),

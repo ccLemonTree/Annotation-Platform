@@ -75,8 +75,9 @@ export const deleteValidationRun = async (id: string): Promise<void> => {
 };
 export const getValidationItems = async (id: string, params: { page: number; page_size: number; error_type?: ValidationErrorType; label?: string } & Partial<ValidationView>, signal?: AbortSignal): Promise<PaginatedResponse<ValidationItem>> =>
   (await apiClient.get(`${root}/runs/${encodeURIComponent(id)}/items`, { params, signal })).data;
+export const validationImageUrl=(runId:string,itemId:string)=>`${root}/runs/${encodeURIComponent(runId)}/items/${encodeURIComponent(itemId)}/image`;
 export const getValidationImage = async (runId: string, itemId: string, signal?: AbortSignal): Promise<Blob> =>
-  (await apiClient.get(`${root}/runs/${encodeURIComponent(runId)}/items/${encodeURIComponent(itemId)}/image`, { responseType: 'blob', signal })).data;
+  (await apiClient.get(validationImageUrl(runId,itemId), { responseType: 'blob', signal })).data;
 export const getValidationReport = async (id: string, view?: ValidationView): Promise<Blob> =>
   (await apiClient.get(`${root}/runs/${encodeURIComponent(id)}/report`, { responseType: 'blob', params:view })).data;
 export function validationError(error: unknown, fallback: string): string {

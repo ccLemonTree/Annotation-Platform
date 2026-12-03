@@ -141,7 +141,7 @@ async def infer(config, content, width, height, prompt='', client=None):
         caption = data.get('caption')
     else:
         try:
-            multimodal = image_content(content, prompt or (config.chat_prompts.caption if config.protocol == 'openai_chat' else ''))
+            multimodal = await asyncio.to_thread(image_content, content, prompt or (config.chat_prompts.caption if config.protocol == 'openai_chat' else ''))
         except (OSError, ValueError, Image.DecompressionBombError):
             raise HTTPException(400, '图片无法解码，已保留原图')
         body = {'model': config.model_name, 'messages': [{'role': 'user', 'content': multimodal}]}

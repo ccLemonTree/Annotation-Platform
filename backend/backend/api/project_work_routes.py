@@ -210,6 +210,7 @@ async def list_jobs(page:int=Query(1,ge=1),roots_only:bool=False,crops_only:bool
         query=query.where(ProjectWorkJob.options['workflow_id'].as_string().is_(None))
     if roots_only:
         query=query.where(ProjectWorkJob.options['parent_job_id'].as_string().is_(None))
+    if roots_only and not crops_only:
         parent_item,parent_job=aliased(ProjectWorkItem),aliased(ProjectWorkJob)
         child_match = (
             parent_item.result['attribute_job_id'].as_string() == cast(ProjectWorkJob.id, String)
@@ -219,6 +220,7 @@ async def list_jobs(page:int=Query(1,ge=1),roots_only:bool=False,crops_only:bool
         parent=select(parent_item.id).join(parent_job,parent_job.id==parent_item.job_id).where(
             parent_job.project_id==project.id,
             parent_job.operation=='detect_attributes',
+            parent_item.result.is_not(None),
             child_match,
         )
         query=query.where(or_(ProjectWorkJob.operation!='attributes', ~parent.exists()))

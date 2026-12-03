@@ -23,6 +23,15 @@ async def test_annotation_image_preview_keeps_original_bytes(client,auth_headers
         assert picture.size==(1280,640)
     assert len(preview.content)<len(original)
     assert client.get(url,headers=auth_headers).content==original
+    etag=preview.headers['etag']
+    assert preview.headers['cache-control']=='private, max-age=86400, immutable'
+    storage=get_storage()
+    assert list((storage.base_path/'.previews').rglob('*_1280.jpg'))
+    await storage.delete_file(test_asset.blob_path)
+    assert client.get(url,headers=auth_headers,params={'preview':'true'}).content==preview.content
+    conditional=client.get(url,headers={**auth_headers,'If-None-Match':etag},params={'preview':'true'})
+    assert conditional.status_code==304 and not conditional.content
+    assert float(conditional.headers['x-process-time'])>=0
 
 
 @pytest.mark.asyncio

@@ -1,101 +1,71 @@
-"""
-性能监控中间件
-记录请求响应时间、状态码等指标
-"""
-import time
+"""Request timing and logging without buffering ASGI response bodies."""
 import logging
-from typing import Callable
-from fastapi import Request, Response
-from starlette.middleware.base import BaseHTTPMiddleware
-from starlette.types import ASGIApp
+from time import perf_counter
+
+from starlette.datastructures import MutableHeaders
+from starlette.types import ASGIApp, Receive, Scope, Send
 
 logger = logging.getLogger(__name__)
 
 
-class PerformanceMonitorMiddleware(BaseHTTPMiddleware):
-    """性能监控中间件"""
-
+class PerformanceMonitorMiddleware:
     def __init__(self, app: ASGIApp):
-        super().__init__(app)
-        self.slow_request_threshold = 1.0  # 1秒
+        self.app = app
+        self.slow_request_threshold = 1.0
 
-    async def dispatch(self, request: Request, call_next: Callable) -> Response:
-        """处理请求并记录性能指标"""
-        # 记录开始时间
-        start_time = time.time()
+    async def __call__(self, scope: Scope, receive: Receive, send: Send):
+        if scope["type"] != "http":
+            return await self.app(scope, receive, send)
 
-        # 处理请求
+        start = perf_counter()
+        method, path = scope["method"], scope["path"]
+
+        async def timed_send(message):
+            if message["type"] == "http.response.start":
+                elapsed = perf_counter() - start
+                MutableHeaders(scope=message)["X-Process-Time"] = str(round(elapsed, 3))
+                if elapsed > self.slow_request_threshold:
+                    logger.warning("Slow request: %s %s - Time: %.3fs - Status: %s", method, path, elapsed, message["status"])
+                logger.debug("%s %s - Status: %s - Time: %.3fs", method, path, message["status"], elapsed)
+            await send(message)
+
         try:
-            response = await call_next(request)
-        except Exception as e:
-            # 记录异常
-            process_time = time.time() - start_time
-            logger.error(
-                f"Request failed: {request.method} {request.url.path} - "
-                f"Error: {str(e)} - Time: {process_time:.3f}s"
-            )
+            await self.app(scope, receive, timed_send)
+        except Exception as error:
+            logger.error("Request failed: %s %s - Error: %s - Time: %.3fs", method, path, error, perf_counter() - start)
             raise
 
-        # 计算处理时间
-        process_time = time.time() - start_time
 
-        # 添加响应头
-        response.headers["X-Process-Time"] = str(round(process_time, 3))
+class RequestLoggingMiddleware:
+    def __init__(self, app: ASGIApp):
+        self.app = app
 
-        # 记录慢请求
-        if process_time > self.slow_request_threshold:
-            logger.warning(
-                f"Slow request: {request.method} {request.url.path} - "
-                f"Time: {process_time:.3f}s - Status: {response.status_code}"
-            )
+    async def __call__(self, scope: Scope, receive: Receive, send: Send):
+        if scope["type"] != "http":
+            return await self.app(scope, receive, send)
 
-        # 记录所有请求（DEBUG级别）
-        logger.debug(
-            f"{request.method} {request.url.path} - "
-            f"Status: {response.status_code} - "
-            f"Time: {process_time:.3f}s"
-        )
+        client = scope.get("client")
+        ip = client[0] if client else "unknown"
+        method, path = scope["method"], scope["path"]
+        logger.info("Request started: %s %s - Client: %s", method, path, ip)
 
-        return response
+        async def logged_send(message):
+            if message["type"] == "http.response.start":
+                logger.info("Request completed: %s %s - Status: %s - Client: %s", method, path, message["status"], ip)
+            await send(message)
 
-
-class RequestLoggingMiddleware(BaseHTTPMiddleware):
-    """请求日志中间件"""
-
-    async def dispatch(self, request: Request, call_next: Callable) -> Response:
-        """记录请求详情"""
-        # 获取客户端IP
-        client_ip = request.client.host if request.client else "unknown"
-
-        # 记录请求开始
-        logger.info(
-            f"Request started: {request.method} {request.url.path} - "
-            f"Client: {client_ip}"
-        )
-
-        # 处理请求
-        response = await call_next(request)
-
-        # 记录请求完成
-        logger.info(
-            f"Request completed: {request.method} {request.url.path} - "
-            f"Status: {response.status_code} - Client: {client_ip}"
-        )
-
-        return response
+        await self.app(scope, receive, logged_send)
 
 
-class ErrorHandlingMiddleware(BaseHTTPMiddleware):
-    """错误处理中间件"""
+class ErrorHandlingMiddleware:
+    def __init__(self, app: ASGIApp):
+        self.app = app
 
-    async def dispatch(self, request: Request, call_next: Callable) -> Response:
-        """捕获并记录所有未处理的异常"""
+    async def __call__(self, scope: Scope, receive: Receive, send: Send):
+        if scope["type"] != "http":
+            return await self.app(scope, receive, send)
         try:
-            response = await call_next(request)
-            return response
-        except Exception as e:
-            logger.exception(
-                f"Unhandled exception in {request.method} {request.url.path}: {str(e)}"
-            )
-            # 重新抛出异常，让FastAPI的异常处理器处理
+            await self.app(scope, receive, send)
+        except Exception as error:
+            logger.exception("Unhandled exception in %s %s: %s", scope["method"], scope["path"], error)
             raise

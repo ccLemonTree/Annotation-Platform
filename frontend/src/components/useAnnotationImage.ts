@@ -1,26 +1,15 @@
 import {useEffect,useState} from 'react';
-import apiClient from '../api/client';
+import {acquireImageBlob} from '../utils/imageBlobCache';
 
-function useImageBlob(url?:string,attempt=0){
-  const [result,setResult]=useState<{url:string;attempt:number;src?:string;error?:boolean}>();
+export function useImageBlob(url?:string,attempt=0){
+  const [result,setResult]=useState<{url:string;attempt:number;src?:string;error?:unknown}>();
   useEffect(()=>{
-    setResult(undefined);
     if(!url)return;
-    const controller=new AbortController();
-    let objectUrl:string|undefined;
-    async function load(requestUrl:string){
-      try{
-        const response=await apiClient.get(requestUrl,{responseType:'blob',signal:controller.signal,skipErrorToast:true});
-        if(controller.signal.aborted)return;
-        objectUrl=URL.createObjectURL(response.data);
-        const image=new Image();image.src=objectUrl;await image.decode();
-        if(!controller.signal.aborted)setResult({url:requestUrl,attempt,src:objectUrl});
-      }catch{
-        if(!controller.signal.aborted)setResult({url:requestUrl,attempt,error:true});
-      }
-    }
-    void load(url);
-    return()=>{controller.abort();if(objectUrl)URL.revokeObjectURL(objectUrl);};
+    let active=true;
+    const image=acquireImageBlob(url);
+    image.promise.then(src=>{if(active)setResult({url,attempt,src});})
+      .catch(error=>{if(active)setResult({url,attempt,error});});
+    return()=>{active=false;image.release();};
   },[url,attempt]);
   return result?.url===url&&result?.attempt===attempt?result:undefined;
 }
@@ -33,6 +22,6 @@ export default function useAnnotationImage(url?:string){
   const loadFull=()=>{
     if(url&&(!requested||full?.error))setRequest({url,attempt:(request?.attempt??0)+1});
   };
-  return {src:full?.src||preview?.src,previewError:preview?.error,fullError:full?.error,
+  return {src:full?.src||preview?.src,previewError:!!preview?.error,fullError:!!full?.error,
     fullLoading:requested&&!full,loadFull};
 }

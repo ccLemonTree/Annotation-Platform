@@ -1,5 +1,5 @@
 """Versioned manual examples shared by detection and attribute preannotation."""
-import hashlib,json
+import asyncio,hashlib,json
 from copy import deepcopy
 from io import BytesIO
 from uuid import UUID
@@ -49,11 +49,16 @@ async def validate_example(db,project,snapshot):
 
 
 async def read_example_content(asset):
-    with await get_storage().get_file(asset.blob_path) as stream:content=stream.read(settings.MAX_UPLOAD_SIZE+1)
-    if len(content)>settings.MAX_UPLOAD_SIZE or hashlib.sha256(content).hexdigest()!=asset.content_hash:
+    with await get_storage().get_file(asset.blob_path) as stream:
+        return await asyncio.to_thread(_read_example,stream,asset.content_hash,asset.width,asset.height)
+
+
+def _read_example(stream,digest,width,height):
+    content=stream.read(settings.MAX_UPLOAD_SIZE+1)
+    if len(content)>settings.MAX_UPLOAD_SIZE or hashlib.sha256(content).hexdigest()!=digest:
         raise HTTPException(409,'正确范例图片内容已变化或超过大小限制')
     with Image.open(BytesIO(content)) as picture:
-        if picture.size!=(asset.width,asset.height):raise HTTPException(409,'正确范例图片尺寸已变化')
+        if picture.size!=(width,height):raise HTTPException(409,'正确范例图片尺寸已变化')
     return content
 
 

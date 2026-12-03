@@ -2,17 +2,16 @@ import { useCallback,useEffect,useRef,useState } from 'react';
 import { Alert,AutoComplete,Button,Checkbox,Input,InputNumber,Modal,Progress,Radio,Select,Space,Spin,Table,Tag } from 'antd';
 import { isAxiosError } from 'axios';
 import { Link } from 'react-router-dom';
-import type { ImageCollection,ImageIngestConfig } from '../api/images';
-import { getImageIngestSettings } from '../api/images';
+import type { ImageCollection } from '../api/images';
 import { getUploadConfig,getUploadBatches,getUploadImages,listUploads,deleteUpload,markUploadBatchFailure,saveUploadBatch,uploadResumable } from '../api/imageUploads';
 import {associateImages} from '../api/images';
-import type { ArchiveImportProgress,UploadBatch,UploadConfig,UploadImageKind,UploadJob,UploadResult } from '../api/imageUploads';
+import type { ArchiveImportProgress,UploadImportProgress,UploadBatch,UploadConfig,UploadImageKind,UploadJob,UploadResult } from '../api/imageUploads';
 import {sha256} from '../utils/sha256';
 import ImageIngestSettings from './ImageIngestSettings';
 import ProjectYoloLabelUpload from './ProjectYoloLabelUpload';
 import ProjectDescriptionUpload from './ProjectDescriptionUpload';
 
-type Row={file:File;key:string;transferred:number;prepared?:number;preparing?:boolean;done?:boolean;active?:boolean;failed?:boolean;result?:UploadResult};
+type Row={file:File;key:string;transferred:number;prepared?:number;preparing?:boolean;done?:boolean;active?:boolean;failed?:boolean;ingest?:UploadImportProgress;associating?:boolean;result?:UploadResult};
 const archiveExtensions=['.zip','.tar','.tar.gz','.tgz'];
 const imageExtensions=['.jpg','.jpeg','.png','.bmp','.webp'];
 const parallelFiles=16;
@@ -35,8 +34,7 @@ export default function ImageUploadDialog({open,initialName,collections,onClose,
 }){
   const [name,setName]=useState(initialName),[minimum,setMinimum]=useState<number>();
   const [imageKind,setImageKind]=useState<UploadImageKind>('originals');
-  const [config,setConfig]=useState<UploadConfig>(),[defaults,setDefaults]=useState<ImageIngestConfig>();
-  const [savedPolicy,setSavedPolicy]=useState<{name:string;config:ImageIngestConfig}>();
+  const [config,setConfig]=useState<UploadConfig>();
   const [rows,setRows]=useState<Row[]>([]),[records,setRecords]=useState<UploadJob[]>([]);
   const [historyError,setHistoryError]=useState(false),[historyOpen,setHistoryOpen]=useState(false);
   const [batches,setBatches]=useState<UploadBatch[]>([]),[summaryError,setSummaryError]=useState(false);
@@ -68,8 +66,8 @@ export default function ImageUploadDialog({open,initialName,collections,onClose,
   useEffect(()=>{
     if(!open)return;
     let active=true;
-    Promise.all([getUploadConfig(),getImageIngestSettings()]).then(([config,defaults])=>{
-      if(active){setConfig(config);setDefaults(defaults);}
+    getUploadConfig().then(config=>{
+      if(active)setConfig(config);
     }).catch(()=>{if(active)setError('上传配置或续传记录读取失败，请关闭后重试');});
     return ()=>{active=false;};
   },[open]);
@@ -134,25 +132,29 @@ export default function ImageUploadDialog({open,initialName,collections,onClose,
           if(!row.done)update(index,{done:true,failed:false,transferred:row.file.size});
           continue;
         }
-        update(index,{active:true,failed:false,preparing:true,prepared:0});
+        update(index,{active:true,failed:false,preparing:true,prepared:0,ingest:undefined,associating:false});
         try{
           const result=await uploadResumable(row.file,collection,minimum,config,controller.signal,
             (bytes,phase)=>{
               if(!controller.signal.aborted)update(index,phase==='preparing'?{prepared:bytes}:{preparing:false,transferred:bytes});
             },annotated?{annotation_format:'yolo',trust_annotations:trust}:undefined,projectId,projectId?imageKind:undefined,
-            {batch_id:savedBatchId,file_key:fileKeys[index]});
-          const imported=projectId&&!result.result.project_association_complete?await attachUpload(result,controller.signal):result.result;
-          update(index,{done:true,active:false,transferred:row.file.size,result:imported});
+            {batch_id:savedBatchId,file_key:fileKeys[index]},ingest=>{
+              if(!controller.signal.aborted)update(index,{ingest});
+            });
+          const needsAssociation=!!projectId&&!result.result.project_association_complete;
+          if(needsAssociation)update(index,{associating:true});
+          const imported=needsAssociation?await attachUpload(result,controller.signal):result.result;
+          update(index,{done:true,active:false,associating:false,transferred:row.file.size,result:imported});
           if(Date.now()-lastRefresh>=2500){
             lastRefresh=Date.now();
             await refreshImages();
           }
         }catch(error){
-          if(controller.signal.aborted){update(index,{active:false});return;}
+          if(controller.signal.aborted){update(index,{active:false,associating:false});return;}
           const body=isAxiosError(error)?error.response?.data:undefined;
           const summary=typeof body?.detail==='string'?body.detail:body?.message||(error instanceof Error?error.message:'上传中断，可继续上传');
           firstFailure ||= `${row.file.webkitRelativePath||row.file.name}：${summary}`;
-          update(index,{active:false,failed:true});
+          update(index,{active:false,associating:false,failed:true});
           try{await markUploadBatchFailure(savedBatchId,fileKeys[index],controller.signal);}catch{/* A later resume can sync the receipt. */}
         }
       }
@@ -186,13 +188,24 @@ export default function ImageUploadDialog({open,initialName,collections,onClose,
     (job.result.queued_count?`；${job.result.queued_count} 张已加入自动处理`:'')+
     (job.result.queue_warning?`；${job.result.queue_warning}`:'');
   const selectedCollection=collections.find(group=>group.name===name.trim());
-  const policy=savedPolicy?.name===name.trim()?savedPolicy.config:selectedCollection
-    ?selectedCollection.ingest_config||defaults:defaults&&{...defaults,classification_enabled:false};
-  let completed=0,active=0,failed=0,imported=0,duplicates=0,filtered=0,invalid=0,added=0,queued=0,annotatedCount=0;
+  let completed=0,processing=0,waiting=0,partial=0,failed=0,imported=0,duplicates=0,filtered=0,invalid=0,added=0,queued=0,annotatedCount=0;
   let totalBytes=0,preparedBytes=0,transferredBytes=0,preparing=false;
+  let activeArchives=0,archiveProcessed=0,archiveTotal:number|null=0;
   let queueWarning='',importWarning='';
   for(const row of rows){
-    if(row.done)completed++;if(row.active)active++;if(row.failed)failed++;
+    if(row.done)completed++;
+    else if(row.failed)failed++;
+    else if(row.associating||row.ingest?.status==='processing')processing++;
+    else waiting++;
+    const ingest=row.ingest;
+    if(!row.done&&ingest?.archiveTotal)
+      partial+=Math.min(ingest.cursor/ingest.archiveTotal,1);
+    if(!row.done&&!row.failed&&ingest&&(ingest.archiveTotal!=null||ingest.cursor>0||
+      archiveExtensions.some(ext=>row.file.name.toLowerCase().endsWith(ext)))){
+      activeArchives++;
+      archiveProcessed+=ingest.cursor;
+      archiveTotal=archiveTotal!==null&&ingest.archiveTotal!=null?archiveTotal+ingest.archiveTotal:null;
+    }
     totalBytes+=row.file.size;
     preparedBytes+=row.done?row.file.size:row.prepared??0;
     transferredBytes+=row.transferred;
@@ -215,7 +228,6 @@ export default function ImageUploadDialog({open,initialName,collections,onClose,
     styles={{body:{maxHeight:'calc(100dvh - 200px)',overflowY:'auto',paddingRight:8}}} onCancel={onClose}
     footer={<Space wrap><Button onClick={onClose}>关闭</Button>
       {busy?<Button onClick={()=>abort.current?.abort()}>暂停上传</Button>:<Button type="primary" onClick={start} disabled={!config||completed===rows.length}>{failed?'重试失败 / 继续上传':'开始 / 继续上传'}</Button>}</Space>}>
-    <p className="workspace-help">选择图片、文件夹或ZIP/TAR（含.tar.gz/.tgz），子目录图片加入同一目标图片集。关闭窗口会继续上传当前队列，暂停请点击“暂停上传”；离开当前页面、刷新或断网后重选相同文件，只补传缺失分片。</p>
     <Space wrap style={{marginBottom:8}}>
       <Button type="link" style={{paddingInline:0}} onClick={()=>{setHistoryOpen(!historyOpen);if(!historyOpen)history.current?.scrollIntoView({block:'start'});}}>
         {historyOpen?'收起旧记录':'续传与旧记录'}</Button>
@@ -235,22 +247,20 @@ export default function ImageUploadDialog({open,initialName,collections,onClose,
             {batchId===visibleBatch.id?'已选择此批续传':'选择此批续传'}</Button>}
           {batchId&&!rows.length&&<Button size="small" disabled={busy} onClick={()=>setBatchId(undefined)}>改为新建批次</Button>}
         </Space>
-        {!localBatch&&<>
+        {!localBatch&&!rows.length&&<>
           {visibleBatch.archive_progress?<ArchiveProgress progress={visibleBatch.archive_progress}/>:
             <Progress aria-label="批次入库进度" percent={completionPercent(visibleBatch.completed,visibleBatch.total)}
               size="small" status={visibleBatch.failed?'exception':undefined}/>}
           <p className="workspace-help" role="status">总数 {visibleBatch.total} · 已完成 {visibleBatch.completed} · 失败 {visibleBatch.failed} · 剩余 {visibleBatch.remaining}</p>
         </>}
-        {batchId===visibleBatch.id&&!rows.length&&!visibleBatch.archive_progress&&<p className="workspace-help">继续上传此批次时，重新选择原来的 {visibleBatch.total} 个文件。</p>}
       </>}
     </section>
-    {projectId&&<Alert type="info" title={`完成后仅将本次上传批次的实际图片关联到“${projectName}”，同集旧图不会整集加入。`} description="重复图片共用原图；带入标注时只保留当前项目标签匹配的内容，全部不匹配则保持未标注。关联失败可继续上传重试或从已完成记录添加，目标已有标注不覆盖。" style={{marginBottom:12}}/>}
     {error&&!failed&&<Alert type="error" title={error} showIcon style={{marginBottom:12}}/>}
     {notice&&<Alert type="info" title={notice} showIcon style={{marginBottom:12}}/>}
     {projectId&&<div style={{marginBottom:12}}><Space wrap><span>本次上传类型</span><Radio.Group aria-label="本次上传类型" value={imageKind} disabled={busy}
       options={[{value:'originals',label:'原图'},{value:'crops',label:'裁剪图'}]}
       onChange={event=>{setImageKind(event.target.value);resetRows();}}/></Space>
-      {imageKind==='crops'&&<p className="workspace-help">按裁剪图入库，可直接标注。上传文件没有原图关联时，仅显示裁剪图。</p>}</div>}
+    </div>}
     <Space wrap>
       <Checkbox checked={annotated} disabled={busy||!!projectId&&taskType!=='detection'} onChange={event=>{setAnnotated(event.target.checked);setBatchId(undefined);setRows([]);setError('');setNotice('');}}>同时导入 YOLO 标注（ZIP/TAR）</Checkbox>
       {projectId&&taskType==='detection'&&<ProjectYoloLabelUpload key={projectId} projectId={projectId} disabled={busy} onImported={()=>void onImported(name.trim())}/>}
@@ -258,9 +268,7 @@ export default function ImageUploadDialog({open,initialName,collections,onClose,
       {projectId&&taskType==='caption'&&<ProjectDescriptionUpload key={`descriptions-${projectId}`} projectId={projectId} disabled={busy} reviewedDescriptions onImported={()=>void onImported(name.trim())}/>}
     </Space>
     {annotated&&<Space orientation="vertical" style={{width:'100%',margin:'12px 0'}}>
-      <Alert type="info" showIcon title={projectId?'标注入库后关联当前检测项目':'标注保存在图片库，不绑定项目'} description="支持 ZIP、TAR、TAR.GZ 和 TGZ。包内可用 images/ 和 labels/，或平铺同名图片和 TXT。类别表可选，未提供时保留 YOLO 编号，导入为待审核，可在标注页按批次设置类别。空 TXT 表示负样本，缺失 TXT 的图片会报错。"/>
       <Checkbox checked={trust} disabled={busy||!admin} onChange={event=>{setTrust(event.target.checked);resetRows();}}>信任已有标注，直接用于训练/验证（管理员）</Checkbox>
-      <span className="workspace-help">{trust?'完整兼容的标注带入后直接可用；类别过滤或目标包含新类别时仍待审核，并保留管理员导入确认。':'带入项目后保持待审核，通过审核后可用于训练/验证。'} 验证数据仍需与训练数据独立。</span>
     </Space>}
     <label htmlFor="upload-collection">目标图片集</label>
     <AutoComplete value={name} onChange={value=>{if(value!==name){setName(value);setMinimum(undefined);resetRows();}}} disabled={busy}
@@ -268,14 +276,13 @@ export default function ImageUploadDialog({open,initialName,collections,onClose,
       <Input id="upload-collection" aria-label="上传图片集名称" maxLength={200}/>
     </AutoComplete>
     <Space wrap style={{marginBottom:12}}>
-      <span>图片集规则：长边 ≥ {policy?.min_long_edge??'读取中'} 像素；场景分类{policy?policy.classification_enabled?'开启':'关闭':'读取中'}。</span>
       {admin&&<ImageIngestSettings key={name.trim()} collectionId={selectedCollection?.id} collectionName={name.trim()}
-        createNamed disabled={busy||!name.trim()} onSaved={config=>setSavedPolicy({name:name.trim(),config})}/>}
+        createNamed disabled={busy||!name.trim()}/>}
     </Space>
-    <Space wrap style={{marginBottom:16}}><span>{projectId&&imageKind==='crops'?'本次裁剪图长边阈值':'本次覆盖阈值（留空按图片集）'}</span>
+    <Space wrap style={{marginBottom:16}}><span>{projectId&&imageKind==='crops'?'本次裁剪图长边阈值':'本次上传长边阈值'}</span>
       <InputNumber aria-label="本次上传长边阈值" placeholder={projectId&&imageKind==='crops'?'默认不限制':'按图片集规则'} min={0} max={32768} precision={0} value={minimum} disabled={busy}
         onChange={value=>{if((value??undefined)!==minimum){setMinimum(value??undefined);resetRows();}}}/>
-      <span>任一边 ≥，0关闭过滤</span></Space>
+    </Space>
     <input type="file" multiple hidden ref={picker} accept={uploadExtensions.join(',')} aria-label="上传图片或压缩包"
       onChange={event=>{add(Array.from(event.target.files||[]));event.target.value='';}}/>
     <input type="file" multiple hidden ref={element=>{folder.current=element;element?.setAttribute('webkitdirectory','');}} aria-label="上传图片文件夹"
@@ -284,7 +291,7 @@ export default function ImageUploadDialog({open,initialName,collections,onClose,
       {!annotated&&<Button disabled={busy} onClick={()=>folder.current?.click()}>选择文件夹</Button>}
       <Button disabled={busy} onClick={()=>{setRows([]);setBatchId(undefined);setNotice('');}}>清空所选</Button><span>已选择 {rows.length} 个文件</span></Space>
     <div onDragOver={event=>event.preventDefault()} onDrop={event=>{event.preventDefault();if(!busy)add(Array.from(event.dataTransfer.files));}}
-      style={{padding:12,border:'1px dashed var(--ui-border)',borderRadius:8,marginBottom:12}}>也可拖入图片或压缩包；文件夹请使用“选择文件夹”按钮。</div>
+      style={{padding:12,border:'1px dashed var(--ui-border)',borderRadius:8,marginBottom:12}}>拖拽图片或压缩包到此处</div>
     {!!rows.length&&<section aria-label="本批上传进度">
       {busy&&preparing&&<div>
         <strong>正在校验文件</strong>
@@ -295,11 +302,11 @@ export default function ImageUploadDialog({open,initialName,collections,onClose,
         <Progress aria-label="文件传输进度" percent={completionPercent(transferredBytes,totalBytes)}/>
       </div>}
       <strong>本批入库进度</strong>
-      {savedBatch?.archive_progress&&completed<rows.length?<ArchiveProgress progress={savedBatch.archive_progress}/>:
-        <Progress aria-label="本批入库进度" percent={completionPercent(progressCompleted,rows.length)}
-          status={progressFailed?'exception':busy?'active':undefined}/>}
-      <p className="workspace-help" role="status">已完成 {progressCompleted} / {rows.length} 个文件 · {savedProgress?
-        `剩余 ${savedProgress.remaining}`:`处理中 ${active} · 待处理 ${rows.length-completed-active-failed}`} · 失败 {progressFailed}</p>
+      <Progress aria-label="本批入库进度" percent={completionPercent(Math.min(rows.length,progressCompleted+partial),rows.length)}
+        status={progressFailed?'exception':busy?'active':undefined}/>
+      <p className="workspace-help" role="status">已完成 {progressCompleted} / {rows.length} 个文件 · 处理中 {processing} · 待处理 {Math.max(0,waiting-(progressCompleted-completed))} · 失败 {progressFailed}
+        {activeArchives>0&&` · 包内已处理 ${archiveProcessed}${archiveTotal===null?'':` / ${archiveTotal}`} 项`}
+      </p>
       {!!completed&&<p className="workspace-help">
         {projectId?`项目新增 ${added} 张 · 已入工作流 ${queued} 张`:`图片库新增 ${imported} 张`} · 重复 {duplicates} 张 · 尺寸过滤 {filtered} 张 · 无效 {invalid} 张
         {annotated?` · 导入标注 ${annotatedCount} 张`:''}
@@ -309,11 +316,9 @@ export default function ImageUploadDialog({open,initialName,collections,onClose,
       {!busy&&completed>0&&!imported&&!duplicates&&<Alert type="warning" showIcon title="本批未入库图片"
         description="请查看本批的尺寸过滤和无效数量。若因尺寸不足被过滤，可将本次长边阈值设为 0 后重新上传。"/>}
     </section>}
-    <p className="workspace-help">{config&&`每片 ${config.chunk_size/1024**2} MiB；单图上限 ${config.max_image_size/1024**2} MiB，单包上限 ${config.max_file_size/1024**3} GiB；单包最多 ${config.max_entries} 项（含图片、标注和目录），展开上限 ${config.max_expanded_size/1024**3} GiB；未完成传输保留 ${config.retention_days} 天。`} 上传完成后后台入库，关闭窗口不影响入库；同图只保留一张并复用场景。</p>
     <section ref={history} aria-label={projectId?'当前项目上传记录':'图片库上传记录'}>
     {historyOpen&&<>
     <Space style={{marginBottom:8}}><strong>{projectId?'当前项目上传记录':'最近上传与续传记录'}</strong><Button size="small" onClick={refresh}>刷新记录</Button></Space>
-    <p className="workspace-help">此处显示服务器收到的最近 20 条记录。还未提交到服务器的文件仅在选中文件的电脑上显示。</p>
     {historyError&&<Alert type="error" showIcon title="上传记录读取失败，请刷新记录"/>}
     <Table rowKey="id" size="small" dataSource={records} pagination={{pageSize:5}} scroll={{x:710}}
       locale={{emptyText:historyError?'读取失败':projectId?'暂无按项目保存的上传记录。旧记录可从图片库查看，重选原文件继续上传后会归入当前项目。':'暂无上传记录'}}
@@ -322,11 +327,10 @@ export default function ImageUploadDialog({open,initialName,collections,onClose,
         {title:'传输进度',width:132,render:(_,job:UploadJob)=><Progress percent={Math.round(job.uploaded_bytes/job.size*100)} size="small"/>},
         {title:'入库结果',render:(_,job:UploadJob)=><>
           <div>入库 {job.result.imported} 张；已存在 {job.result.duplicates} 张；尺寸过滤 {job.result.filtered} 张；无效 {job.result.invalid} 张；忽略 {job.result.ignored} 项</div>
-          <div className="workspace-help">本次规则：{job.min_long_edge===0?'不过滤尺寸':`长边 ≥ ${job.min_long_edge} 像素`}</div>
           {job.annotation_format&&<div>标注 {job.result.annotated||0}；已有相同标注 {job.result.annotation_skipped||0}；冲突 {job.result.conflicts||0}</div>}
           {job.result.added_count!==undefined&&<div>{projectResult(job).slice(1)}</div>}
           {job.result.errors.map((text,index)=><div key={index}>{text}</div>)}
-          <div>{job.error||(['pending','processing'].includes(job.status)?'后台会继续处理':job.status==='completed'?'文件已处理完成':'重新选择相同文件即可继续')}</div>
+          {job.error&&<div>{job.error}</div>}
         </>},
         {title:'操作',render:(_,job:UploadJob)=>job.can_manage===false?'仅查看':<Space orientation="vertical">
           {job.status==='completed'&&projectId&&!job.result.project_association_complete&&<Button size="small" disabled={busy} onClick={async()=>{setBusy(true);setError('');try{setNotice(projectResult({...job,result:await attachUpload(job)}).slice(1));await onImported(name.trim());}catch(error){setError(error instanceof Error?error.message:'关联项目失败，可重试');}finally{setBusy(false);}}}>添加到当前项目</Button>}

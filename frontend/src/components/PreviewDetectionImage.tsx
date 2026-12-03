@@ -1,21 +1,17 @@
-import { useEffect,useState } from 'react';
+import {useImageBlob} from './useAnnotationImage';
+import { useState } from 'react';
 import { Alert,Button,Spin,Table } from 'antd';
-import { getPreviewImage } from '../api/modelPreview';
+import { previewImageUrl } from '../api/modelPreview';
 import type { ValidationItem } from '../api/validation';
 import DetectionBoxOverlay from './DetectionBoxOverlay';
 
 export default function PreviewDetectionImage({runId,item,showBoxes,hasConfidence=true}:{runId:string;item:ValidationItem;showBoxes:boolean;hasConfidence?:boolean}){
-  const [url,setUrl]=useState(''),[error,setError]=useState(''),[revision,setRevision]=useState(0);
-  useEffect(()=>{
-    const controller=new AbortController();let objectUrl='';
-    getPreviewImage(runId,item.id,controller.signal).then(blob=>{
-      if(controller.signal.aborted)return;objectUrl=URL.createObjectURL(blob);setUrl(objectUrl);
-    }).catch(()=>{if(!controller.signal.aborted)setError('预览图片读取失败，请重试');});
-    return()=>{controller.abort();if(objectUrl)URL.revokeObjectURL(objectUrl);};
-  },[runId,item.id,revision]);
+  const [imageError,setImageError]=useState(''),[revision,setRevision]=useState(0);
+  const image=useImageBlob(previewImageUrl(runId,item.id),revision);
+  const url=image?.src,error=imageError||(image?.error?'预览图片读取失败，请重试':'');
   return <>
     <div className="model-preview-image" style={{aspectRatio:`${item.width} / ${item.height}`}}>
-    {error?<Alert type="error" title={error} action={<Button onClick={()=>{setError('');setUrl('');setRevision(n=>n+1);}}>重试图片</Button>}/>:url?
+    {error?<Alert type="error" title={error} action={<Button onClick={()=>{setImageError('');setRevision(n=>n+1);}}>重试图片</Button>}/>:url?
       <DetectionBoxOverlay
         src={url}
         width={item.width}
@@ -24,7 +20,7 @@ export default function PreviewDetectionImage({runId,item,showBoxes,hasConfidenc
         showScore={hasConfidence}
         alt={item.original_name}
         svgLabel="模型检测结果叠框"
-        onImageError={()=>setError('图片无法显示，请重试')}
+        onImageError={()=>setImageError('图片无法显示，请重试')}
       />
     :<div className="model-preview-loading"><Spin description="读取图片…"><div style={{height:48,width:160}}/></Spin></div>}
     </div>

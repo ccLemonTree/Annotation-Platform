@@ -1,3 +1,4 @@
+import {preloadRoute} from '../routePreload';
 import { Suspense, useEffect, useState } from 'react';
 import { Layout, Menu, Avatar, Dropdown, Button, Grid, Drawer, Select, Spin } from 'antd';
 import {
@@ -93,7 +94,7 @@ export default function MainLayout() {
     '/storage-maintenance':['/projects'], '/smarteye':['/projects'],
     '/image-semantics/history':['/annotations'],
   };
-  const menuItem = ({ key: path, label, icon }: typeof sections[number]) => ({ key: path, label, icon, 'aria-label': label });
+  const menuItem = ({ key: path, label, icon }: typeof sections[number]) => ({ key: path, label, icon, 'aria-label': label, onMouseEnter:()=>preloadRoute(path), onFocus:()=>preloadRoute(path) });
   const navigation = <nav className="platform-navigation" id={desktop ? 'platform-navigation' : 'mobile-navigation'} aria-label="平台主导航">
     <Menu mode="inline" selectedKeys={[key==='/image-semantics/history'?'/annotations':key]} inlineCollapsed={compact} items={[
       ...(admin ? [menuItem(sections[0])] : []),

@@ -1,10 +1,11 @@
 import { lazy, Suspense, useEffect, useState } from 'react';
 import { Link, useSearchParams } from 'react-router-dom';
 import { Alert, Button, Card, Col, Empty, Input, Modal, Pagination, Row, Select, Space, Statistic, Table, Tabs, Tag } from 'antd';
+import { Spin } from 'antd';
 import type { TableColumnsType } from 'antd';
 import { annotationReviewStatus, getAnnotations } from '../api/annotations';
 import type { Annotation } from '../api/annotations';
-import { getProject, getProjects, getAnnotationStats } from '../api/projects';
+import { getCachedProject, getProject, getProjects, getAnnotationStats } from '../api/projects';
 import type { Project } from '../api/projects';
 import { getAsset } from '../api/assets';
 import type { WorkflowHistoryConfig } from '../api/projectWork';
@@ -15,7 +16,7 @@ import JsonView from '../components/JsonView';
 import ProjectWorkflow from '../components/ProjectWorkflow';
 import ProjectAnnotationTools from '../components/ProjectAnnotationTools';
 import ProjectAnnotationScope from '../components/ProjectAnnotationScope';
-import ProjectProcessingWorkflow from '../components/ProjectProcessingWorkflow';
+const ProjectProcessingWorkflow = lazy(() => import('../components/ProjectProcessingWorkflow'));
 import { ProjectAttributeConfigDialog } from '../components/ObjectAttributes';
 import MatchReviews from '../components/MatchReviews';
 import { useCurrentUser } from '../components/currentUser';
@@ -81,7 +82,7 @@ export default function AnnotationsPage() {
   const requestedSize = Number(params.get('page_size'));
   const pageSize = projectId ? ([20, 50, 100].includes(requestedSize) ? requestedSize : 20) : 12;
   const [projects, setProjects] = useState<Project[]>([]);
-  const [project, setProject] = useState<Project>();
+  const [project, setProject] = useState<Project | undefined>(()=>projectId?getCachedProject(projectId):undefined);
   const kind=project?.task_type==='detection'?'detection':project?'image':undefined;
   const configuredLabels = Array.isArray(project?.label_schema?.labels) ? (project.label_schema.labels as string[]).filter(Boolean) : [];
   const unconfiguredLabels = !!project && ['detection', 'classification'].includes(project.task_type) && !configuredLabels.length;
@@ -92,7 +93,7 @@ export default function AnnotationsPage() {
   const [error, setError] = useState(''), [reload, setReload] = useState(0);
   useEffect(() => {
     let active = true;
-    setLoading(true); setError(''); setRows([]); setProject(previous=>previous?.id===projectId?previous:undefined); setProjects([]); setTotal(0);
+    setLoading(true); setError(''); setRows([]); setProject(previous=>projectId?getCachedProject(projectId)??(previous?.id===projectId?previous:undefined):undefined); setProjects([]); setTotal(0);
     (async () => {
       if (!projectId) {
         const result = await getProjects({ page, page_size: pageSize });
@@ -189,7 +190,7 @@ export default function AnnotationsPage() {
           setProject(current=>current?.id===updated.id?updated:current);
           setReload(value=>value+1);
         }}/>
-        <Tabs activeKey={processingTab} onChange={key=>showProcessing(key)} items={[
+        <Suspense fallback={<Spin/>}><Tabs activeKey={processingTab} onChange={key=>showProcessing(key)} items={[
           {key:'workflow',label:'处理工作流',children:<ProjectProcessingWorkflow key={project.id} project={project} loadedHistory={loadedWorkflow} attributeRevision={attributeRevision} onConfigureAttributes={configureAttributes} onNavigate={showProcessing}/>},
           {key:'history',label:'历史任务',children:processingTab==='history'&&<Space orientation="vertical" size="middle" style={{width:'100%'}}>
             <Space><label htmlFor="processing-history-source">记录来源</label><Select id="processing-history-source" value={historySource} style={{width:210}}
@@ -203,6 +204,7 @@ export default function AnnotationsPage() {
               }} onConfigureAttributes={configureAttributes} onNavigate={showProcessing}/>}
           </Space>},
         ]}/>
+        </Suspense>
         <ProjectAttributeConfigDialog key={project.id+JSON.stringify(project.label_schema?.object_attributes)} project={project}
           cropLabels={attributeCropLabels} onTemplateSaved={()=>setAttributeRevision(value=>value+1)}
           open={editingAttributes||params.get('configure')==='1'} onClose={closeAttributes}

@@ -260,10 +260,11 @@ const assetImageMod = loadTsModule('src/components/AssetImage.tsx', {
   'react/jsx-runtime': { jsx: () => null, jsxs: () => null },
 });
 
-test('resolveAssetContentUrl appends ?preview=true by default for library images and omits for fullSize/assets', () => {
+test('resolveAssetContentUrl appends ?preview=true for library images and assets unless fullSize is set', () => {
   assert.equal(assetImageMod.resolveAssetContentUrl({ imageId: 'img-1' }), '/api/images/img-1/content?preview=true');
   assert.equal(assetImageMod.resolveAssetContentUrl({ imageId: 'img-1', fullSize: true }), '/api/images/img-1/content');
-  assert.equal(assetImageMod.resolveAssetContentUrl({ assetId: 'ast-9' }), '/api/assets/ast-9/content');
+  assert.equal(assetImageMod.resolveAssetContentUrl({ assetId: 'ast-9' }), '/api/assets/ast-9/content?preview=true');
+  assert.equal(assetImageMod.resolveAssetContentUrl({ assetId: 'ast-9', fullSize: true }), '/api/assets/ast-9/content');
   assert.equal(assetImageMod.resolveAssetContentUrl({ contentUrl: '/custom/url' }), '/custom/url');
 });
 

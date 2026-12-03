@@ -1,4 +1,5 @@
 """Structured whole-image and expanded-box review. Negative samples stay human-owned."""
+import asyncio
 import base64
 import json
 import math
@@ -55,13 +56,7 @@ def picture_content(picture, size):
     return {'type':'image_url','image_url':{'url':'data:image/jpeg;base64,'+base64.b64encode(stream.getvalue()).decode()}}
 
 
-async def audit_image(config, content, boxes, labels, expansion, prompt='', client=None,should_continue=None):
-    # shortcut: 超过100框的密集图转管理员；密集任务需要单独校准核验预算。
-    if len(boxes)>100:
-        return dict(boxes=[],completeness='uncertain',negative='uncertain',reason='超过单图100框核验预算，请管理员审核')
-    if client is None:
-        async with httpx.AsyncClient(timeout=config.timeout_seconds,follow_redirects=False) as session:
-            return await audit_image(config,content,boxes,labels,expansion,prompt,session,should_continue)
+def _audit_overview(content,boxes):
     try:
         with Image.open(BytesIO(content)) as source:picture=source.convert('RGB')
     except (ValueError,OSError,Image.DecompressionBombError):
@@ -70,6 +65,31 @@ async def audit_image(config, content, boxes, labels, expansion, prompt='', clie
     for index,box in enumerate(boxes):
         x,y,w,h=(box[key] for key in ('x','y','width','height'))
         draw.rectangle((x,y,x+w,y+h),outline='red',width=3);draw.text((x,y),str(index),fill='red')
+    return picture,overview
+
+
+def _audit_images(picture,overview,boxes,expansion,indices,description):
+    full=overview.copy();full.thumbnail((1024,768))
+    messages=[{'type':'text','text':description},picture_content(full,1024)]
+    bounds=[]
+    for index in indices:
+        box=boxes[index];bound=expanded_bounds(box,picture.width,picture.height,expansion)
+        crop=picture.crop(bound);draw=ImageDraw.Draw(crop)
+        x,y,w,h=(box[key] for key in ('x','y','width','height'))
+        draw.rectangle((x-bound[0],y-bound[1],x+w-bound[0],y+h-bound[1]),outline='yellow',width=3)
+        messages.extend([{'type':'text','text':f'Crop #{index}: original target in yellow'},picture_content(crop,512)])
+        bounds.append(dict(index=index,bounds=list(bound)))
+    return messages,bounds
+
+
+async def audit_image(config, content, boxes, labels, expansion, prompt='', client=None,should_continue=None):
+    # shortcut: 超过100框的密集图转管理员；密集任务需要单独校准核验预算。
+    if len(boxes)>100:
+        return dict(boxes=[],completeness='uncertain',negative='uncertain',reason='超过单图100框核验预算，请管理员审核')
+    if client is None:
+        async with httpx.AsyncClient(timeout=config.timeout_seconds,follow_redirects=False) as session:
+            return await audit_image(config,content,boxes,labels,expansion,prompt,session,should_continue)
+    picture,overview=await asyncio.to_thread(_audit_overview,content,boxes)
     results=[];rounds=[]
     chunks=[list(range(i,min(i+2,len(boxes)))) for i in range(0,len(boxes),2)] or [[]]
     for indices in chunks:
@@ -81,16 +101,7 @@ async def audit_image(config, content, boxes, labels, expansion, prompt='', clie
             '。未选类别不要求补标，不得以其漏标判定失败，也不得写入漏标理由；此类别范围优先于核心及补充提示词中的通用类别要求。'
             '已有框仍须逐框检查，不得忽略或删除所选范围外的已有框'+
             '。全部框编号/类别：'+json.dumps([dict(index=i,label=box['label']) for i,box in enumerate(boxes)],ensure_ascii=False)+'。本轮编号：'+json.dumps(indices))
-        full=overview.copy();full.thumbnail((1024,768))
-        messages=[{'type':'text','text':description},picture_content(full,1024)]
-        bounds=[]
-        for index in indices:
-            box=boxes[index];bound=expanded_bounds(box,picture.width,picture.height,expansion)
-            crop=picture.crop(bound);draw=ImageDraw.Draw(crop)
-            x,y,w,h=(box[key] for key in ('x','y','width','height'))
-            draw.rectangle((x-bound[0],y-bound[1],x+w-bound[0],y+h-bound[1]),outline='yellow',width=3)
-            messages.extend([{'type':'text','text':f'Crop #{index}: original target in yellow'},picture_content(crop,512)])
-            bounds.append(dict(index=index,bounds=list(bound)))
+        messages,bounds=await asyncio.to_thread(_audit_images,picture,overview,boxes,expansion,indices,description)
         response=await response_json(client,'POST',config.base_url+config.endpoint,headers=headers(config),json={
             'model':config.model_name,'messages':[{'role':'user','content':messages}], 'temperature':0,'max_tokens':768,
             'response_format':{'type':'json_object'},'chat_template_kwargs':{'enable_thinking':False}})

@@ -312,15 +312,15 @@ async def test_corrupt_staged_chunk_is_requested_again(client,auth_headers,mock_
     assert client.get(url,headers=auth_headers).json()['status']=='completed'
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize('kind',['zip','tar'])
-async def test_restart_restores_cursor_without_duplicate_import(client,auth_headers,mock_image_data,test_engine,monkeypatch,kind):
+@pytest.mark.parametrize(('kind','multi'),[('zip',False),('tar',False),('zip',True)])
+async def test_restart_restores_cursor_without_duplicate_import(client,auth_headers,mock_image_data,test_engine,monkeypatch,kind,multi):
     from models import ImageUpload
     from services import image_uploads as module
     from uuid import UUID
     content=archive(kind,[('a.jpg',mock_image_data.getvalue()),('same.jpg',mock_image_data.getvalue())])
     file_key='0'*64
     batch=client.post('/api/image-uploads/batches',headers=auth_headers,
-        json={'collection_name':'续传测试','file_keys':[file_key]}).json()['id']
+        json={'collection_name':'续传测试','file_keys':[file_key,'1'*64] if multi else [file_key]}).json()['id']
     job=client.post('/api/image-uploads',headers=auth_headers,json={'filename':f'test.{kind}','size':len(content),
         'chunk_hashes':[hashlib.sha256(content).hexdigest()],'collection_name':'续传测试','batch_id':batch,'file_key':file_key}).json()
     url='/api/image-uploads/'+job['id']
@@ -339,7 +339,7 @@ async def test_restart_restores_cursor_without_duplicate_import(client,auth_head
         row=await db.get(ImageUpload,UUID(job['id']));row.status='processing';await db.commit()
     summary=client.get('/api/image-uploads/batches',headers=auth_headers).json()[0]
     assert summary['completed']==0
-    assert summary['archive_progress']=={'processed':1,'total':2}
+    assert summary['archive_progress']=={'processed':1,'total':3 if multi else 2}
     monkeypatch.setattr(module,'next_item',original)
     import database
     monkeypatch.setattr(database,'AsyncSessionLocal',sessions)

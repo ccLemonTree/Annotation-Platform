@@ -133,10 +133,28 @@ export const uploadAssetsBatch = async (
   return response.data;
 };
 
-// 获取资产详情
+// Keep only recently prefetched metadata. Regular detail reads can refresh after edits.
+const prefetchedAssets = new Map<string, { expires: number; request: Promise<Asset> }>();
+const assetCacheKey = (assetId: string) => `${globalThis.localStorage?.getItem('token') ?? ''}:${assetId}`;
+const fetchAsset = async (assetId: string, skipErrorToast: boolean): Promise<Asset> =>
+  (await apiClient.get(`/api/assets/${assetId}`, {skipErrorToast})).data;
+
+export function preloadAsset(assetId: string) {
+  const key = assetCacheKey(assetId);
+  if ((prefetchedAssets.get(key)?.expires ?? 0) > Date.now()) return;
+  const entry = {expires:Date.now()+5000, request:fetchAsset(assetId,true)};
+  prefetchedAssets.set(key,entry);
+  if (prefetchedAssets.size>12) prefetchedAssets.delete(prefetchedAssets.keys().next().value!);
+  void entry.request.catch(()=>{if(prefetchedAssets.get(key)===entry)prefetchedAssets.delete(key);});
+}
+
 export const getAsset = async (assetId: string,skipErrorToast=false): Promise<Asset> => {
-  const response = await apiClient.get(`/api/assets/${assetId}`,{skipErrorToast});
-  return response.data;
+  const key=assetCacheKey(assetId), cached=prefetchedAssets.get(key);
+  prefetchedAssets.delete(key);
+  if(cached && cached.expires>Date.now()){
+    try{return await cached.request;}catch{/* Retry through the normal request. */}
+  }
+  return fetchAsset(assetId,skipErrorToast);
 };
 
 export interface AssetNeighbors {

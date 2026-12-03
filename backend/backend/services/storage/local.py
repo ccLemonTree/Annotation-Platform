@@ -5,7 +5,7 @@ import tempfile
 from pathlib import Path
 from typing import BinaryIO
 from urllib.parse import quote
-from starlette.concurrency import run_in_threadpool
+from asyncio import to_thread
 from .base import StorageBackend
 
 class LocalStorage(StorageBackend):
@@ -20,9 +20,8 @@ class LocalStorage(StorageBackend):
         return result
 
     async def save_file(self, file_data: BinaryIO, path: str) -> dict:
-        target = self.resolve_path(path)
-
         def save():
+            target = self.resolve_path(path)
             target.parent.mkdir(parents=True, exist_ok=True)
             descriptor, temporary = tempfile.mkstemp(dir=target.parent, prefix=".upload-")
             try:
@@ -30,15 +29,15 @@ class LocalStorage(StorageBackend):
                     shutil.copyfileobj(file_data, file, length=1024 * 1024)
                     size = file.tell()
                 os.replace(temporary, target)
-                return size
+                return target, size
             finally:
                 Path(temporary).unlink(missing_ok=True)
 
-        size = await run_in_threadpool(save)
+        target, size = await to_thread(save)
         return {"url": await self.get_file_url(path), "path": str(target), "size": size}
 
     async def get_file(self, path: str) -> BinaryIO:
-        return self.resolve_path(path).open("rb")
+        return await to_thread(lambda: self.resolve_path(path).open("rb"))
 
     async def delete_file(self, path: str) -> bool:
         target = self.resolve_path(path)
@@ -53,5 +52,5 @@ class LocalStorage(StorageBackend):
         return f"/files/{quote(path)}"
 
     async def file_exists(self, path: str) -> bool:
-        return self.resolve_path(path).is_file()
+        return await to_thread(lambda: self.resolve_path(path).is_file())
 

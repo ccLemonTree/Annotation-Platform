@@ -2,10 +2,11 @@ import api from './client';
 import { isAxiosError } from 'axios';
 import { sha256 } from '../utils/sha256';
 
-export type UploadResult={imported:number;duplicates:number;filtered:number;invalid:number;ignored:number;errors:string[];annotated?:number;annotation_skipped?:number;conflicts?:number;project_association_complete?:boolean;added_count?:number;project_duplicates?:number;project_conflicts?:number;project_annotated?:number;queued_count?:number;queue_warning?:string};
+export type UploadResult={imported:number;duplicates:number;filtered:number;invalid:number;ignored:number;errors:string[];archive_total?:number;annotated?:number;annotation_skipped?:number;conflicts?:number;project_association_complete?:boolean;added_count?:number;project_duplicates?:number;project_conflicts?:number;project_annotated?:number;queued_count?:number;queue_warning?:string};
 export type UploadImageKind='originals'|'crops';
 export type UploadJob={id:string;filename:string;size:number;collection_id:string;project_id?:string|null;image_kind?:UploadImageKind;can_manage?:boolean;min_long_edge:number;annotation_format?:'yolo';trust_annotations?:boolean;status:string;uploaded_parts:number[];uploaded_bytes:number;chunk_size:number;cursor:number;result:UploadResult;error:string|null};
 export type UploadConfig={chunk_size:number;max_file_size:number;max_image_size:number;max_expanded_size:number;max_entries:number;retention_days:number};
+export type UploadImportProgress={status:'pending'|'processing';cursor:number;archiveTotal?:number};
 export type ArchiveImportProgress={processed:number;total:number|null};
 export type UploadBatch={id:string;created_at:string;collection_name:string;image_kind:UploadImageKind;total:number;completed:number;failed:number;remaining:number;can_resume:boolean;min_long_edge:number|null;annotation_format:'yolo'|null;trust_annotations:boolean;archive_progress?:ArchiveImportProgress|null};
 export const getUploadConfig=async():Promise<UploadConfig>=>(await api.get('/api/image-uploads/config')).data;
@@ -44,7 +45,7 @@ async function retryUpload<T>(request:()=>Promise<T>,signal:AbortSignal):Promise
 }
 
 export async function uploadResumable(file:File,collection:string,minimum:number|undefined,config:UploadConfig,
-  signal:AbortSignal,onProgress:(bytes:number,phase:'preparing'|'transferring')=>void,annotation?:{annotation_format:'yolo';trust_annotations:boolean},projectId?:string,imageKind?:UploadImageKind,batch?:{batch_id:string;file_key:string}):Promise<UploadJob>{
+  signal:AbortSignal,onProgress:(bytes:number,phase:'preparing'|'transferring')=>void,annotation?:{annotation_format:'yolo';trust_annotations:boolean},projectId?:string,imageKind?:UploadImageKind,batch?:{batch_id:string;file_key:string},onImportProgress?:(progress:UploadImportProgress)=>void):Promise<UploadJob>{
   const archive=/\.(zip|tar|tar\.gz|tgz)$/i.test(file.name);
   const maximum=archive?config.max_file_size:config.max_image_size;
   if(!file.size||file.size>maximum)throw Error(`文件为空或超过单${archive?'包':'图'}上限 ${(maximum/1024**2).toFixed(0)} MiB`);
@@ -79,6 +80,7 @@ export async function uploadResumable(file:File,collection:string,minimum:number
   }
   while(job.status==='pending'||job.status==='processing'){
     signal.throwIfAborted();transferProgress(file.size);
+    onImportProgress?.({status:job.status,cursor:job.cursor,archiveTotal:job.result.archive_total});
     await waitForUpload(1000,signal);
     job=(await retryUpload(()=>api.get('/api/image-uploads/'+job.id,requestConfig),signal)).data;
   }

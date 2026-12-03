@@ -1,3 +1,4 @@
+import {validationImageUrl} from '../../api/validation';
 import { useCallback, useEffect, useMemo, useState } from 'react';
 import { Alert, Button, Card, Descriptions, Empty, InputNumber, Select, Space, Table, Typography } from 'antd';
 import type { ValidationErrorType, ValidationItem, ValidationRun, ValidationView } from '../../api/validation';
@@ -16,7 +17,7 @@ function ValidationItems({ run, view }: { run: ValidationRun; view: ValidationVi
   const [preview, setPreview] = useState<ValidationItem>(), [revision, setRevision] = useState(0);
   const load = useCallback((signal: AbortSignal) => getValidationItems(run.id, { page, page_size: pageSize, error_type: filter, label, ...view }, signal), [run.id, page, pageSize, filter, label, view]);
   const { data, loading, error } = useAutomationFeed(`${run.id}:${page}:${pageSize}:${filter || ''}:${label||''}`, load, noPolling, `${run.updated_at}:${run.processed}:${run.status}:${revision}`);
-  const navigation=useImageNavigation({scope:`${run.id}:${filter||''}:${label||''}:${pageSize}`,items:data?.items,page,pageSize,total:data?.total||0,onPage:setPage,enabled:!!preview,modal:true});
+  const navigation=useImageNavigation({scope:`${run.id}:${filter||''}:${label||''}:${pageSize}`,items:data?.items,page,pageSize,total:data?.total||0,onPage:setPage,enabled:!!preview,modal:true,imageUrl:id=>validationImageUrl(run.id,id)});
   useEffect(()=>{if(preview&&navigation.item&&preview.id!==navigation.item.id)setPreview(navigation.item);},[preview,navigation.item]);
   return <Card title="逐图结果" styles={{ body: { minWidth: 0 } }}>
     <Space wrap style={{ marginBottom: 16 }}>

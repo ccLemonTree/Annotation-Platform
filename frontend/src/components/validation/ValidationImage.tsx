@@ -1,22 +1,15 @@
-import { useEffect, useState, type ReactNode } from 'react';
+import {useImageBlob} from '../useAnnotationImage';
+import { useState, type ReactNode } from 'react';
 import { Alert, Button, Modal, Space, Spin, Typography, theme } from 'antd';
-import { getValidationImage, validationError, validationErrorLabels, validationStatusLabels } from '../../api/validation';
+import { validationImageUrl, validationError, validationErrorLabels, validationStatusLabels } from '../../api/validation';
 import type { ValidationItem } from '../../api/validation';
 
 export default function ValidationImage({ runId, item, confidence, onClose, navigation }: { runId: string; item: ValidationItem; confidence:number; onClose: () => void; navigation:ReactNode }) {
   const { token } = theme.useToken();
-  const [url, setUrl] = useState(''), [loaded, setLoaded] = useState(false), [error, setError] = useState(''), [revision, setRevision] = useState(0);
+  const [loaded, setLoaded] = useState(false), [imageError, setError] = useState(''), [revision, setRevision] = useState(0);
   const [size, setSize] = useState({ width: item.width, height: item.height });
-  useEffect(() => {
-    const controller = new AbortController();
-    let objectUrl = '';
-    setUrl(''); setLoaded(false); setError('');
-    getValidationImage(runId, item.id, controller.signal).then(blob => {
-      if (controller.signal.aborted) return;
-      objectUrl = URL.createObjectURL(blob); setUrl(objectUrl);
-    }).catch(e => { if (!controller.signal.aborted) setError(validationError(e, '原图读取失败')); });
-    return () => { controller.abort(); if (objectUrl) URL.revokeObjectURL(objectUrl); };
-  }, [runId, item.id, revision]);
+  const image=useImageBlob(validationImageUrl(runId,item.id),revision);
+  const url=image?.src,error=imageError||(image?.error?validationError(image.error,'原图读取失败'):'');
   const validBoxes = Array.isArray(item.truth) && Array.isArray(item.predictions);
   const merged=item.evaluation?.ignored_duplicates||[];
   return <Modal open title="真值与预测" width={1000} onCancel={onClose} footer={<Button onClick={onClose}>关闭预览</Button>} styles={{ body: { maxHeight: '70dvh', overflowY: 'auto' } }}>
@@ -30,7 +23,7 @@ export default function ValidationImage({ runId, item, confidence, onClose, navi
       <Space wrap><Typography.Text style={{ color: token.colorPrimary }}>蓝色实线：标注真值</Typography.Text><Typography.Text style={{ color: token.colorError }}>红色实线：漏检真值</Typography.Text><Typography.Text style={{ color: token.colorWarning }}>虚线：预测；灰色为低于工作点 {confidence} 的预测</Typography.Text></Space>
       <Typography.Paragraph type="secondary">显示原始预测框（含低于工作点的框，已合并重复框除外）；指标按报告当前判定规则过滤。</Typography.Paragraph>
       {!!merged.length&&<Typography.Paragraph type="secondary">同一目标的重复预测框已合并并隐藏；原始预测仍完整保留在 JSON 报告中。</Typography.Paragraph>}
-      {error ? <Alert type="error" title={error} action={<Button onClick={() => setRevision(n => n + 1)}>重试原图</Button>} /> : <>
+      {error ? <Alert type="error" title={error} action={<Button onClick={() => { setError(''); setLoaded(false); setRevision(n => n + 1); }}>重试原图</Button>} /> : <>
         {!loaded && <Spin description="读取原图…"><div style={{ minHeight: 48 }} /></Spin>}
         {url && <div style={{ position: 'relative', width: '100%', lineHeight: 0 }}>
           <img src={url} alt={item.original_name} style={{ display: 'block', width: '100%', height: 'auto' }}

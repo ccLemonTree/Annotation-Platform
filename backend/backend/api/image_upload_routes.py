@@ -218,15 +218,26 @@ async def list_batches(project_id:UUID|None=None,db:AsyncSession=Depends(get_db_
     counts={(id,status):count for id,status,count in (await db.execute(select(ImageUploadBatchFile.batch_id,state,func.count())
         .outerjoin(ImageUpload,ImageUpload.id==ImageUploadBatchFile.upload_id)
         .where(ImageUploadBatchFile.batch_id.in_([batch.id for batch in batches])).group_by(ImageUploadBatchFile.batch_id,state))).all()}
-    active_single=[batch.id for batch in batches if batch.total==1 and
-        (counts.get((batch.id,'pending')) or counts.get((batch.id,'processing')))]
+    active_batches=[batch.id for batch in batches if
+        counts.get((batch.id,'pending')) or counts.get((batch.id,'processing'))]
     archive_progress={}
-    if active_single:
-        rows=await db.execute(select(ImageUploadBatchFile.batch_id,ImageUpload.filename,ImageUpload.cursor,
-            ImageUpload.result['archive_total'].as_integer()).join(ImageUpload,ImageUpload.id==ImageUploadBatchFile.upload_id)
-            .where(ImageUploadBatchFile.batch_id.in_(active_single),ImageUpload.status.in_(('pending','processing'))))
-        archive_progress={id:dict(processed=cursor,total=total) for id,filename,cursor,total in rows
-            if filename.lower().endswith(uploads.ARCHIVES)}
+    if active_batches:
+        rows=(await db.execute(select(ImageUploadBatchFile.batch_id,state,ImageUpload.filename,ImageUpload.cursor,
+            ImageUpload.result['archive_total'].as_integer())
+            .outerjoin(ImageUpload,ImageUpload.id==ImageUploadBatchFile.upload_id)
+            .where(ImageUploadBatchFile.batch_id.in_(active_batches)))).all()
+        archive_progress={id:dict(processed=0,total=0) for id,status,filename,_,_ in rows
+            if status in ('pending','processing') and filename and filename.lower().endswith(uploads.ARCHIVES)}
+        single_batches={batch.id for batch in batches if batch.total==1}
+        for id,status,filename,cursor,total in rows:
+            if id not in archive_progress:continue
+            progress=archive_progress[id]
+            if id in single_batches and total is None:
+                progress.update(processed=cursor,total=None)
+                continue
+            entries=total or 1
+            progress['total']+=entries
+            progress['processed']+=entries if status=='completed' else min(cursor or 0,entries)
     result=[]
     for batch in batches:
         completed=counts.get((batch.id,'completed'),0)

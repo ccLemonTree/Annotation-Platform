@@ -1,4 +1,5 @@
 """Editable target attributes; unknown evidence stays unknown."""
+import asyncio
 import json
 import math
 from fastapi import HTTPException
@@ -130,7 +131,7 @@ async def analyze(config,content,schema,client,example=None,prompt='',attribute_
         '只返回JSON对象，各key对应{"value":字符串或null,"reason":简短可见证据或无法判断原因}。不得增加其他字段。属性定义：'
         +json.dumps(definition.model_dump(),ensure_ascii=False))
     if prompt.strip():instruction+='\n本次补充要求（仍须遵守以上属性定义、可选值、无法判断规则和JSON格式）：\n'+prompt.strip()
-    messages=example_messages(content,instruction,example)
+    messages=await asyncio.to_thread(example_messages,content,instruction,example)
     data=await response_json(client,'POST',config.base_url+config.endpoint,headers=headers(config),timeout=config.timeout_seconds,
         json=dict(model=config.model_name,messages=messages,temperature=0,
             max_tokens=min(6000,256+len(definition.fields)*160),chat_template_kwargs={'enable_thinking':False}))

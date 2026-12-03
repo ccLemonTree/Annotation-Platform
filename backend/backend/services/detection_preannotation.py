@@ -1,4 +1,5 @@
 """Few-shot visual detection; model coordinates are validated, never scored as calibrated."""
+import asyncio
 import json,math
 import httpx
 from fastapi import HTTPException
@@ -43,7 +44,7 @@ async def detect_from_example(config,content,width,height,labels,example_content
         '无法确定时uncertain=true并说明原因，不编造框；无可靠目标返回boxes=[]。仅使用项目类别：'+json.dumps(labels,ensure_ascii=False))
     if prompt.strip():instruction+='\n本次补充要求（仍须遵守以上JSON格式、项目类别、坐标和无法判断规则）：\n'+prompt.strip()
     data=await response_json(client,'POST',config.base_url+config.endpoint,headers=headers(config),timeout=config.timeout_seconds,
-        json=dict(model=config.model_name,messages=example_messages(content,instruction,dict(content=example_content,answer=answer)),
+        json=dict(model=config.model_name,messages=await asyncio.to_thread(example_messages,content,instruction,dict(content=example_content,answer=answer)),
             temperature=0,max_tokens=4096,chat_template_kwargs={'enable_thinking':False}))
     try:
         choice=data['choices'][0]

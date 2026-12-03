@@ -83,6 +83,13 @@ async def recount(db, job):
     job.updated_at=datetime.utcnow()
 
 
+def _read_automation_image(stream,digest):
+    content=stream.read(settings.MAX_UPLOAD_SIZE+1)
+    if len(content)>settings.MAX_UPLOAD_SIZE or hashlib.sha256(content).hexdigest()!=digest:
+        raise HTTPException(409,'原图内容或大小发生变化，请重新创建任务')
+    return content
+
+
 async def process_one(sessions):
     async with sessions() as db:
         job=await db.scalar(select(AutomationJob).where(AutomationJob.status.in_(('pending','running')),
@@ -111,9 +118,8 @@ async def process_one(sessions):
                 AutomationItem.id==item_id,AutomationItem.status=='running',AutomationItem.attempt==attempt,
                 AutomationJob.status.in_(('running','pending')))))
     try:
-        with await get_storage().get_file(path) as stream:content=stream.read(settings.MAX_UPLOAD_SIZE+1)
-        if len(content)>settings.MAX_UPLOAD_SIZE or hashlib.sha256(content).hexdigest()!=item.content_hash:
-            raise HTTPException(409,'原图内容或大小发生变化，请重新创建任务')
+        with await get_storage().get_file(path) as stream:
+            content=await asyncio.to_thread(_read_automation_image,stream,item.content_hash)
         if job.kind=='preannotate':
             detector=ModelServiceConfig.model_validate(job.models['detector']['config']).model_copy(update={
                 'confidence':policy.confidence,'iou':policy.iou})

@@ -1,7 +1,7 @@
 import { lazy, Suspense, useEffect, useState } from 'react';
 import { Link, useParams, useSearchParams } from 'react-router-dom';
 import { Alert, Button, Card, Space, Spin } from 'antd';
-import { getProject, type Project } from '../api/projects';
+import { getCachedProject, getProject, type Project } from '../api/projects';
 import ProjectWorkflow from '../components/ProjectWorkflow';
 import ProjectExport from '../components/ProjectExport';
 import type { ExportScope } from '../components/ProjectExport';
@@ -21,7 +21,10 @@ export default function ProjectWorkflowPage({stage}:{stage:'deliver'|'test'|'cap
   const scope:ExportScope={work_job_id:params.get('work_job_id')||undefined,image_kind:imageKind==='crops'||imageKind==='originals'?imageKind:'all'};
   const scoped=!!scope.work_job_id||scope.image_kind!=='all';
   const scopeName={all:'原图与裁剪图',originals:'仅原图',crops:'仅裁剪图'}[scope.image_kind];
-  const [result,setResult]=useState<{id:string;project?:Project;failed?:boolean}>(),[revision,setRevision]=useState(0);
+  const [result,setResult]=useState<{id:string;project?:Project;failed?:boolean} | undefined>(()=>{
+    const project=projectId?getCachedProject(projectId):undefined;
+    return project?{id:project.id,project}:undefined;
+  }),[revision,setRevision]=useState(0);
   const [snapshotRevision,setSnapshotRevision]=useState(0);
   const [downloads,setDownloads]=useState<string[]>([]);
   const snapshotsChanged=()=>setSnapshotRevision(n=>n+1);

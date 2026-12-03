@@ -17,14 +17,7 @@ const smarteyeEntry: Plugin = {
   configurePreviewServer(server) { server.middlewares.use(mainDocument); },
 };
 
-export default defineConfig({
-  plugins: [smarteyeEntry, react()],
-  build: {
-    rollupOptions: {
-      input: { main: 'index.html', smarteye: 'smarteye/index.html' },
-    },
-  },
-  server: {
+const localServer = {
     host: '0.0.0.0',
     port: 3000,
     strictPort: true,
@@ -39,5 +32,19 @@ export default defineConfig({
         changeOrigin: true,
       },
     },
+};
+
+export default defineConfig({
+  plugins: [smarteyeEntry, react()],
+  build: {
+    rollupOptions: {
+      input: { main: 'index.html', smarteye: 'smarteye/index.html' },
+    },
   },
+  optimizeDeps: { include: ['react','react-dom','react-router-dom','antd','@ant-design/icons','axios'] },
+  server: {
+    ...localServer,
+    warmup: { clientFiles: ['./src/App.tsx','./src/layouts/MainLayout.tsx','./src/pages/*.tsx','./src/components/ProjectProcessingWorkflow.tsx'] },
+  },
+  preview: localServer,
 });

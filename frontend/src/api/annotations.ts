@@ -1,3 +1,4 @@
+import {invalidateProject} from './projects';
 // 标注管理API
 import apiClient from './client';
 export type AnnotationKind = 'detection'|'image';
@@ -8,8 +9,11 @@ export interface LabelRemovalPreview {
 }
 export const previewProjectLabelRemoval=async(projectId:string,label:string):Promise<LabelRemovalPreview>=>
   (await apiClient.post(`/api/projects/${projectId}/annotations/remove-label/preview`,{label})).data;
-export const removeProjectLabel=async(projectId:string,preview:LabelRemovalPreview):Promise<LabelRemovalPreview>=>
-  (await apiClient.post(`/api/projects/${projectId}/annotations/remove-label`,{label:preview.label,preview_token:preview.preview_token},{timeout:300000})).data;
+export const removeProjectLabel=async(projectId:string,preview:LabelRemovalPreview):Promise<LabelRemovalPreview>=>{
+  const result=(await apiClient.post(`/api/projects/${projectId}/annotations/remove-label`,{label:preview.label,preview_token:preview.preview_token},{timeout:300000})).data;
+  invalidateProject(projectId);
+  return result;
+};
 
 export interface Annotation {
   id: string;

@@ -14,7 +14,7 @@ import ProjectImagePicker from '../components/ProjectImagePicker';
 import ImageFiltersBar from '../components/ImageFilters';
 import ImageSourceFilters from '../components/ImageSourceFilters';
 import ImageSelection from '../components/ImageSelection';
-import { getProject, getProjects } from '../api/projects';
+import { getCachedProject, getProject, getProjects } from '../api/projects';
 import type { Project } from '../api/projects';
 import AssetImage from '../components/AssetImage';
 import PagedAssetPreview from '../components/PagedAssetPreview';
@@ -42,7 +42,7 @@ export default function AssetsPage() {
     annotationSearch.set('work_job_id',workJobId);
     if(resultKind==='image'||resultKind==='detection')annotationSearch.set('kind',resultKind);
   }
-  const [project,setProject] = useState<Project>();
+  const [project,setProject] = useState<Project | undefined>(()=>projectId?getCachedProject(projectId):undefined);
   const [pickerOpen,setPickerOpen] = useState(false);
   const [addedProject,setAddedProject] = useState<Project>();
   const [newOpen,setNewOpen]=useState(false),[newName,setNewName]=useState('');

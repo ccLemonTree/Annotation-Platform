@@ -1,7 +1,8 @@
+import {preloadImageBlob} from '../utils/imageBlobCache';
 import { useCallback, useEffect, useState } from 'react';
 
-export default function useImageNavigation<T extends {id:string}>({scope,items,page,pageSize,total,onPage,enabled,modal=false}:{
-  scope:string;items?:T[];page:number;pageSize:number;total:number;onPage:(page:number)=>void;enabled:boolean;modal?:boolean;
+export default function useImageNavigation<T extends {id:string}>({scope,items,page,pageSize,total,onPage,enabled,modal=false,imageUrl}:{
+  scope:string;items?:T[];page:number;pageSize:number;total:number;onPage:(page:number)=>void;enabled:boolean;modal?:boolean;imageUrl?:(id:string)=>string;
 }) {
   const [selection,setSelection]=useState<{scope:string;id?:string;pendingPage?:number;lastPage?:number}>({scope});
   const waiting=selection.scope===scope&&selection.pendingPage!==undefined&&selection.pendingPage!==page;
@@ -11,6 +12,13 @@ export default function useImageNavigation<T extends {id:string}>({scope,items,p
   const position=(page-1)*pageSize+index;
   const canPrevious=!!item&&position>0,canNext=!!item&&position+1<total;
   useEffect(()=>{if(item&&(selection.scope!==scope||selection.id!==item.id))setSelection({scope,id:item.id});},[item,scope,selection]);
+  useEffect(()=>{
+    if(!enabled||!imageUrl||!item)return;
+    for(const offset of [-1,1]){
+      const next=items?.[index+offset];
+      if(next)preloadImageBlob(imageUrl(next.id));
+    }
+  },[enabled,imageUrl,item,items,index]);
   const select=(id:string)=>setSelection({scope,id});
   const move=useCallback((direction:number)=>{
     if(!item||(direction<0?!canPrevious:!canNext))return;

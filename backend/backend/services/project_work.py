@@ -4,7 +4,7 @@ import hashlib
 import json
 import logging
 import math
-from collections import defaultdict
+from collections import OrderedDict, defaultdict
 from copy import deepcopy
 from datetime import datetime, timezone
 from io import BytesIO
@@ -13,7 +13,8 @@ from uuid import UUID
 import httpx
 from PIL import Image,PngImagePlugin
 from fastapi import HTTPException
-from sqlalchemy import and_, case, select, update, func, or_
+from sqlalchemy import and_, case, event, select, update, func, or_
+from sqlalchemy.orm import Session
 from sqlalchemy.exc import DBAPIError
 from models import Asset, Project, Annotation, AnnotationEvent, User, LibraryImage
 from models.project_work import ProjectWorkJob, ProjectWorkItem, MatchQuery
@@ -161,7 +162,49 @@ def _normalize_status_counts(raw_counts: dict[str, int]) -> dict[str, int]:
     return counts
 
 
+_terminal_summaries = OrderedDict()
+_summary_generation = 0
+
+
+def mark_summary_changed(db, job_id):
+    db.info.setdefault('changed_work_summaries', set()).add(job_id)
+
+
+@event.listens_for(Session, 'after_commit')
+def _invalidate_work_summaries(session):
+    if session.in_nested_transaction():
+        return
+    changed = session.info.pop('changed_work_summaries', set())
+    if changed:
+        global _summary_generation
+        _summary_generation += 1
+        for key, (related, _) in tuple(_terminal_summaries.items()):
+            if key[0] is session.get_bind() and related.intersection(changed):
+                del _terminal_summaries[key]
+
+
 async def summaries(db, jobs_list):
+    keys = {job.id:(db.sync_session.get_bind(),job.id,json.dumps(job.options,sort_keys=True)) for job in jobs_list}
+    results, missing = {}, []
+    generation = _summary_generation
+    for job in jobs_list:
+        key = keys[job.id]
+        cached = _terminal_summaries.get(key) if not job.follow_uploads else None
+        if cached:
+            _terminal_summaries.move_to_end(key)
+            results[job.id] = deepcopy(cached[1])
+        else:
+            missing.append(job)
+    for job, result, related, active in await _summaries(db, missing):
+        results[job.id] = result
+        if not active and not job.follow_uploads and generation == _summary_generation:
+            _terminal_summaries[keys[job.id]] = (related,deepcopy(result))
+            if len(_terminal_summaries)>256:
+                _terminal_summaries.popitem(last=False)
+    return [results[job.id] for job in jobs_list]
+
+
+async def _summaries(db, jobs_list):
     if not jobs_list:
         return []
     batch_roots = {}
@@ -187,6 +230,7 @@ async def summaries(db, jobs_list):
         job_scope_ids[job.id] = scope_ids
         all_target_job_ids.update(scope_ids)
 
+    operation = ProjectWorkJob.operation
     passed_col = ProjectWorkItem.result['passed'].as_boolean()
     skipped_col = ProjectWorkItem.result['attribute_skipped'].as_boolean()
     is_completed = ProjectWorkItem.status == 'completed'
@@ -204,13 +248,14 @@ async def summaries(db, jobs_list):
                 ProjectWorkItem.job_id,
                 ProjectWorkItem.status,
                 func.count(),
-                func.sum(ProjectWorkItem.result['filtered_count'].as_integer()),
-                func.sum(case((and_(is_completed, passed_col.is_(True)), 1), else_=0)),
-                func.sum(case((and_(is_completed, passed_col.is_(False)), 1), else_=0)),
-                func.sum(case((and_(is_completed, passed_col.is_not(False)), 1), else_=0)),
-                func.sum(case((and_(is_completed, skipped_col.is_(True)), 1), else_=0)),
-                func.sum(case((retrying_items(), 1), else_=0)),
+                func.sum(case((operation.in_(('crop','detect_attributes')),ProjectWorkItem.result['filtered_count'].as_integer()))),
+                func.sum(case((and_(is_completed, operation.in_(('quality','detect','filter','img_filter','box_clean')), passed_col.is_(True)), 1), else_=0)),
+                func.sum(case((and_(is_completed, operation=='quality', passed_col.is_(False)), 1), else_=0)),
+                func.sum(case((and_(is_completed, operation=='script', passed_col.is_not(False)), 1), else_=0)),
+                func.sum(case((and_(is_completed, operation=='attributes', skipped_col.is_(True)), 1), else_=0)),
+                func.sum(case((and_(ProjectWorkItem.status.in_(('failed','retry_wait')),retrying_items()), 1), else_=0)),
             )
+            .join(ProjectWorkJob,ProjectWorkJob.id==ProjectWorkItem.job_id)
             .where(cond)
             .group_by(ProjectWorkItem.job_id, ProjectWorkItem.status)
         )).all()
@@ -231,9 +276,10 @@ async def summaries(db, jobs_list):
             link_rows = (await db.execute(select(
                 ProjectWorkItem.job_id,
                 ProjectWorkItem.result['attribute_job_id'].as_string(),
-                ProjectWorkItem.result['detected_count'].as_integer(),
-                ProjectWorkItem.result['skipped_annotated_count'].as_integer(),
-            ).where(cond))).all()
+                func.sum(ProjectWorkItem.result['detected_count'].as_integer()),
+                func.sum(ProjectWorkItem.result['skipped_annotated_count'].as_integer()),
+            ).where(cond,ProjectWorkItem.result.is_not(None)).group_by(
+                ProjectWorkItem.job_id,ProjectWorkItem.result['attribute_job_id'].as_string()))).all()
             for jid, attr_jid, det_cnt, skip_cnt in link_rows:
                 det_links_by_job[jid].append((attr_jid, det_cnt, skip_cnt))
                 if attr_jid:
@@ -390,7 +436,11 @@ async def summaries(db, jobs_list):
         reference = job.options.get('attribute_example')
         if reference:
             result['example'] = {key: reference[key] for key in ('asset_id', 'original_name', 'annotation_version')}
-        results.append(result)
+        active_statuses=('pending','running','retry_wait')
+        active=not result['total'] or bool(retrying_total or any(raw_merged.get(st) for st in active_statuses))
+        if job.operation=='detect_attributes':
+            active=active or any(child_status_by_job[cid].get(st) for cid in child_ids for st in active_statuses)
+        results.append((job,result,job_related_map[job.id],active))
     return results
 
 
@@ -428,6 +478,7 @@ async def delete_job(db,project,job_id):
         raise HTTPException(409,'任务仍在等待或处理中，请完成或取消后删除')
     # Keep item results for crop provenance and project vector search.
     job.options={**job.options,'queue_deleted':True}
+    mark_summary_changed(db,job.id)
     await db.commit()
 
 
@@ -453,6 +504,7 @@ async def action_job(db,project,job_id,action):
         if child and action=='cancel':
             children=(await db.scalars(select(ProjectWorkItem).join(ProjectWorkJob).where(ProjectWorkJob.id==UUID(child),
                 ProjectWorkJob.project_id==project.id,ProjectWorkItem.status.in_(['pending','running','retry_wait'])).with_for_update())).all()
+            mark_summary_changed(db,UUID(child))
             for entry in children:entry.status='cancelled';entry.attempt+=1;entry.error='上游批次已取消';count+=1
         if action=='cancel' and item.status in ('pending','running','retry_wait'):
             item.status='cancelled';item.attempt+=1;item.error='已取消';count+=1
@@ -460,16 +512,23 @@ async def action_job(db,project,job_id,action):
             item.status='pending';item.attempt+=1;item.error=None;count+=1
             if item.result and 'retry_at' in item.result:
                 item.result={k:v for k,v in item.result.items() if k!='retry_at'} or None
+    for jid in {job.id,*(item.job_id for item in items)}:
+        mark_summary_changed(db,jid)
     await db.commit()
     return {'changed_count':count}
 
 
 async def read_content(asset):
-    with await get_storage().get_file(asset.blob_path) as file:content=file.read()
-    if hashlib.sha256(content).hexdigest()!=asset.content_hash:
+    with await get_storage().get_file(asset.blob_path) as file:
+        return await asyncio.to_thread(_read_verified_content,file,asset.content_hash,asset.width,asset.height)
+
+
+def _read_verified_content(file,digest,width,height):
+    content=file.read()
+    if hashlib.sha256(content).hexdigest()!=digest:
         raise HTTPException(409,'图片内容与记录不一致，请重新导入')
     with Image.open(BytesIO(content)) as image:
-        if image.size!=(asset.width,asset.height):raise HTTPException(409,'图片尺寸已变更')
+        if image.size!=(width,height):raise HTTPException(409,'图片尺寸已变更')
     return content
 
 
@@ -555,7 +614,7 @@ async def persist_derived_crops(db, project, asset, raw_crops, *, expansion=0.0,
     prepared = []
     for crop in raw_crops:
         raw = crop.pop('content')
-        digest = hashlib.sha256(raw).hexdigest()
+        digest = await asyncio.to_thread(lambda: hashlib.sha256(raw).hexdigest())
         parent_crop = (asset.device_info or {}).get('crop') or {}
         parent_region = parent_crop.get('root_region') or parent_crop.get('region') or [0, 0, asset.width, asset.height]
         region = crop.get('region') or [0, 0, crop['width'], crop['height']]
@@ -604,8 +663,8 @@ async def persist_derived_crops(db, project, asset, raw_crops, *, expansion=0.0,
         entry['path'] = path
         await storage.save_file(BytesIO(entry['raw']), path)
 
-    # Now acquire Project FOR UPDATE lock solely for quick DB metadata registration.
-    await db.scalar(select(Project).where(Project.id == project.id).with_for_update())
+    # Serialize crop registration without conflicting with project foreign-key checks.
+    await db.scalar(select(Project.id).where(Project.id == project.id).with_for_update(key_share=True))
     final_hashes = sorted({entry['digest'] for entry in prepared})
     existing = {}
     for cond in iter_id_conditions(db, Asset.content_hash, final_hashes):
@@ -652,7 +711,6 @@ async def persist_derived_crops(db, project, asset, raw_crops, *, expansion=0.0,
 
 
 async def _save_auto_boxes_if_editable(db, project, asset, boxes, work):
-    project = await db.scalar(select(Project).where(Project.id == project.id).with_for_update().execution_options(populate_existing=True))
     try:
         require_annotation_asset(project, asset)
     except HTTPException:
@@ -664,7 +722,9 @@ async def _save_auto_boxes_if_editable(db, project, asset, boxes, work):
     det_source = ((current.review_by_kind or {}).get('detection_source') or current.annotation_source) if current else None
     if current and (det_source == 'manual' or current.status_for('detection') != 'pending' or current.reviewer_id is not None):
         return {'source_annotation_preserved': True}
-    await register_detection_labels(db, project, boxes)
+    if any(box['label'] not in ((project.label_schema or {}).get('labels') or []) for box in boxes):
+        project = await db.scalar(select(Project).where(Project.id == project.id).with_for_update(key_share=True).execution_options(populate_existing=True))
+        await register_detection_labels(db, project, boxes)
     annotation = await save_annotation(db, asset, {'boxes': boxes, 'negative': not boxes}, current.version if current else 0,
                                        work['user_id'], source='auto', kind='detection')
     return {'annotation_id': str(annotation.id)}
@@ -862,6 +922,25 @@ async def _fail_unexpected(sessions, work):
                 await db.commit()
     except Exception:
         logger.exception('Failed to persist fallback error state for item %s', work['item_id'])
+
+
+def _encode_detection_crops(content,boxes,width,height,work,options,req_labels,labels):
+    crops=[];source_boxes=[];filtered_count=0
+    with Image.open(BytesIO(content)) as image:
+        image=image.convert('RGB')
+        for box in boxes:
+            if work['operation']=='detect_attributes' and box['label'] not in req_labels:continue
+            if labels and box['label'] not in labels:continue
+            if options.get('save_input_boxes'):source_boxes.append(box)
+            region=crop_region(box,width,height,options['expansion'])
+            if max(region[2]-region[0],region[3]-region[1])<options.get('min_crop_long_edge',0):
+                filtered_count+=1
+                continue
+            metadata=PngImagePlugin.PngInfo()
+            metadata.add_text('project_crop',json.dumps([str(work['project_id']),str(work['asset_id']),region]))
+            output=BytesIO();image.crop(region).save(output,'PNG',pnginfo=metadata)
+            crops.append(dict(content=output.getvalue(),width=region[2]-region[0],height=region[3]-region[1],region=list(region),box=box))
+    return {'crops':crops,'filtered_count':filtered_count,'source_boxes':source_boxes}
 
 
 async def process_one(sessions,client):
@@ -1092,23 +1171,8 @@ async def process_one(sessions,client):
                     elif not boxes:outcome['reason']='未检出目标，已保存为待审核的候选负样本'
                     await finish(sessions,work,outcome,None)
                     return True
-                crops=[];source_boxes=[];filtered_count=0
                 labels={config.label_mapping.get(label,label) for label in req_labels}
-                with Image.open(BytesIO(content)) as image:
-                    image=image.convert('RGB')
-                    for box in detection['boxes']:
-                        if work['operation']=='detect_attributes' and box['label'] not in req_labels:continue
-                        if labels and box['label'] not in labels:continue
-                        if options.get('save_input_boxes'):source_boxes.append(box)
-                        region=crop_region(box,width,height,options['expansion'])
-                        if max(region[2]-region[0],region[3]-region[1])<options.get('min_crop_long_edge',0):
-                            filtered_count+=1
-                            continue
-                        metadata=PngImagePlugin.PngInfo()
-                        metadata.add_text('project_crop',json.dumps([str(work['project_id']),str(work['asset_id']),region]))
-                        output=BytesIO();image.crop(region).save(output,'PNG',pnginfo=metadata)
-                        crops.append(dict(content=output.getvalue(),width=region[2]-region[0],height=region[3]-region[1],region=list(region),box=box))
-                result={'crops':crops,'filtered_count':filtered_count,'source_boxes':source_boxes}
+                result=await asyncio.to_thread(_encode_detection_crops,content,detection['boxes'],width,height,work,options,req_labels,labels)
         except asyncio.CancelledError:
             raise
         except HTTPException as exc:

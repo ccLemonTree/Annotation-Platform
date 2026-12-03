@@ -3,13 +3,14 @@ import type {ReactNode} from 'react';
 import { Link,useParams } from 'react-router-dom';
 import { Alert,Spin } from 'antd';
 import { getAsset,type Asset } from '../api/assets';
-import { getProject,type Project } from '../api/projects';
+import { getCachedProject,getProject,type Project } from '../api/projects';
 import DetectionWorkspace from './DetectionWorkspace';
 import ImageAnnotationWorkspace from './ImageAnnotationWorkspace';
 import ProjectWorkflow from '../components/ProjectWorkflow';
 import { useCurrentUser } from '../components/currentUser';
 import {getAttributeOptions,getCropLabels} from '../api/objectAttributes';
 import AnnotationStage,{AnnotationFullscreenButton} from '../components/AnnotationStage';
+import { preloadImageBlob } from '../utils/imageBlobCache';
 import useAnnotationImageView from '../components/useAnnotationImageView';
 
 export default function AnnotationWorkspace(){
@@ -38,15 +39,18 @@ export default function AnnotationWorkspace(){
     return()=>{active=false;};
   },[projectId,taskType,attributeSchema,optionsReload]);
   useEffect(()=>{let active=true;
-    getAsset(assetId!).then(async asset=>({asset,project:await getProject(asset.project_id)})).then(result=>{if(active)setData(result);})
+    if(!assetId)return;
+    preloadImageBlob(`/api/assets/${assetId}/content?preview=true`);
+    getAsset(assetId).then(async asset=>({asset,project:getCachedProject(asset.project_id)??await getProject(asset.project_id)}))
+      .then(result=>{if(active)setData(result);})
       .catch(()=>{if(active)setError({id:assetId!,message:'图片或项目读取失败，请返回项目重新打开'});});return()=>{active=false;};
   },[assetId]);
   let content:ReactNode;
   if(error&&error.id===assetId)content=<div className="annotation-stage-status"><Alert type="error" title={error.message} action={<Link to="/annotations">返回标注项目</Link>}/><AnnotationFullscreenButton/></div>;
-  else if(!data||data.asset.id!==assetId&&mode!=='detection')content=<div className="annotation-stage-status"><Spin/><AnnotationFullscreenButton/></div>;
+  else if(!data)content=<div className="annotation-stage-status"><Spin/><AnnotationFullscreenButton/></div>;
   else if(data.asset.id===assetId&&data.project.label_schema?.annotation_scope==='crops'&&data.asset.source_type!=='model_crop')content=<div className="annotation-stage-status"><Alert type="info" title="此项目仅标注裁剪图，原图不在标注队列中" action={<Link to={admin?`/projects/${data.project.id}/images`:'/annotations'}>{admin?'选择项目裁剪图':'返回标注项目'}</Link>}/><AnnotationFullscreenButton/></div>;
   else if(taskType==='segmentation')content=<Alert type="info" title="图像分割标注暂不支持"/>;
   else content=<><ProjectWorkflow project={data.project} active="annotate"/>
-    {mode==='image'?<ImageAnnotationWorkspace key={assetId} {...data} cropLabels={cropLabels} imageView={imageView} setImageView={setImageView} suggestions={options?.projectId===projectId?options?.values:{}} suggestionsError={options?.projectId===projectId?options?.error:undefined} onRefreshSuggestions={()=>setOptionsReload(v=>v+1)}/>:<DetectionWorkspace initial={data} cropLabels={cropLabels} imageView={detectionView} setImageView={setDetectionView}/>}</>;
+    {mode==='image'?<ImageAnnotationWorkspace {...data} routeAssetId={assetId} cropLabels={cropLabels} imageView={imageView} setImageView={setImageView} suggestions={options?.projectId===projectId?options?.values:{}} suggestionsError={options?.projectId===projectId?options?.error:undefined} onRefreshSuggestions={()=>setOptionsReload(v=>v+1)}/>:<DetectionWorkspace initial={data} cropLabels={cropLabels} imageView={detectionView} setImageView={setDetectionView}/>}</>;
   return <AnnotationStage>{content}</AnnotationStage>;
 }
