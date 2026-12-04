@@ -80,6 +80,7 @@ class Asset(Base):
     __table_args__ = (
         UniqueConstraint("project_id", "content_hash", name="uq_asset_project_content"),
         Index('ix_assets_project_created', 'project_id', text('created_at DESC'), text('id DESC')),
+        Index('ix_assets_project_image', 'project_id', 'image_id'),
         Index('ix_assets_project_status_created', 'project_id', 'annotation_status', text('created_at DESC'), text('id DESC')),
         Index('ix_assets_project_source_created', 'project_id', 'source_type', text('created_at DESC'), text('id DESC')),
         Index('ix_assets_project_lower_name', 'project_id', text('lower(original_name)')),

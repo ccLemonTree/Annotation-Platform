@@ -1,0 +1,110 @@
+from uuid import uuid4
+
+import pytest
+from sqlalchemy import event
+
+from models import Asset, ImageCollection, ImageCollectionMember, LibraryImage
+from services.image_library import attach_workflow_crops
+
+
+@pytest.mark.asyncio
+async def test_asset_totals_reuse_count_and_follow_committed_writes(
+    client, auth_headers, test_engine, test_db, test_project, test_asset, mock_image_data,
+):
+    params = {'project_id': str(test_project.id), 'page_size': 1}
+    counts = []
+
+    def record_count(conn, cursor, sql, params, context, executemany):
+        if 'count(' in sql.lower() and 'FROM assets' in sql:
+            counts.append(sql)
+
+    def read(**query):
+        response = client.get('/api/assets', headers=auth_headers, params={**params, **query})
+        assert response.status_code == 200, response.text
+        return response.json()['total']
+
+    event.listen(test_engine.sync_engine, 'before_cursor_execute', record_count)
+    try:
+        assert read() == read(page=2) == 1
+        assert len(counts) == 1
+        assert read(q='not found') == 0
+        uploaded = client.post('/api/assets/upload', params={'project_id': params['project_id']},
+            files={'file': ('second.jpg', mock_image_data, 'image/jpeg')}, headers=auth_headers)
+        assert uploaded.status_code == 201, uploaded.text
+        assert read() == read(image_kind='originals') == 2
+        assert client.delete(f'/api/assets/{test_asset.id}', headers=auth_headers).status_code == 204
+        assert read() == read(image_kind='originals') == 1
+        crop = Asset(original_name='crop.jpg', blob_path='crop.jpg', content_hash='crop',
+            file_size=1, source_type='model_crop')
+        await attach_workflow_crops(test_db, test_project.id, test_project.tenant_id, [crop])
+        await test_db.commit()
+        assert read() == 2
+        assert read(image_kind='crops') == read(image_kind='originals') == 1
+    finally:
+        event.remove(test_engine.sync_engine, 'before_cursor_execute', record_count)
+
+
+@pytest.mark.asyncio
+async def test_asset_total_expires_for_writes_outside_project_counter(
+    client, auth_headers, test_db, test_project, test_asset, monkeypatch,
+):
+    from api import asset_routes
+
+    clock = 100
+    monkeypatch.setattr(asset_routes, 'monotonic', lambda: clock)
+    query = {'project_id': str(test_project.id), 'page_size': 1}
+    assert client.get('/api/assets', headers=auth_headers, params=query).json()['total'] == 1
+    test_db.add(Asset(project_id=test_project.id, original_name='raw.jpg', blob_path='raw.jpg',
+        content_hash='raw', file_size=1, source_type='upload'))
+    await test_db.commit()
+    clock += asset_routes.ASSET_TOTAL_TTL + 1
+    assert client.get('/api/assets', headers=auth_headers, params=query).json()['total'] == 2
+
+
+@pytest.mark.asyncio
+async def test_project_collections_keep_both_legacy_crop_root_ids(client, auth_headers, test_db, test_project):
+    test_project.label_schema = {'annotation_scope': 'crops'}
+    groups = [ImageCollection(tenant_id=test_project.tenant_id, name=name) for name in ('image', 'asset', 'unrelated')]
+    images = [LibraryImage(tenant_id=test_project.tenant_id, original_name='x.jpg', blob_path='x.jpg',
+        content_hash=str(uuid4()), file_size=1, source_type='upload') for _ in groups]
+    test_db.add_all([*groups, *images])
+    await test_db.flush()
+    root = Asset(id=uuid4(), project_id=test_project.id, image_id=images[1].id, original_name='root.jpg',
+        blob_path='root.jpg', content_hash='root', file_size=1, source_type='upload')
+    test_db.add_all([root, *(ImageCollectionMember(collection_id=group.id, image_id=image.id)
+        for group, image in zip(groups, images, strict=True))])
+    for parent in (images[0].id, root.id):
+        test_db.add(Asset(project_id=test_project.id, original_name='crop.jpg', blob_path='crop.jpg',
+            content_hash=str(parent), file_size=1, source_type='model_crop', device_info={'parent_image_id': str(parent)}))
+    await test_db.commit()
+    for include, names in [(False, []), (True, ['asset', 'image'])]:
+        result = client.get('/api/assets/collections', headers=auth_headers,
+            params={'project_id': str(test_project.id), 'include_source_collections': include})
+        assert result.status_code == 200, result.text
+        assert [row['name'] for row in result.json()] == names
+
+
+@pytest.mark.asyncio
+async def test_project_platform_options_scan_assets_once(client, auth_headers, test_engine, test_db, test_project):
+    for index, info in enumerate([
+        {'platform_name': 'primary', 'sources': [{'plat_id': 'legacy'}, {'platform_name': ''}]},
+        {'platform_name': '', 'plat_id': 'direct-fallback', 'sources': [{'platform_name': 'primary'}]},
+        {'sources': [{'platform_name': ''}]},
+    ]):
+        test_db.add(Asset(project_id=test_project.id, original_name='x.jpg', blob_path='x.jpg',
+            content_hash=str(index), file_size=1, source_type='upload', device_info=info))
+    await test_db.commit()
+    asset_reads = []
+
+    def record_assets(conn, cursor, sql, params, context, executemany):
+        asset_reads.append(sql.count('FROM assets'))
+
+    event.listen(test_engine.sync_engine, 'before_cursor_execute', record_assets)
+    try:
+        result = client.get('/api/images/source-platforms', headers=auth_headers,
+            params={'project_id': str(test_project.id)})
+    finally:
+        event.remove(test_engine.sync_engine, 'before_cursor_execute', record_assets)
+    assert result.status_code == 200, result.text
+    assert result.json() == ['direct-fallback', 'legacy', 'primary', '@upload']
+    assert sum(asset_reads) == 1

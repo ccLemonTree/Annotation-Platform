@@ -13,11 +13,11 @@ export interface LibraryImage {
   device_info?:Record<string,unknown>|null;
 }
 export type ImageFilters = {platform_name?:string;device_name?:string;scene?: string; scene_status?: string;q?: string; collection_id?: string; source_type?: string; source_project_id?:string;label?:string;review_status?:'approved'|'approved_or_pending';batch_id?: string; created_from?: string; created_to?: string; page?: number; page_size?: number};
-export async function getImageSourcePlatforms(collection_id?:string,project_id?:string):Promise<string[]> {
-  return (await apiClient.get('/api/images/source-platforms',{params:{collection_id,project_id}})).data;
+export async function getImageSourcePlatforms(collection_id?:string,project_id?:string,signal?:AbortSignal):Promise<string[]> {
+  return (await apiClient.get('/api/images/source-platforms',{params:{collection_id,project_id},signal,skipErrorToast:!!signal})).data;
 }
 export async function getImages(params: ImageFilters & {reuse_project_id?:string}, signal?:AbortSignal): Promise<PaginatedResponse<LibraryImage>> {
-  return (await apiClient.get('/api/images',{params,signal})).data;
+  return (await apiClient.get('/api/images',{params,signal,skipErrorToast:!!signal})).data;
 }
 export async function getImageSelection(filters: ImageFilters, exclude_project_id?: string, signal?: AbortSignal): Promise<{image_ids:string[];total:number}> {
   return (await apiClient.get('/api/images/selection',{params:{...filters,page:undefined,page_size:undefined,exclude_project_id},signal})).data;
@@ -61,8 +61,8 @@ export interface ImageIngestConfig {
   classification_enabled:boolean;base_url:string;model:string;scenes:string[];min_long_edge:number;revision?:number;scene_prompt?:string;
   scene_groups?:SceneGroup[];
 }
-export async function getImageIngestSettings(collectionId?:string):Promise<ImageIngestConfig> {
-  return (await apiClient.get('/api/images/ingest-settings',{params:{collection_id:collectionId}})).data;
+export async function getImageIngestSettings(collectionId?:string,signal?:AbortSignal):Promise<ImageIngestConfig> {
+  return (await apiClient.get('/api/images/ingest-settings',{params:{collection_id:collectionId},signal})).data;
 }
 export async function saveImageIngestSettings(config:ImageIngestConfig,collectionId?:string):Promise<ImageIngestConfig> {
   return (await apiClient.put('/api/images/ingest-settings',config,{params:{collection_id:collectionId}})).data;

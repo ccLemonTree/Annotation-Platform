@@ -2,7 +2,7 @@
 from datetime import datetime,timezone,timedelta
 from uuid import UUID,uuid4
 from fastapi import Request, APIRouter,Depends,File,Form,UploadFile,HTTPException,Response
-from sqlalchemy import select,func,delete,true,case,literal,or_
+from sqlalchemy import select,func,delete,case,literal,or_
 from sqlalchemy.ext.asyncio import AsyncSession
 from api.deps import get_current_user,get_tenant_id,get_current_superuser
 from api.asset_routes import read_upload, image_content
@@ -371,10 +371,12 @@ async def source_platforms(collection_id:UUID|None=None,project_id:UUID|None=Non
         table=LibraryImage
     sources,field=image_sources(db,table.device_info)
     def name(value):return func.coalesce(func.nullif(field(value,'platform_name'),''),field(value,'plat_id'))
-    direct=select(name(table.device_info).label('name')).where(*conditions)
-    expanded=select(name(sources.c.value).label('name')).select_from(table).join(sources,true()).where(*conditions)
-    names=sorted(value for value in (await db.scalars(direct.union(expanded))).all() if value)
-    if await db.scalar(select(table.id).where(*conditions,image_source_condition(db,'@upload',info=table.device_info)).limit(1)):
+    direct,expanded=name(table.device_info),name(sources.c.value)
+    # Join named sources only so a row with neither kind of platform still represents a local upload.
+    rows=(await db.execute(select(direct,expanded).select_from(table)
+        .outerjoin(sources,expanded!='').where(*conditions).distinct())).all()
+    names=sorted({name for row in rows for name in row if name})
+    if any(not direct and not expanded for direct,expanded in rows):
         names.append('@upload')
     return names
 

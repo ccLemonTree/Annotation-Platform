@@ -1,11 +1,13 @@
 """Asset CRUD and image uploads through the shared storage backend."""
 import asyncio
 import hashlib
+from collections import OrderedDict
 from io import BytesIO
 from pathlib import Path
 from urllib.parse import quote
 from uuid import UUID
 from typing import Annotated, Literal
+from time import monotonic
 from services.annotation_scope import eligible_assets,require_annotation_asset
 from services.project_access import project_condition
 from services.scene_categories import scene_result_status
@@ -32,6 +34,9 @@ from services.storage import get_storage, LocalStorage
 
 router = APIRouter()
 ASSET_ORDER = (Asset.created_at.desc(), Asset.id.desc())
+ASSET_TOTAL_TTL = 15
+ASSET_TOTAL_CACHE_SIZE = 256
+_asset_totals = OrderedDict()
 IMAGE_TYPES = {"JPEG": ("jpg", "image/jpeg"), "PNG": ("png", "image/png"),
                "BMP": ("bmp", "image/bmp"), "WEBP": ("webp", "image/webp")}
 
@@ -235,10 +240,30 @@ async def list_assets(response:Response,project_id: UUID = Query(...), annotatio
     if review_status:response.headers['X-Annotation-Review-Filter']='1'
     if collection_id:response.headers['X-Asset-Collection-Filter']='1'
     if scene:response.headers['X-Asset-Scene-Filter']='1'
-    total = await db.scalar(select(func.count(Asset.id)).where(*conditions))
     result = await db.execute(select(Asset).where(*conditions).order_by(*ASSET_ORDER)
                               .offset(pagination.skip).limit(pagination.limit))
-    return PaginatedResponse(items=await asset_responses(db,result.scalars().all(),tenant_id), total=total, page=pagination.page, page_size=pagination.page_size)
+    assets = result.scalars().all()
+    end = pagination.skip + len(assets)
+    if len(assets) < pagination.limit and (assets or not pagination.skip):
+        total = end
+    else:
+        simple = scope == 'all' and len(conditions) == (1 if image_kind == 'all' else 2)
+        # shortcut: project counters invalidate normal writes; out-of-band writes expire in 15 seconds.
+        key = (tenant_id, project_id, image_kind)
+        version = (project.total_assets, project.updated_at)
+        now = monotonic()
+        cached = _asset_totals.get(key) if simple else None
+        if cached and cached[0] == version and now < cached[1] and (not assets or cached[2] >= end):
+            total = cached[2]
+            _asset_totals.move_to_end(key)
+        else:
+            total = await db.scalar(select(func.count()).select_from(Asset).where(*conditions))
+            if simple:
+                _asset_totals[key] = (version, monotonic() + ASSET_TOTAL_TTL, total)
+                _asset_totals.move_to_end(key)
+                if len(_asset_totals) > ASSET_TOTAL_CACHE_SIZE:
+                    _asset_totals.popitem(last=False)
+    return PaginatedResponse(items=await asset_responses(db,assets,tenant_id), total=total, page=pagination.page, page_size=pagination.page_size)
 
 @router.get('/selection')
 async def select_all_assets(response:Response,project_id:UUID,scope:Literal['all','annotation']='all',image_kind:Literal['all','originals','crops']='all',
@@ -269,16 +294,21 @@ async def select_all_assets(response:Response,project_id:UUID,scope:Literal['all
 async def project_collections(project_id:UUID,include_source_collections:bool=False,tenant_id:int=Depends(get_tenant_id),
     db:AsyncSession=Depends(get_db),current_user:User=Depends(get_current_user)):
     project=await scoped_project(db,project_id,tenant_id)
-    members=ImageCollectionMember.image_id
-    matching=members.in_(select(Asset.image_id).where(Asset.project_id==project_id,eligible_assets(project)))
+    members=select(1).select_from(ImageCollectionMember).where(
+        ImageCollectionMember.collection_id==ImageCollection.id).correlate(ImageCollection)
+    # Keep the lookup correlated so each candidate member probes both index columns.
+    linked=select(1).where(Asset.project_id==project_id,Asset.image_id==ImageCollectionMember.image_id,
+        eligible_assets(project)).correlate(ImageCollectionMember).limit(1).scalar_subquery()
+    matching=members.where(linked.is_not(None)).limit(1).scalar_subquery().is_not(None)
     if include_source_collections:
-        roots=select(collection_key(Asset.device_info['parent_image_id'].as_string())).where(
-            Asset.project_id==project_id,Asset.source_type=='model_crop')
-        matching=or_(matching,collection_key(members).in_(roots),members.in_(select(Asset.image_id).where(
-            Asset.project_id==project_id,Asset.source_type!='model_crop',collection_key(Asset.id).in_(roots))))
+        roots=select(collection_key(Asset.device_info['parent_image_id'].as_string()).label('parent_id')).where(
+            Asset.project_id==project_id,Asset.source_type=='model_crop').cte()
+        image_id=ImageCollectionMember.image_id
+        matching=or_(matching,members.where(or_(collection_key(image_id).in_(select(roots.c.parent_id)),
+            image_id.in_(select(Asset.image_id).where(Asset.project_id==project_id,Asset.source_type!='model_crop',
+                collection_key(Asset.id).in_(select(roots.c.parent_id)))))).limit(1).exists())
     rows=(await db.execute(select(ImageCollection.id,ImageCollection.name)
-        .join(ImageCollectionMember,ImageCollectionMember.collection_id==ImageCollection.id)
-        .where(ImageCollection.tenant_id==tenant_id,matching).distinct().order_by(ImageCollection.name))).all()
+        .where(ImageCollection.tenant_id==tenant_id,matching).order_by(ImageCollection.name))).all()
     return [{'id':str(id),'name':name} for id,name in rows]
 
 @router.get("/{asset_id}", response_model=AssetResponse)

@@ -62,8 +62,8 @@ export const getAssets = async (params?: {
   platform_name?:string;device_name?:string;
   page?: number;
   page_size?: number;
-}&AssetAttributeFilters): Promise<PaginatedResponse<Asset>> => {
-  const response = await apiClient.get('/api/assets', { params,paramsSerializer:{indexes:null} });
+}&AssetAttributeFilters, signal?:AbortSignal): Promise<PaginatedResponse<Asset>> => {
+  const response = await apiClient.get('/api/assets', { params,paramsSerializer:{indexes:null},signal,skipErrorToast:!!signal });
   // Older backends ignore unknown query parameters; never present an unfiltered queue as filtered.
   if(params?.label&&response.headers['x-annotation-label-filter']!=='1')throw Error('后台尚未启用标签筛选');
   if(params?.crop_label?.length&&response.headers['x-asset-crop-label-filter']!=='1')throw Error('后台尚未启用切图标签筛选');
@@ -175,8 +175,8 @@ export const getAssetNeighbors = async (assetId: string,label?:string,review_sta
   return response.data;
 };
 
-export const getProjectAssetCollections = async(projectId:string,includeSourceCollections?:boolean):Promise<{id:string;name:string}[]> =>
-  (await apiClient.get('/api/assets/collections',{params:{project_id:projectId,include_source_collections:includeSourceCollections}})).data;
+export const getProjectAssetCollections = async(projectId:string,includeSourceCollections?:boolean,signal?:AbortSignal):Promise<{id:string;name:string}[]> =>
+  (await apiClient.get('/api/assets/collections',{params:{project_id:projectId,include_source_collections:includeSourceCollections},signal,skipErrorToast:!!signal})).data;
 
 // 删除资产
 export const deleteAsset = async (assetId: string): Promise<void> => {

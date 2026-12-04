@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { Link, useParams, useSearchParams } from 'react-router-dom';
 import { Alert, App, AutoComplete, Button, Card, Checkbox, Collapse, Input, Modal, Select, Space, Table, Tag } from 'antd';
 import { DeleteOutlined, UploadOutlined } from '@ant-design/icons';
@@ -31,9 +31,13 @@ const listReadError = '图片列表读取失败，请重试';
 const sceneStatus=(row:Row)=>sceneResultStatus(row.scene_metadata?.basis==='device_name'&&typeof row.scene_metadata.device_scene_status==='string'?row.scene_metadata.device_scene_status:row.scene_status||'unclassified',row.scene_labels);
 const sceneStatusLabel=(row:Row)=>row.scene_metadata?.name_confirmation_required?'设备名待确认':row.scene_metadata?.basis==='device_name'?({unclassified:'待设备分类',pending:'待设备分类',processing:'设备分类中',completed:'已分类',unmatched:'未匹配场景',failed:'设备分类失败'} as Record<string,string>)[sceneStatus(row)]:({unclassified:'未分类',pending:'待分类',processing:'分类中',completed:'已分类',unmatched:'未匹配场景',failed:'分类失败'} as Record<string,string>)[sceneStatus(row)];
 export default function AssetsPage() {
+  const { projectId } = useParams();
+  return <AssetsView key={projectId??'library'} projectId={projectId}/>;
+}
+
+function AssetsView({projectId}:{projectId?:string}) {
   const admin=useCurrentUser()?.role==='admin';
   const { message: notice, modal } = App.useApp();
-  const { projectId } = useParams();
   const [params]=useSearchParams();
   const workJobId=projectId?params.get('work_job_id')||undefined:undefined;
   const resultKind=params.get('kind');
@@ -48,6 +52,8 @@ export default function AssetsPage() {
   const [newOpen,setNewOpen]=useState(false),[newName,setNewName]=useState('');
   const [collections,setCollections] = useState<ImageCollection[]>([]);
   const [projectCollections,setProjectCollections] = useState<{id:string;name:string}[]>([]);
+  const [filtersOpen,setFiltersOpen]=useState(false);
+  const collectionsRevision=useRef(-1),projectCollectionsRevision=useRef(-1);
   const [uploadName,setUploadName] = useState(()=>{const now=new Date();return String(now.getMonth()+1).padStart(2,'0')+String(now.getDate()).padStart(2,'0');});
   const [groupOpen,setGroupOpen] = useState(false), [groupName,setGroupName] = useState('');
   const [projects,setProjects] = useState<Project[]>([]);
@@ -58,44 +64,50 @@ export default function AssetsPage() {
   const [page,setPage] = useState(1), [pageSize,setPageSize] = useState(20), [total,setTotal] = useState(0);
   const [selected,setSelected] = useState<React.Key[]>([]);
   const [loading,setLoading] = useState(false), [busy,setBusy] = useState(false);
+  const [listFailed,setListFailed]=useState(false);
   const [error,setError] = useState('');
   const [uploadBusy,setUploadBusy] = useState(false);
   const [uploadOpen,setUploadOpen] = useState(false), [associateOpen,setAssociateOpen] = useState(false);
   const [target,setTarget] = useState<string>();
   const [includeImported,setIncludeImported]=useState(false);
   const [reload,setReload] = useState(0);
-  const [sceneRevision,setSceneRevision] = useState(0);
+  const [listRevision,setListRevision] = useState(0);
   const [imageKind,setImageKind]=useState<'all'|'originals'|'crops'>('all');
+  const [previousWorkJobId,setPreviousWorkJobId]=useState(workJobId);
+  if(previousWorkJobId!==workJobId){
+    setPreviousWorkJobId(workJobId);setPage(1);setSelected([]);
+  }
   if(imageKind!=='all')annotationSearch.set('image_kind',imageKind);
   if(filters.collection_id)annotationSearch.set('collection_id',filters.collection_id);
   const previewScope=JSON.stringify([projectId,workJobId,filters,page,pageSize,imageKind]);
   const [preview,setPreview] = useState<{index:number;scope:string}>();
   if(preview&&preview.scope!==previewScope)setPreview(undefined);
   useEffect(()=>{
-    if(!rows.some(row=>['pending','processing'].includes(sceneStatus(row))))return;
-    const timer=setTimeout(()=>setSceneRevision(n=>n+1),3000);
+    if(loading||listFailed||!rows.some(row=>['pending','processing'].includes(sceneStatus(row))))return;
+    const timer=setTimeout(()=>setListRevision(n=>n+1),3000);
     return ()=>clearTimeout(timer);
-  },[projectId,rows]);
+  },[loading,listFailed,rows]);
+  const needCollections=!projectId||filtersOpen||uploadOpen;
   useEffect(()=>{
+    if(!needCollections||collectionsRevision.current===reload)return;
     const request=new AbortController();
-    getImageCollections(request.signal).then(items=>{if(!request.signal.aborted)setCollections(items);})
+    getImageCollections(request.signal).then(items=>{
+      if(!request.signal.aborted){setCollections(items);collectionsRevision.current=reload;}
+    })
       .catch(()=>{if(!request.signal.aborted)setError('图片集列表读取失败，请刷新重试');});
     return ()=>request.abort();
-  },[reload,projectId]);
+  },[reload,needCollections]);
   useEffect(()=>{
-    if(!projectId)return;
-    let active=true;
-    getProjectAssetCollections(projectId).then(items=>{if(active)setProjectCollections(items);})
-      .catch(()=>{if(active)setError('项目图片集读取失败，请刷新重试');});
-    return ()=>{active=false;};
-  },[reload,projectId]);
+    if(!projectId||!filtersOpen||projectCollectionsRevision.current===reload)return;
+    const request=new AbortController();
+    getProjectAssetCollections(projectId,undefined,request.signal).then(items=>{
+      if(!request.signal.aborted){setProjectCollections(items);projectCollectionsRevision.current=reload;}
+    }).catch(()=>{if(!request.signal.aborted)setError('项目图片集读取失败，请重新展开重试');});
+    return ()=>request.abort();
+  },[reload,projectId,filtersOpen]);
   useEffect(() => {
+    if(projectId)return;
     let active=true;
-    setSelected([]);setFilters({});setPage(1);setNameQuery('');
-    if(projectId){
-      setProject(undefined);setPickerOpen(false);
-      return ()=>{active=false;};
-    }
     (async()=>{
       const items:Project[]=[];
       for(let page=1;;page++){
@@ -114,20 +126,26 @@ export default function AssetsPage() {
     return ()=>{active=false;};
   },[projectId,reload]);
   useEffect(()=>{
-    let active=true;setLoading(true);setError('');
-    const request=projectId ? getAssets({project_id:projectId,work_job_id:workJobId,page,page_size:pageSize,image_kind:imageKind,q:filters.q,collection_id:filters.collection_id,label:filters.label,scene:filters.scene,platform_name:filters.platform_name,device_name:filters.device_name}) : getImages({...filters,page,page_size:pageSize});
-    request.then(result=>{if(active){setRows(result.items);setTotal(result.total);}})
-      .catch(()=>{if(active)setError(listReadError);})
-      .finally(()=>{if(active)setLoading(false);});
-    return ()=>{active=false;};
-  },[projectId,workJobId,filters,page,pageSize,reload,sceneRevision,imageKind]);
-  useEffect(()=>{setSelected([]);setPage(1);},[workJobId]);
+    const controller=new AbortController();
+    const {signal}=controller;
+    const load=async()=>{
+      if(signal.aborted)return;
+      setLoading(true);setListFailed(false);
+      try{
+        const result=projectId ? await getAssets({project_id:projectId,work_job_id:workJobId,page,page_size:pageSize,image_kind:imageKind,q:filters.q,collection_id:filters.collection_id,label:filters.label,scene:filters.scene,platform_name:filters.platform_name,device_name:filters.device_name},signal) : await getImages({...filters,page,page_size:pageSize},signal);
+        if(!signal.aborted){setRows(result.items);setTotal(result.total);}
+      }catch{if(!signal.aborted)setListFailed(true);}
+      finally{if(!signal.aborted)setLoading(false);}
+    };
+    queueMicrotask(load);
+    return ()=>controller.abort();
+  },[projectId,workJobId,filters,page,pageSize,reload,listRevision,imageKind]);
   const filter=(next:ImageFilters)=>{setFilters(next);setPage(1);setSelected([]);};
   const batchCompleted=(ids:string[])=>{
     const done=new Set(ids);setSelected(keys=>keys.filter(key=>!done.has(String(key))));setReload(n=>n+1);
   };
   const currentCollection=collections.find(group=>group.id===filters.collection_id);
-  const sceneGroups=useSceneGroups(collections,filters.collection_id);
+  const sceneGroups=useSceneGroups(collections,filters.collection_id,!projectId||filtersOpen);
   const openUpload=()=>{
     const previous=collections.find(group=>group.name===localStorage.getItem('image-upload-collection'));
     setError('');setUploadName(project?.project_name||currentCollection?.name||previous?.name||collections[0]?.name||'');setUploadOpen(true);
@@ -210,7 +228,7 @@ export default function AssetsPage() {
     </Space>},
   ];
   let emptyImages: React.ReactNode;
-  if (error === listReadError) emptyImages = '图片列表暂不可用';
+  if (listFailed) emptyImages = '图片列表暂不可用';
   else if (workJobId || (projectId && imageKind !== 'all') || Object.values(filters).some(Boolean)) emptyImages = '没有符合条件的图片';
   else if (projectId) emptyImages = <span>暂无项目图片，可上传、复用或<Link to={`/projects/${projectId}/prepare`}>检测切图</Link>。</span>;
   else emptyImages = <span>图片库暂无图片。{admin?<Link to="/projects">项目上传与采集</Link>:<>请联系管理员上传图片，或查看<Link to="/projects">项目列表</Link>。</>}</span>;
@@ -227,6 +245,8 @@ export default function AssetsPage() {
       action={<Link to={`/projects/${projectId}/images`}>查看全部项目图片</Link>} style={{marginBottom:12}}/>}
     {uploadBusy&&<Alert type="info" showIcon title="图片正在上传，关闭上传窗口后仍会继续" description="请留在数据页；离开页面会暂停传输，再次选择相同文件可继续。" action={<Button size="small" onClick={()=>setUploadOpen(true)}>查看上传进度</Button>} style={{marginBottom:12}}/>}
     {error&&<Alert type="error" showIcon title={error} style={{marginBottom:12}}/>}
+    {listFailed&&<Alert type="error" showIcon title={listReadError} style={{marginBottom:12}}
+      action={<Button size="small" onClick={()=>setListRevision(n=>n+1)}>重试</Button>}/>}
     <div className="page-toolbar">
       <div className="page-toolbar-actions">
         {projectId&&<><Button type="primary" aria-label="上传到项目" disabled={!project} icon={<UploadOutlined/>} onClick={openUpload}>上传到项目</Button>{admin&&project?.id===projectId&&<ProjectUploadCurl key={projectId} projectId={projectId} detection={project.task_type==="detection"}/>}<Button disabled={!project} onClick={()=>setPickerOpen(true)}>复用已有数据</Button><Link aria-label="项目数据拉取" to={`/projects/${projectId}/capture`}>定时抓图 / 数据拉取</Link><Link to={`/projects/${projectId}/prepare`}>进入批量处理 →</Link></>}
@@ -240,7 +260,7 @@ export default function AssetsPage() {
         }}/>} 
       </div>
     </div>
-    {projectId&&project&&<Collapse style={{marginBottom:20}} items={[{key:'filters',label:'筛选与批量管理',children:<Space wrap><Select aria-label="项目图片来源" style={{width:180,maxWidth:'100%'}} value={imageKind} onChange={value=>{setImageKind(value);setPage(1);setSelected([]);}} options={[{value:'all',label:'全部项目图片'},{value:'originals',label:'仅原图'},{value:'crops',label:'仅裁剪图'}]}/>
+    {projectId&&project&&<Collapse style={{marginBottom:20}} onChange={keys=>setFiltersOpen(keys.includes('filters'))} items={[{key:'filters',label:'筛选与批量管理',children:<Space wrap><Select aria-label="项目图片来源" style={{width:180,maxWidth:'100%'}} value={imageKind} onChange={value=>{setImageKind(value);setPage(1);setSelected([]);}} options={[{value:'all',label:'全部项目图片'},{value:'originals',label:'仅原图'},{value:'crops',label:'仅裁剪图'}]}/>
       <AnnotationLabelFilter schema={project.label_schema} value={filters.label} onChange={label=>filter({...filters,label})}/>
       <SceneFilter label="项目图片场景" value={filters.scene} onChange={scene=>filter({...filters,scene})} groups={sceneGroups} scenes={rows.flatMap(row=>row.scene_labels||[])}/>
       <ImageSourceFilters value={filters} projectId={projectId} disabled={busy} onChange={filter}/>

@@ -14,9 +14,15 @@ export function collectionSceneGroups(collections:ImageCollection[],collectionId
   }
   return groups;
 }
-export function useSceneGroups(collections:ImageCollection[],collectionId?:string){
-  const [global,setGlobal]=useState<SceneGroup[]>([]);
-  useEffect(()=>{let active=true;getImageIngestSettings().then(config=>{if(active)setGlobal(configSceneGroups(config));}).catch(()=>{});return()=>{active=false;};},[]);
+export function useSceneGroups(collections:ImageCollection[],collectionId?:string,enabled=true){
+  const [global,setGlobal]=useState<SceneGroup[]>();
+  useEffect(()=>{
+    if(!enabled||global)return;
+    const request=new AbortController();
+    getImageIngestSettings(undefined,request.signal)
+      .then(config=>{if(!request.signal.aborted)setGlobal(configSceneGroups(config));}).catch(()=>{});
+    return()=>request.abort();
+  },[enabled,global]);
   return collectionSceneGroups(collections,collectionId,global);
 }
 export const sceneLabel=(scene:string,groups:SceneGroup[])=>{
