@@ -61,6 +61,7 @@ async def test_upload_batches_restore_separate_progress_and_survive_receipt_clea
     assert client.put(receipt+'/parts/0',headers=auth_headers,content=data).status_code==200
     assert client.post(receipt+'/complete',headers=auth_headers).status_code==200
     assert await process_one(async_sessionmaker(test_engine,expire_on_commit=False))
+    assert client.put(f'{url}/batches/{batch}/files/{keys[0]}/failed',headers=auth_headers).status_code==204
     assert client.put(f'{url}/batches/{batch}/files/{keys[1]}/failed',headers=auth_headers).status_code==204
     assert client.delete(receipt,headers=auth_headers).status_code==204
     records={item['id']:item for item in client.get(url+'/batches',headers=auth_headers,params=query).json()}
@@ -71,6 +72,62 @@ async def test_upload_batches_restore_separate_progress_and_survive_receipt_clea
     assert resumed.status_code==201 and resumed.json()['completed_keys']==[keys[0]]
     wrong=client.post(url+'/batches',headers=auth_headers,json={**payload,'batch_id':batch,'file_keys':keys[:2]})
     assert wrong.status_code==409
+
+
+@pytest.mark.asyncio
+async def test_single_image_imports_while_archive_read_is_blocked(client,auth_headers,mock_image_data,test_engine,monkeypatch):
+    import threading
+    import database
+    from services import image_uploads as uploads
+
+    url='/api/image-uploads'
+    data=mock_image_data.getvalue()
+    keys=[f'{i:064x}' for i in range(4979)]
+    group='并发入库测试'
+    response=client.post(url+'/batches',headers=auth_headers,json={'collection_name':group,'file_keys':keys})
+    assert response.status_code==201,response.text
+    batch=response.json()['id']
+
+    def complete(filename,content,key):
+        response=client.post(url,headers=auth_headers,json={'filename':filename,'size':len(content),
+            'chunk_hashes':[hashlib.sha256(content).hexdigest()],'collection_name':group,'batch_id':batch,'file_key':key})
+        assert response.status_code==200,response.text
+        receipt=url+'/'+response.json()['id']
+        assert client.put(receipt+'/parts/0',headers=auth_headers,content=content).status_code==200
+        assert client.post(receipt+'/complete',headers=auth_headers).status_code==200
+        return receipt
+
+    archive_receipt=complete('slow.zip',archive('zip',[('a.jpg',data)]),keys[0])
+    entered,release=threading.Event(),threading.Event()
+    original=uploads.check_archive
+
+    def blocked_archive(*args):
+        entered.set()
+        assert release.wait(15)
+        return original(*args)
+
+    async def wait_for_status(receipt,status):
+        while client.get(receipt,headers=auth_headers).json()['status']!=status:
+            await asyncio.sleep(.05)
+
+    monkeypatch.setattr(uploads,'check_archive',blocked_archive)
+    monkeypatch.setattr(database,'AsyncSessionLocal',async_sessionmaker(test_engine,expire_on_commit=False))
+    await uploads.start_worker()
+    try:
+        assert await asyncio.to_thread(entered.wait,5)
+        receipt=complete('single.jpg',data,keys[1])
+        await asyncio.wait_for(wait_for_status(receipt,'completed'),4)
+        assert client.get(archive_receipt,headers=auth_headers).json()['status']=='processing'
+        summary=client.get(url+'/batches',headers=auth_headers,params={'batch_id':batch}).json()[0]
+        assert [summary[field] for field in ('total','completed','processing','pending','remaining','failed')]==[4979,1,1,0,4978,0]
+        assert summary['archive_progress']=={'processed':1,'total':4979}
+        files=client.get(f'{url}/batches/{batch}/files',headers=auth_headers,params={'page_size':2}).json()
+        assert [(row['file_key'],row['status']) for row in files]==[(keys[0],'processing'),(keys[1],'completed')]
+        release.set()
+        await asyncio.wait_for(wait_for_status(archive_receipt,'completed'),4)
+    finally:
+        release.set()
+        await uploads.stop_worker()
 
 
 @pytest.mark.asyncio

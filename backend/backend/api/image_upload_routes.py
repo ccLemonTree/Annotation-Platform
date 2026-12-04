@@ -6,7 +6,7 @@ from uuid import UUID
 from typing import Literal
 from fastapi import APIRouter,Depends,HTTPException,Request,Response,Query
 from pydantic import BaseModel,Field,field_validator
-from sqlalchemy import case,delete,insert,select,func
+from sqlalchemy import case,delete,insert,select,update,func
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 from api.deps import get_current_user
@@ -207,53 +207,73 @@ async def save_batch(request:UploadBatchCreate,db:AsyncSession=Depends(get_db_se
     return {'id':str(batch.id),'completed_keys':[]}
 
 
+def batch_state():
+    return case((ImageUpload.status.in_(('completed','failed','pending','processing')),ImageUpload.status),
+        else_=ImageUploadBatchFile.status)
+
+
 @router.get('/batches')
-async def list_batches(project_id:UUID|None=None,db:AsyncSession=Depends(get_db_session),user:User=Depends(get_current_user)):
+async def list_batches(project_id:UUID|None=None,batch_id:UUID|None=None,db:AsyncSession=Depends(get_db_session),user:User=Depends(get_current_user)):
     if project_id:await scoped_project(db,project_id,user.tenant_id)
     query=select(ImageUploadBatch).where(ImageUploadBatch.tenant_id==user.tenant_id,ImageUploadBatch.project_id==project_id)
     if not project_id:query=query.where(ImageUploadBatch.user_id==user.id)
+    if batch_id:query=query.where(ImageUploadBatch.id==batch_id)
     batches=(await db.scalars(query.order_by(ImageUploadBatch.created_at.desc(),ImageUploadBatch.id.desc()).limit(20))).all()
-    state=case((ImageUpload.status.in_(('completed','failed','pending','processing')),ImageUpload.status),
-        else_=ImageUploadBatchFile.status).label('status')
-    counts={(id,status):count for id,status,count in (await db.execute(select(ImageUploadBatchFile.batch_id,state,func.count())
+    if not batches:return []
+    state=batch_state().label('status')
+    active_archive=state.in_(('pending','processing')) & uploads.archive_filename()
+    counts={}
+    archive_batches=set()
+    rows=await db.execute(select(ImageUploadBatchFile.batch_id,state,func.count(),func.count(case((active_archive,1))))
         .outerjoin(ImageUpload,ImageUpload.id==ImageUploadBatchFile.upload_id)
-        .where(ImageUploadBatchFile.batch_id.in_([batch.id for batch in batches])).group_by(ImageUploadBatchFile.batch_id,state))).all()}
-    active_batches=[batch.id for batch in batches if
-        counts.get((batch.id,'pending')) or counts.get((batch.id,'processing'))]
+        .where(ImageUploadBatchFile.batch_id.in_([batch.id for batch in batches])).group_by(ImageUploadBatchFile.batch_id,state))
+    for id,status,count,archives in rows:
+        counts[id,status]=count
+        if archives:archive_batches.add(id)
     archive_progress={}
-    if active_batches:
-        rows=(await db.execute(select(ImageUploadBatchFile.batch_id,state,ImageUpload.filename,ImageUpload.cursor,
-            ImageUpload.result['archive_total'].as_integer())
+    if archive_batches:
+        archive_total=ImageUpload.result['archive_total'].as_integer()
+        entries=func.coalesce(func.nullif(archive_total,0),1)
+        cursor=func.coalesce(ImageUpload.cursor,0)
+        processed=case((state=='completed',entries),(cursor<entries,cursor),else_=entries)
+        rows=await db.execute(select(ImageUploadBatchFile.batch_id,func.sum(processed),func.sum(entries),
+            func.max(case((active_archive & archive_total.is_(None),cursor))))
             .outerjoin(ImageUpload,ImageUpload.id==ImageUploadBatchFile.upload_id)
-            .where(ImageUploadBatchFile.batch_id.in_(active_batches)))).all()
-        archive_progress={id:dict(processed=0,total=0) for id,status,filename,_,_ in rows
-            if status in ('pending','processing') and filename and filename.lower().endswith(uploads.ARCHIVES)}
+            .where(ImageUploadBatchFile.batch_id.in_(archive_batches)).group_by(ImageUploadBatchFile.batch_id))
         single_batches={batch.id for batch in batches if batch.total==1}
-        for id,status,filename,cursor,total in rows:
-            if id not in archive_progress:continue
-            progress=archive_progress[id]
-            if id in single_batches and total is None:
-                progress.update(processed=cursor,total=None)
-                continue
-            entries=total or 1
-            progress['total']+=entries
-            progress['processed']+=entries if status=='completed' else min(cursor or 0,entries)
+        for id,done,total,unknown_cursor in rows:
+            archive_progress[id]=dict(processed=unknown_cursor,total=None) if id in single_batches and unknown_cursor is not None else dict(processed=done,total=total)
     result=[]
     for batch in batches:
         completed=counts.get((batch.id,'completed'),0)
         failed=counts.get((batch.id,'failed'),0)
         result.append(dict(id=str(batch.id),created_at=batch.created_at.isoformat()+'Z',collection_name=batch.collection_name,
             image_kind=batch.image_kind,total=batch.total,completed=completed,failed=failed,remaining=max(0,batch.total-completed-failed),
+            pending=counts.get((batch.id,'pending'),0),processing=counts.get((batch.id,'processing'),0),
             can_resume=batch.user_id==user.id,min_long_edge=batch.min_long_edge,annotation_format=batch.annotation_format,
             trust_annotations=batch.trust_annotations,archive_progress=archive_progress.get(batch.id)))
     return result
 
 
+@router.get('/batches/{id}/files')
+async def list_batch_files(id:UUID,page:int=Query(1,ge=1),page_size:int=Query(1000,ge=1,le=1000),
+                           db:AsyncSession=Depends(get_db_session),user:User=Depends(get_current_user)):
+    await owned_batch(db,user,id)
+    rows=await db.execute(select(ImageUploadBatchFile.file_key,batch_state(),ImageUpload.id,
+        ImageUpload.annotation_format,ImageUpload.result,ImageUpload.error)
+        .outerjoin(ImageUpload,ImageUpload.id==ImageUploadBatchFile.upload_id)
+        .where(ImageUploadBatchFile.batch_id==id).order_by(ImageUploadBatchFile.file_key)
+        .offset((page-1)*page_size).limit(page_size))
+    return [dict(file_key=key,status=status,upload_id=upload_id,annotation_format=annotation,result=result,error=error)
+        for key,status,upload_id,annotation,result,error in rows]
+
+
 @router.put('/batches/{id}/files/{key}/failed',status_code=204)
 async def mark_batch_file_failed(id:UUID,key:str,db:AsyncSession=Depends(get_db_session),user:User=Depends(get_current_user)):
     await owned_batch(db,user,id)
-    entry=await batch_file(db,id,key)
-    entry.status='failed'
+    await batch_file(db,id,key)
+    await db.execute(update(ImageUploadBatchFile).where(ImageUploadBatchFile.batch_id==id,
+        ImageUploadBatchFile.file_key==key,ImageUploadBatchFile.status!='completed').values(status='failed'))
     await db.commit()
     return Response(status_code=204)
 

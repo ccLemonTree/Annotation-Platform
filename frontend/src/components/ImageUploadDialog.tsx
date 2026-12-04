@@ -3,15 +3,15 @@ import { Alert,AutoComplete,Button,Checkbox,Input,InputNumber,Modal,Progress,Rad
 import { isAxiosError } from 'axios';
 import { Link } from 'react-router-dom';
 import type { ImageCollection } from '../api/images';
-import { getUploadConfig,getUploadBatches,getUploadImages,listUploads,deleteUpload,markUploadBatchFailure,saveUploadBatch,uploadResumable } from '../api/imageUploads';
+import { getUploadConfig,getUploadBatches,getUploadBatchFiles,getUploadImages,listUploads,deleteUpload,markUploadBatchFailure,saveUploadBatch,uploadResumable,waitForUploadBatch } from '../api/imageUploads';
 import {associateImages} from '../api/images';
-import type { ArchiveImportProgress,UploadImportProgress,UploadBatch,UploadConfig,UploadImageKind,UploadJob,UploadResult } from '../api/imageUploads';
+import type { ArchiveImportProgress,UploadBatch,UploadConfig,UploadImageKind,UploadJob,UploadResult } from '../api/imageUploads';
 import {sha256} from '../utils/sha256';
 import ImageIngestSettings from './ImageIngestSettings';
 import ProjectYoloLabelUpload from './ProjectYoloLabelUpload';
 import ProjectDescriptionUpload from './ProjectDescriptionUpload';
 
-type Row={file:File;key:string;transferred:number;prepared?:number;preparing?:boolean;done?:boolean;active?:boolean;failed?:boolean;ingest?:UploadImportProgress;associating?:boolean;result?:UploadResult};
+type Row={file:File;key:string;transferred:number;prepared?:number;preparing?:boolean;done?:boolean;active?:boolean;failed?:boolean;result?:UploadResult};
 const archiveExtensions=['.zip','.tar','.tar.gz','.tgz'];
 const imageExtensions=['.jpg','.jpeg','.png','.bmp','.webp'];
 const parallelFiles=16;
@@ -72,12 +72,12 @@ export default function ImageUploadDialog({open,initialName,collections,onClose,
     return ()=>{active=false;};
   },[open]);
   useEffect(()=>{
-    if(!open)return;
+    if(!open||busy)return;
     let active=true,timer:ReturnType<typeof setTimeout>;
     const poll=async()=>{await refresh();if(active)timer=setTimeout(poll,4000);};
     void poll();
     return()=>{active=false;recordRequest.current++;clearTimeout(timer);};
-  },[open,refresh]);
+  },[open,busy,refresh]);
   const resetRows=()=>{setBatchId(undefined);setRows(current=>current.map(({file,key})=>({file,key,transferred:0})));};
   const uploadExtensions=annotated?archiveExtensions:[...imageExtensions,...archiveExtensions];
   const add=(files:File[])=>{
@@ -112,62 +112,98 @@ export default function ImageUploadDialog({open,initialName,collections,onClose,
       savedCompleted=new Set(batch.completed_keys);
     }catch(error){
       const detail=isAxiosError(error)?error.response?.data?.detail:undefined;
-      if(!controller.signal.aborted)setError(typeof detail==='string'?detail:'上传批次保存失败，请重试');
+      if(controller.signal.aborted)setNotice('已暂停传输。已收到的分片保留，后台入库任务继续执行');
+      else setError(typeof detail==='string'?detail:'上传批次保存失败，请重试');
       setBusy(false);abort.current=null;return;
     }
-    const update=(index:number,values:Partial<Row>)=>setRows(current=>{
-      const next=current.slice();
-      next[index]={...next[index],...values};
-      return next;
-    });
+    let changes=new Map<number,Partial<Row>>(),frame=0;
+    const flush=()=>{
+      cancelAnimationFrame(frame);frame=0;
+      const updates=changes;changes=new Map();
+      if(updates.size)setRows(current=>current.map((row,index)=>updates.has(index)?{...row,...updates.get(index)}:row));
+    };
+    const update=(index:number,values:Partial<Row>)=>{
+      changes.set(index,{...changes.get(index),...values});
+      if(!frame)frame=requestAnimationFrame(flush);
+    };
     const refreshImages=async()=>{
       try{await onImported(collection);}
       catch{setNotice('上传结果已保存，可以手动刷新图片列表');}
     };
-    let cursor=0,firstFailure='',lastRefresh=0;
+    const failures=new Map<number,string>();
+    const recordFailure=(index:number,error:unknown)=>{
+      const body=isAxiosError(error)?error.response?.data:undefined;
+      const summary=typeof body?.detail==='string'?body.detail:body?.message||(error instanceof Error?error.message:'上传中断，可继续上传');
+      const {file}=rows[index];
+      failures.set(index,`${file.webkitRelativePath||file.name}：${summary}`);
+      update(index,{active:false,failed:true});
+    };
+    let cursor=0,transfersFinished=false;
     const worker=async()=>{
       while(!controller.signal.aborted&&cursor<rows.length){
         const index=cursor++,row=rows[index];
         if(row.done||savedCompleted.has(fileKeys[index])){
-          if(!row.done)update(index,{done:true,failed:false,transferred:row.file.size});
+          update(index,{failed:false,transferred:row.file.size});
           continue;
         }
-        update(index,{active:true,failed:false,preparing:true,prepared:0,ingest:undefined,associating:false});
+        update(index,{active:true,failed:false,preparing:true,prepared:0});
         try{
-          const result=await uploadResumable(row.file,collection,minimum,config,controller.signal,
+          await uploadResumable(row.file,collection,minimum,config,controller.signal,
             (bytes,phase)=>{
               if(!controller.signal.aborted)update(index,phase==='preparing'?{prepared:bytes}:{preparing:false,transferred:bytes});
             },annotated?{annotation_format:'yolo',trust_annotations:trust}:undefined,projectId,projectId?imageKind:undefined,
-            {batch_id:savedBatchId,file_key:fileKeys[index]},ingest=>{
-              if(!controller.signal.aborted)update(index,{ingest});
-            });
-          const needsAssociation=!!projectId&&!result.result.project_association_complete;
-          if(needsAssociation)update(index,{associating:true});
-          const imported=needsAssociation?await attachUpload(result,controller.signal):result.result;
-          update(index,{done:true,active:false,associating:false,transferred:row.file.size,result:imported});
-          if(Date.now()-lastRefresh>=2500){
-            lastRefresh=Date.now();
-            await refreshImages();
-          }
+            {batch_id:savedBatchId,file_key:fileKeys[index]});
         }catch(error){
-          if(controller.signal.aborted){update(index,{active:false,associating:false});return;}
-          const body=isAxiosError(error)?error.response?.data:undefined;
-          const summary=typeof body?.detail==='string'?body.detail:body?.message||(error instanceof Error?error.message:'上传中断，可继续上传');
-          firstFailure ||= `${row.file.webkitRelativePath||row.file.name}：${summary}`;
-          update(index,{active:false,associating:false,failed:true});
+          if(controller.signal.aborted)return;
+          recordFailure(index,error);
           try{await markUploadBatchFailure(savedBatchId,fileKeys[index],controller.signal);}catch{/* A later resume can sync the receipt. */}
-        }
+        }finally{update(index,{active:false});}
       }
     };
     try{
-      await Promise.all(Array.from({length:Math.min(rows.length,parallelFiles)},worker));
-      if(controller.signal.aborted)setNotice('已暂停传输。已收到的分片保留，后台入库任务继续执行');
-      else if(firstFailure)setError(firstFailure);
+      const transfers=Promise.all(Array.from({length:Math.min(rows.length,parallelFiles)},worker)).finally(()=>{
+        transfersFinished=true;flush();
+      });
+      let lastCompleted=0;
+      const tracking=waitForUploadBatch(savedBatchId,projectId,controller.signal,()=>transfersFinished,batch=>{
+        setBatches(current=>[batch,...current.filter(item=>item.id!==batch.id)]);
+        if(batch.completed>lastCompleted&&batch.remaining>0)void refreshImages();
+        lastCompleted=batch.completed;
+      });
+      const results=await Promise.allSettled([transfers,tracking]);
+      for(const result of results)if(result.status==='rejected')throw result.reason;
+      const indices=new Map(fileKeys.map((key,index)=>[key,index]));
+      const pageSize=1000;
+      for(let page=1;(page-1)*pageSize<rows.length;page++){
+        const files=await getUploadBatchFiles(savedBatchId,page,pageSize,controller.signal);
+        for(const file of files){
+          const index=indices.get(file.file_key);
+          if(index===undefined||rows[index].done)continue;
+          if(file.status!=='completed'){
+            if(!failures.has(index))recordFailure(index,Error(file.error||'上传或入库未完成，请继续上传'));
+            continue;
+          }
+          try{
+            let result=file.result??undefined;
+            if(projectId&&file.upload_id&&result&&!result.project_association_complete)
+              result=await attachUpload({id:file.upload_id,annotation_format:file.annotation_format,result},controller.signal);
+            failures.delete(index);
+            update(index,{done:true,failed:false,transferred:rows[index].file.size,result});
+          }catch(error){
+            controller.signal.throwIfAborted();
+            recordFailure(index,error);
+          }
+        }
+      }
+      if(failures.size)setError(failures.values().next().value??'');
       else setNotice('所选文件已处理完成，可继续添加文件或关闭窗口');
       await refreshImages();
-    }finally{setBusy(false);abort.current=null;void refresh();}
+    }catch(error){
+      if(controller.signal.aborted)setNotice('已暂停传输。已收到的分片保留，后台入库任务继续执行');
+      else setError(error instanceof Error?error.message:'上传结果读取失败，可继续上传');
+    }finally{flush();setBusy(false);abort.current=null;}
   };
-  const attachUpload=async(job:UploadJob,signal?:AbortSignal)=>{
+  const attachUpload=async(job:Pick<UploadJob,'id'|'annotation_format'|'result'>,signal?:AbortSignal)=>{
     if(!projectId)return job.result;
     let added=0,duplicates=0,conflicts=0,annotated=0,queued=0,warning='';
     for(let page=1;;page++){
@@ -188,24 +224,12 @@ export default function ImageUploadDialog({open,initialName,collections,onClose,
     (job.result.queued_count?`；${job.result.queued_count} 张已加入自动处理`:'')+
     (job.result.queue_warning?`；${job.result.queue_warning}`:'');
   const selectedCollection=collections.find(group=>group.name===name.trim());
-  let completed=0,processing=0,waiting=0,partial=0,failed=0,imported=0,duplicates=0,filtered=0,invalid=0,added=0,queued=0,annotatedCount=0;
+  let completed=0,failed=0,imported=0,duplicates=0,filtered=0,invalid=0,added=0,queued=0,annotatedCount=0;
   let totalBytes=0,preparedBytes=0,transferredBytes=0,preparing=false;
-  let activeArchives=0,archiveProcessed=0,archiveTotal:number|null=0;
   let queueWarning='',importWarning='';
   for(const row of rows){
     if(row.done)completed++;
     else if(row.failed)failed++;
-    else if(row.associating||row.ingest?.status==='processing')processing++;
-    else waiting++;
-    const ingest=row.ingest;
-    if(!row.done&&ingest?.archiveTotal)
-      partial+=Math.min(ingest.cursor/ingest.archiveTotal,1);
-    if(!row.done&&!row.failed&&ingest&&(ingest.archiveTotal!=null||ingest.cursor>0||
-      archiveExtensions.some(ext=>row.file.name.toLowerCase().endsWith(ext)))){
-      activeArchives++;
-      archiveProcessed+=ingest.cursor;
-      archiveTotal=archiveTotal!==null&&ingest.archiveTotal!=null?archiveTotal+ingest.archiveTotal:null;
-    }
     totalBytes+=row.file.size;
     preparedBytes+=row.done?row.file.size:row.prepared??0;
     transferredBytes+=row.transferred;
@@ -218,11 +242,14 @@ export default function ImageUploadDialog({open,initialName,collections,onClose,
   }
   const visibleBatch=batches.find(batch=>batch.id===viewBatchId)??batches[0];
   const localBatch=rows.length>0&&visibleBatch?.id===batchId;
-  const savedBatch=batches.find(batch=>batch.id===batchId);
-  // On resume, the browser may still be matching files already counted by the server.
-  const savedProgress=savedBatch?.total===rows.length&&savedBatch.completed>completed?savedBatch:undefined;
-  const progressCompleted=savedProgress?.completed??completed;
-  const progressFailed=savedProgress?.failed??failed;
+  const savedBatch=batches.find(batch=>batch.id===batchId&&batch.total===rows.length);
+  const progressCompleted=savedBatch?.completed??completed;
+  const progressFailed=savedBatch?.failed??failed;
+  const processing=savedBatch?.processing??0;
+  const archiveProgress=savedBatch?.archive_progress;
+  const importPercent=archiveProgress?.total
+    ?completionPercent(archiveProgress.processed,archiveProgress.total)
+    :completionPercent(progressCompleted,rows.length);
   const batchLabel=(batch:UploadBatch)=>`${new Date(batch.created_at).toLocaleString('zh-CN',{timeZone:'Asia/Shanghai',hour12:false})} · ${batch.image_kind==='crops'?'裁剪图':'原图'} · ${batch.total} 个文件`;
   return <Modal title={projectId?`上传到项目 ${projectName}`:'上传到图片库'} open={open} width={900} style={{top:24}}
     styles={{body:{maxHeight:'calc(100dvh - 200px)',overflowY:'auto',paddingRight:8}}} onCancel={onClose}
@@ -302,10 +329,10 @@ export default function ImageUploadDialog({open,initialName,collections,onClose,
         <Progress aria-label="文件传输进度" percent={completionPercent(transferredBytes,totalBytes)}/>
       </div>}
       <strong>本批入库进度</strong>
-      <Progress aria-label="本批入库进度" percent={completionPercent(Math.min(rows.length,progressCompleted+partial),rows.length)}
+      <Progress aria-label="本批入库进度" percent={importPercent}
         status={progressFailed?'exception':busy?'active':undefined}/>
-      <p className="workspace-help" role="status">已完成 {progressCompleted} / {rows.length} 个文件 · 处理中 {processing} · 待处理 {Math.max(0,waiting-(progressCompleted-completed))} · 失败 {progressFailed}
-        {activeArchives>0&&` · 包内已处理 ${archiveProcessed}${archiveTotal===null?'':` / ${archiveTotal}`} 项`}
+      <p className="workspace-help" role="status">已完成 {progressCompleted} / {rows.length} 个文件 · 处理中 {processing} · 待处理 {Math.max(0,rows.length-progressCompleted-processing-progressFailed)} · 失败 {progressFailed}
+        {archiveProgress&&` · 包内已处理 ${archiveProgress.processed}${archiveProgress.total===null?'':` / ${archiveProgress.total}`} 项`}
       </p>
       {!!completed&&<p className="workspace-help">
         {projectId?`项目新增 ${added} 张 · 已入工作流 ${queued} 张`:`图片库新增 ${imported} 张`} · 重复 {duplicates} 张 · 尺寸过滤 {filtered} 张 · 无效 {invalid} 张
