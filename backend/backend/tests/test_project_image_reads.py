@@ -62,9 +62,36 @@ async def test_asset_total_expires_for_writes_outside_project_counter(
 
 
 @pytest.mark.asyncio
+async def test_project_collection_lookup_starts_from_project_assets(
+    client, auth_headers, test_engine, test_db, test_project,
+):
+    queries = []
+
+    def capture_collections(conn, cursor, sql, params, context, executemany):
+        if 'FROM image_collections' in sql:
+            queries.append((sql, params))
+
+    event.listen(test_engine.sync_engine, 'before_cursor_execute', capture_collections)
+    try:
+        result = client.get('/api/assets/collections', headers=auth_headers,
+            params={'project_id': str(test_project.id)})
+    finally:
+        event.remove(test_engine.sync_engine, 'before_cursor_execute', capture_collections)
+    assert result.status_code == 200, result.text
+    assert result.json() == []
+    ((sql, params),) = queries
+    connection = await test_db.connection()
+    plan = (await connection.exec_driver_sql(f'EXPLAIN QUERY PLAN {sql}', params)).all()
+    scans = [row[-1] for row in plan]
+    assert all('CORRELATED' not in scan for scan in scans), scans
+    assert any('ix_assets_project_image (project_id=' in scan for scan in scans), scans
+
+
+@pytest.mark.asyncio
 async def test_project_collections_keep_both_legacy_crop_root_ids(client, auth_headers, test_db, test_project):
     test_project.label_schema = {'annotation_scope': 'crops'}
-    groups = [ImageCollection(tenant_id=test_project.tenant_id, name=name) for name in ('image', 'asset', 'unrelated')]
+    groups = [ImageCollection(tenant_id=test_project.tenant_id, name=name)
+        for name in ('image', 'asset', 'direct', 'unrelated')]
     images = [LibraryImage(tenant_id=test_project.tenant_id, original_name='x.jpg', blob_path='x.jpg',
         content_hash=str(uuid4()), file_size=1, source_type='upload') for _ in groups]
     test_db.add_all([*groups, *images])
@@ -73,11 +100,12 @@ async def test_project_collections_keep_both_legacy_crop_root_ids(client, auth_h
         blob_path='root.jpg', content_hash='root', file_size=1, source_type='upload')
     test_db.add_all([root, *(ImageCollectionMember(collection_id=group.id, image_id=image.id)
         for group, image in zip(groups, images, strict=True))])
-    for parent in (images[0].id, root.id):
-        test_db.add(Asset(project_id=test_project.id, original_name='crop.jpg', blob_path='crop.jpg',
-            content_hash=str(parent), file_size=1, source_type='model_crop', device_info={'parent_image_id': str(parent)}))
+    for parent in (str(images[0].id), root.id.hex, 'invalid-parent'):
+        test_db.add(Asset(project_id=test_project.id, image_id=images[2].id,
+            original_name='crop.jpg', blob_path='crop.jpg', content_hash=parent, file_size=1,
+            source_type='model_crop', device_info={'parent_image_id': parent}))
     await test_db.commit()
-    for include, names in [(False, []), (True, ['asset', 'image'])]:
+    for include, names in [(False, ['direct']), (True, ['asset', 'direct', 'image'])]:
         result = client.get('/api/assets/collections', headers=auth_headers,
             params={'project_id': str(test_project.id), 'include_source_collections': include})
         assert result.status_code == 200, result.text

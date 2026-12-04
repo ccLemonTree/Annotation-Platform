@@ -294,21 +294,24 @@ async def select_all_assets(response:Response,project_id:UUID,scope:Literal['all
 async def project_collections(project_id:UUID,include_source_collections:bool=False,tenant_id:int=Depends(get_tenant_id),
     db:AsyncSession=Depends(get_db),current_user:User=Depends(get_current_user)):
     project=await scoped_project(db,project_id,tenant_id)
-    members=select(1).select_from(ImageCollectionMember).where(
-        ImageCollectionMember.collection_id==ImageCollection.id).correlate(ImageCollection)
-    # Keep the lookup correlated so each candidate member probes both index columns.
-    linked=select(1).where(Asset.project_id==project_id,Asset.image_id==ImageCollectionMember.image_id,
-        eligible_assets(project)).correlate(ImageCollectionMember).limit(1).scalar_subquery()
-    matching=members.where(linked.is_not(None)).limit(1).scalar_subquery().is_not(None)
+    images=select(Asset.image_id).where(
+        Asset.project_id==project_id,Asset.image_id.is_not(None),eligible_assets(project))
     if include_source_collections:
-        roots=select(collection_key(Asset.device_info['parent_image_id'].as_string()).label('parent_id')).where(
-            Asset.project_id==project_id,Asset.source_type=='model_crop').cte()
-        image_id=ImageCollectionMember.image_id
-        matching=or_(matching,members.where(or_(collection_key(image_id).in_(select(roots.c.parent_id)),
-            image_id.in_(select(Asset.image_id).where(Asset.project_id==project_id,Asset.source_type!='model_crop',
-                collection_key(Asset.id).in_(select(roots.c.parent_id)))))).limit(1).exists())
+        parent_id=collection_key(Asset.device_info['parent_image_id'].as_string())
+        if db.bind.dialect.name=='postgresql':
+            # Preserve legacy hex IDs and ignore malformed metadata before casting.
+            parent_id=case((parent_id.regexp_match('^[0-9a-f]{32}$'),cast(parent_id,Asset.id.type)))
+        roots=select(parent_id.label('id')).where(
+            Asset.project_id==project_id,Asset.source_type=='model_crop').distinct().cte()
+        originals=select(Asset.image_id).join(roots,Asset.id==roots.c.id).where(
+            Asset.project_id==project_id,Asset.source_type!='model_crop')
+        images=images.union_all(select(roots.c.id),originals)
+    images=images.subquery()
+    matching=select(ImageCollectionMember.collection_id).join(
+        images,ImageCollectionMember.image_id==images.c.image_id).distinct().subquery()
     rows=(await db.execute(select(ImageCollection.id,ImageCollection.name)
-        .where(ImageCollection.tenant_id==tenant_id,matching).order_by(ImageCollection.name))).all()
+        .join(matching,ImageCollection.id==matching.c.collection_id)
+        .where(ImageCollection.tenant_id==tenant_id).order_by(ImageCollection.name))).all()
     return [{'id':str(id),'name':name} for id,name in rows]
 
 @router.get("/{asset_id}", response_model=AssetResponse)
