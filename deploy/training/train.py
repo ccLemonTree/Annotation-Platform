@@ -14,10 +14,18 @@ CLASSIFICATION_WEIGHTS = ('yolo26n-cls.pt', 'yolo26x-cls.pt', 'yolo11x-cls.pt')
 
 
 def check_image():
+    import torch
     from rfdetr import RFDETR, RFDETRLarge, RFDETR2XLarge
     from rfdetr.config import RFDETRLargeConfig
     from ultralytics import YOLO
+    from ultralytics.optim.muon import muon_update
 
+    grad = torch.arange(120, dtype=torch.float32).reshape(2, 3, 4, 5).contiguous(memory_format=torch.channels_last)
+    assert not grad.is_contiguous()
+    momentum = torch.zeros_like(grad)
+    update, = muon_update([grad], [momentum], nesterov=False)
+    assert update.shape == grad.shape and torch.isfinite(update).all()
+    torch.testing.assert_close(momentum, grad * 0.05)
     assert callable(RFDETR._detect_num_classes_for_training)
     assert callable(RFDETRLarge.train) and callable(RFDETR2XLarge.train)
     assert Path(RFDETRLargeConfig().pretrain_weights).name == MODELS['rfdetr_large']
@@ -42,7 +50,7 @@ def main(argv=None):
             classify = kind == 'yolo_classify'
             command.add_argument('--project', default='./runs/classify' if classify else './runs/detect')
             command.add_argument('--name', required=True)
-            command.add_argument('--device', default='0')
+            command.add_argument('--device', default='auto' if classify else '0')
             command.add_argument('--batch', type=int, default=64 if classify else 48)
             command.add_argument('--patience', type=int, default=20 if classify else 15)
             command.add_argument('--seed', type=int, default=42)
@@ -80,6 +88,19 @@ def main(argv=None):
         model = YOLO(model_name)
         if model.task != ('classify' if kind == 'yolo_classify' else 'detect'):
             parser.error('权重类型与所选训练任务不匹配')
+        if kind == 'yolo_classify':
+            from training_muon import enable_muon_compat
+
+            device = args.device.strip()
+            if device in ('', 'auto'):
+                import torch
+
+                device = ','.join(map(str, range(torch.cuda.device_count()))) or 'cpu'
+            options['device'] = device
+            used = len(device.split(','))
+            if args.batch % used:
+                parser.error(f'YOLO总batch必须能被实际使用的GPU数量（{used}）整除')
+            enable_muon_compat()
         model.train(**options)
     else:
         from rfdetr import RFDETR, RFDETRLarge, RFDETR2XLarge

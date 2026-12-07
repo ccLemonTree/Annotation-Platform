@@ -15,7 +15,7 @@ RF-DETR Large 使用 `RFDETRLarge`，此前创建的 `rfdetr_medium` 任务仍�
 
 ### 在绍兴 A100 构建
 
-将本目录放到绍兴 A100，例如同步代码后进入项目根目录。构建使用支持命名上下文的 Docker BuildKit。把权重目录作为 `weights` 构建上下文传入，Dockerfile 只复制表中六个文件。
+在绍兴 A100 的项目根目录运行构建脚本。构建使用支持命名上下文的 Docker BuildKit，从 `weights` 上下文复制表中六个权重，从 `training_compat` 上下文复制分类训练的优化器补丁。
 
 ```sh
 bash deploy/training/build-unified.sh /ai/chen/models
@@ -25,11 +25,12 @@ bash deploy/training/build-unified.sh /ai/chen/models
 
 ```sh
 docker build --build-context weights=/ai/chen/models \
+  --build-context training_compat=backend/backend/services \
   -f deploy/training/Dockerfile \
   -t aisfh5.com:9091/ai/jashan_train:yolo-rfdetr-cls deploy/training
 ```
 
-构建阶段会检查 RF-DETR 训练 API、Large 权重版本和权重文件，并在 CPU 加载四个 YOLO 权重核对任务类型。完成后可用 `docker run --rm aisfh5.com:9091/ai/jashan_train:yolo-rfdetr-cls --help` 查看入口。其他服务器使用实际的权重目录代替 `/ai/chen/models`。
+构建阶段会检查 RF-DETR 训练 API、Large 权重版本和权重文件，在 CPU 加载四个 YOLO 权重核对任务类型，并用非连续四维张量测试 Muon 更新。完成后可用 `docker run --rm aisfh5.com:9091/ai/jashan_train:yolo-rfdetr-cls --help` 查看入口。其他服务器使用实际的权重目录代替 `/ai/chen/models`。
 
 ### 训练入口
 
@@ -45,7 +46,7 @@ docker run --rm --gpus all --shm-size 16g \
   yolo_classify --data /data --project /output --name trial --model yolo26n-cls.pt
 ```
 
-独立分类入口默认 `--project ./runs/classify`、`--imgsz 224`、`--epochs 100`、`--batch 64`、`--workers 8`、`--device 0`、`--seed 42`、`--patience 20`。加 `--no-pretrained` 将向 Ultralytics 传入 `pretrained=False`。
+独立分类入口默认 `--project ./runs/classify`、`--imgsz 224`、`--epochs 100`、`--batch 64`、`--workers 8`、`--device auto`、`--seed 42`、`--patience 20`。`auto` 使用容器内全部可见 GPU，未分配 GPU 时使用 CPU。多卡训练时，总批次大小必须能被使用的 GPU 数量整除。加 `--no-pretrained` 将向 Ultralytics 传入 `pretrained=False`。
 
 ## YOLO11 与 DAMO-YOLO 检测训练镜像
 

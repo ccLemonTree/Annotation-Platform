@@ -157,7 +157,8 @@ def build_script(config):
     lines=['import json, subprocess','',"if __name__ == '__main__':"]
     if kind=='yolo_classify':
         helper=Path(__file__).with_name('training_dataset.py').read_text(encoding='utf-8')
-        lines=[helper,*lines]
+        muon=Path(__file__).with_name('training_muon.py').read_text(encoding='utf-8')
+        lines=[helper,muon,*lines]
         lines.append(f'    dataset, classes = prepare_classification({dataset!r}, "/output/prepared-dataset", {config.get("selected_labels")!r})')
     elif config.get('snapshot_id') and kind not in ('swift_sft','wemm'):
         helper=Path(__file__).with_name('training_dataset.py').read_text(encoding='utf-8')
@@ -171,11 +172,13 @@ def build_script(config):
             lines+=['    from pathlib import Path',
                 "    if Path(dataset).suffix.lower() in ('.yaml', '.yml'): dataset = str(Path(dataset).parent)"]
     if kind in ('yolo26','yolo_classify'):
-        if params['device']=='auto':params['device']=','.join(str(i) for i in range(len(config['gpu_uuids'])))
+        if params['device']=='auto' or (kind=='yolo_classify' and not params['device'].strip()):
+            params['device']=','.join(str(i) for i in range(len(config['gpu_uuids'])))
         params.update(project='/output',name=config['output_subdir'],exist_ok=False)
         lines+=['    from ultralytics import YOLO',f'    model = YOLO({config["model_path"]!r})']
         if kind=='yolo_classify':
             lines.append("    if model.task != 'classify': raise ValueError('请选择 YOLO 分类权重')")
+            lines.append('    enable_muon_compat()')
         lines.append(f'    model.train(data=dataset, **json.loads({json.dumps(params,ensure_ascii=False)!r}))')
         if kind=='yolo_classify':
             lines.append(f'    (Path({output!r}) / "classes.json").write_text(json.dumps(classes, ensure_ascii=False), encoding="utf-8")')

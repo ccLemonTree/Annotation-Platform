@@ -74,10 +74,14 @@ class YoloClassificationParameters(YoloParameters):
     epochs:int=Field(default=100,ge=1,le=100000)
     batch:int=Field(default=64,ge=1,le=65536)
     patience:int=Field(default=20,ge=0,le=100000)
-    device:str='0'
     imgsz:int=Field(default=224,ge=32,le=4096,multiple_of=32)
     workers:int=Field(default=8,ge=0,le=128)
     pretrained:bool=True
+
+    @field_validator('device')
+    @classmethod
+    def normalize_device(cls,value):
+        return value.strip() or 'auto'
 
 
 class Yolo11Parameters(Parameters):
@@ -317,14 +321,15 @@ class TrainingCreate(TrainingRunInput):
             if devices!='auto' and (isinstance(devices,bool) or not isinstance(devices,int) or not 1<=devices<=count):
                 raise ValueError('devices须为auto或不超过所选GPU数的正整数')
             if cluster and devices not in ('auto',count):raise ValueError('K8s devices须为auto或等于每节点GPU数量')
-        if self.kind in ('yolo26','yolo_classify') and self.parameters['device']!='auto':
+        cpu=self.kind=='yolo_classify' and self.parameters['device']=='cpu'
+        if self.kind in ('yolo26','yolo_classify') and self.parameters['device']!='auto' and not cpu:
             device=self.parameters['device'].split(',')
             if len(set(device))!=len(device) or any(not d.isdecimal() or int(d)>=count for d in device):
                 raise ValueError('device使用容器内从0开始的GPU编号，不得超出所选卡')
         if cluster and self.kind=='yolo26' and self.parameters['device']!='auto':raise ValueError('K8s YOLO使用device=auto，由分布式拓扑分配GPU')
         if self.kind in ('yolo26','yolo_classify'):
             used=count*len(self.k8s.nodes) if cluster else count if self.parameters['device']=='auto' else len(self.parameters['device'].split(','))
-            if self.parameters['batch']%used:raise ValueError('YOLO总batch必须能被实际使用的GPU数量整除')
+            if self.parameters['batch']%used:raise ValueError(f'YOLO总batch必须能被实际使用的GPU数量（{used}）整除')
         if bundled and self.parameters['batch']%count:
             raise ValueError('总批次大小必须能被所选GPU数量整除')
         if self.kind=='dinov3_vits16_ltdetr':
