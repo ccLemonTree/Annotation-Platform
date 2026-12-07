@@ -322,6 +322,70 @@ async def test_delete_snapshot_preserves_assets_and_blocks_references(client, au
     assert client.get('/api/annotations', headers=auth_headers, params={'project_id':str(test_project.id)}).json()['total'] == 2
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize('legacy', [False, True])
+async def test_rename_snapshot_preserves_frozen_files_and_scope(client, auth_headers, test_project, test_db, legacy):
+    from uuid import UUID
+
+    from models import ExportSnapshot, Project, Tenant, User
+    from services.auth import create_access_token
+    from services.storage import get_storage
+
+    populate(client, auth_headers, test_project.id)
+    root = f'/api/export/projects/{test_project.id}/snapshots'
+    frozen = client.post(root, headers=auth_headers,
+        json={'labels': ['人'], 'selection': {'mode': 'train_only'}, 'version_label': '初始版本'})
+    assert frozen.status_code == 201, frozen.text
+    original = frozen.json()
+    snapshot = await test_db.get(ExportSnapshot, UUID(original['id']))
+    manifest_path = snapshot.manifest_path
+    with await get_storage().get_file(manifest_path) as file:
+        manifest_bytes = file.read()
+    if legacy:
+        snapshot.manifest = original['manifest']
+        snapshot.manifest_path = None
+        snapshot.list_metadata = None
+    foreign_tenant = Tenant(tenant_name='foreign-snapshot-tenant')
+    test_db.add(foreign_tenant)
+    await test_db.flush()
+    wrong_project = Project(tenant_id=test_project.tenant_id, project_name='另一个项目', task_type='detection')
+    tenant_project = Project(tenant_id=foreign_tenant.id, project_name='其他租户项目', task_type='detection')
+    foreign_admin = User(tenant_id=foreign_tenant.id, username='foreign-snapshot-admin',
+        email='other-snapshot@example.com', password_hash='unused', role='admin', is_active=True)
+    member = User(tenant_id=test_project.tenant_id, username='snapshot-member',
+        email='snapshot-member@example.com', password_hash='unused', role='annotator', is_active=True)
+    test_db.add_all([wrong_project, tenant_project, foreign_admin, member])
+    await test_db.commit()
+    download = f"/api/export/snapshots/{original['id']}/download"
+    zip_bytes = client.get(download, headers=auth_headers).content
+    path = f"{root}/{original['id']}"
+    assert client.patch(path, json={'version_label': '改名'}).status_code == 401
+    token = create_access_token({'user_id': foreign_admin.id, 'tenant_id': foreign_admin.tenant_id})
+    assert client.patch(path, headers={'Authorization': f'Bearer {token}'}, json={'version_label': '改名'}).status_code == 404
+    token = create_access_token({'user_id': member.id, 'tenant_id': member.tenant_id})
+    assert client.patch(path, headers={'Authorization': f'Bearer {token}'}, json={'version_label': '改名'}).status_code == 403
+    for project in (wrong_project, tenant_project):
+        other = f"/api/export/projects/{project.id}/snapshots/{original['id']}"
+        assert client.patch(other, headers=auth_headers, json={'version_label': '改名'}).status_code == 404
+    assert client.patch(path, headers=auth_headers, json={'version_label': '长' * 101}).status_code == 422
+
+    for value, expected in [('  新版本  ', '新版本'), ('  ', None)]:
+        response = client.patch(path, headers=auth_headers, json={'version_label': value})
+        assert response.status_code == 200, response.text
+        assert response.json()['version_label'] == expected
+        for params in ({}, {'summary_only': True}, {'training_only': True}):
+            listed = client.get(root, headers=auth_headers, params=params).json()[0]
+            assert listed['id'] == original['id'] and listed['content_hash'] == original['content_hash']
+            assert listed.get('version_label') == expected
+            if not params:
+                assert listed['manifest'] == original['manifest']
+            if 'summary_only' in params:
+                assert listed['asset_count'] == len(original['manifest']['assets'])
+        assert client.get(download, headers=auth_headers).content == zip_bytes
+        with await get_storage().get_file(manifest_path) as file:
+            assert file.read() == manifest_bytes
+
+
+@pytest.mark.asyncio
 async def test_export_summary_hides_other_tenants(client, auth_headers, foreign_annotation, test_db):
     from uuid import uuid4
     from models import Asset

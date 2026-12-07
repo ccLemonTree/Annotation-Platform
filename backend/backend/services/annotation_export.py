@@ -6,6 +6,7 @@ import tempfile
 import zipfile
 import csv
 from collections import Counter, defaultdict
+from decimal import Decimal
 from io import StringIO
 from types import SimpleNamespace
 from uuid import UUID
@@ -22,6 +23,9 @@ from services.swift_export import ATTRIBUTE_SOURCES,dataset,sample_texts
 from services.dataset_splits import source_groups
 
 
+DEFAULT_CLASSIFICATION_VAL_RATIO = 0.2
+
+
 def _ann_status_for_image(review_status, review_by_kind):
     return (review_by_kind or {}).get('image', review_status)
 
@@ -32,29 +36,33 @@ def _compute_preview_token(payload) -> str:
     ).hexdigest()
 
 
-def classification_splits(rows):
+def classification_splits(rows, val_ratio=DEFAULT_CLASSIFICATION_VAL_RATIO):
     per_image = {str(asset.id): ann.annotation_data['labels'][0] for asset, ann in rows}
-    training_counts = Counter(per_image.values())
-    if len(training_counts) < 2:
+    remaining_counts = Counter(per_image.values())
+    if len(remaining_counts) < 2:
         raise HTTPException(400, '分类训练至少需要两个有标注的类别')
     groups, _, _ = source_groups(rows, ('parent_image_id',))
-    splits = dict.fromkeys(per_image, 'train')
+    # Fill the smaller split first so large source groups can stay in the larger split.
+    smaller, larger = ('val', 'train') if val_ratio <= 0.5 else ('train', 'val')
+    splits = dict.fromkeys(per_image, larger)
     candidates = defaultdict(list)
     for group in sorted(groups, key=lambda keys: (len(keys), keys)):
         counts = Counter(per_image[key] for key in group)
         for label in counts:
             candidates[label].append((group, counts))
-    targets = {label: max(1, round(count * .2)) for label, count in training_counts.items()}
+    validation_targets = {label: round(count * val_ratio) for label, count in remaining_counts.items()}
+    targets = {label: max(1, target if smaller == 'val' else remaining_counts[label] - target)
+               for label, target in validation_targets.items()}
     for label in sorted(targets, key=lambda name: (len(candidates[name]), name)):
         for group, counts in candidates[label]:
             if targets[label] <= 0:
                 break
-            if splits[group[0]] == 'train' and all(training_counts[name] > count for name, count in counts.items()):
-                splits.update(dict.fromkeys(group, 'val'))
-                training_counts.subtract(counts)
+            if splits[group[0]] == larger and all(remaining_counts[name] > count for name, count in counts.items()):
+                splits.update(dict.fromkeys(group, smaller))
+                remaining_counts.subtract(counts)
                 for name, count in counts.items():
                     targets[name] -= count
-        if targets[label] > 0 and all(splits[group[0]] == 'train' for group, _ in candidates[label]):
+        if targets[label] > 0 and all(splits[group[0]] == larger for group, _ in candidates[label]):
             raise HTTPException(400, f'类别「{label}」无法划分独立训练和验证图片，请补充不同来源的样本')
     return splits
 
@@ -95,7 +103,8 @@ def prepare_single_attribute_pairs(rows,dataset_format,single_attribute):
 
 
 async def training_package(db,project,approved_only=True,dataset_format='portable',sample_source='descriptions',instruction='请描述这张图片。',attribute_filters=None,
-                           *,scope=(),source=None,preview=False,preview_token=None,explicit_negatives=False,automatic_negative_job_id=None,single_attribute=None,progress=None):
+                           *,scope=(),source=None,preview=False,preview_token=None,explicit_negatives=False,automatic_negative_job_id=None,single_attribute=None,progress=None,
+                           val_ratio=DEFAULT_CLASSIFICATION_VAL_RATIO):
     negative_queries=[]
     negatives={}
     negative_assets={}
@@ -179,7 +188,7 @@ async def training_package(db,project,approved_only=True,dataset_format='portabl
         rows=[(asset,ann) for asset,ann in rows if ann.annotation_data.get('labels')]
         if any(len(ann.annotation_data['labels'])!=1 or ann.annotation_data['labels'][0] not in allowed_labels for _,ann in rows):
             raise HTTPException(400,'分类标注须恰好包含一个已配置类别，请先修正标注')
-        splits=await run_in_threadpool(classification_splits,rows)
+        splits=await run_in_threadpool(classification_splits,rows,val_ratio)
     elif dataset_format!='portable' and not single:
         rows=[(asset,ann) for asset,ann in rows if sample_texts(ann.annotation_data,dataset_format,sample_source)]
     include_queries=project.task_type=='vector' and attribute_filters is None and (dataset_format=='portable' or sample_source=='matches')
@@ -227,8 +236,14 @@ async def training_package(db,project,approved_only=True,dataset_format='portabl
             sorted(negatives.items()), single_attribute, pairs,
         ]
         if classification:
-            token_payload.extend([splits, allowed_labels])
+            # Keep existing default-ratio preview tokens valid for queued freezes.
+            if val_ratio == DEFAULT_CLASSIFICATION_VAL_RATIO:
+                token_payload.extend([splits, allowed_labels])
+            else:
+                token_payload.extend([sorted(splits.items()), allowed_labels, val_ratio])
         token = await run_in_threadpool(_compute_preview_token, token_payload)
+        if preview and classification:
+            return dict(preview_token=token,asset_count=len(assets),images_by_split=dict(Counter(splits.values())))
         if preview:return dict(preview_token=token,asset_count=len(assets),**(
             dict(sample_count=(len(pairs) if dataset_format=='infonce' else sum(1+len(candidates) for _,_,candidates in pairs)) if single else len(rows),
                 negative_image_count=len(negative_assets)) if with_negatives or single else {}))
@@ -240,10 +255,10 @@ async def training_package(db,project,approved_only=True,dataset_format='portabl
         await db.commit()
     return await run_in_threadpool(lambda:asyncio.run(build_package(project,rows,assets,queries,approved_only,dataset_format,
         sample_source,instruction,attribute_filters,source,confirmed_negatives=negatives,automatic_negatives=automatic_negative_job_id is not None,
-        attribute_pairs=pairs,single_attribute=single_attribute if single else None,progress=progress,splits=splits)))
+        attribute_pairs=pairs,single_attribute=single_attribute if single else None,progress=progress,splits=splits,val_ratio=val_ratio)))
 
 
-async def build_package(project,rows,assets,queries,approved_only,dataset_format,sample_source,instruction,attribute_filters=None,source=None,*,confirmed_negatives=None,automatic_negatives=False,attribute_pairs=None,single_attribute=None,progress=None,splits=None):
+async def build_package(project,rows,assets,queries,approved_only,dataset_format,sample_source,instruction,attribute_filters=None,source=None,*,confirmed_negatives=None,automatic_negatives=False,attribute_pairs=None,single_attribute=None,progress=None,splits=None,val_ratio=DEFAULT_CLASSIFICATION_VAL_RATIO):
     result=tempfile.SpooledTemporaryFile(max_size=8*1024*1024)
     manifest=dict(project_id=str(project.id),task_type=project.task_type,label_schema=project.label_schema,
         approved_only=approved_only,assets=[],queries=[],note='同一parent_image_id必须保留在同一训练/验证划分；本包未自动划分')
@@ -265,8 +280,9 @@ async def build_package(project,rows,assets,queries,approved_only,dataset_format
             if splits is not None:
                 used=set(ann.annotation_data['labels'][0] for _,ann in rows)
                 labels=[label for label in labels if label in used]
-                manifest.update(format='classification',labels=labels,
-                    note='每类约 20% 用于验证。同父图或同内容图片保持在同一划分。')
+                train_ratio=float(1-Decimal(str(val_ratio)))
+                manifest.update(format='classification',labels=labels,split_ratios=dict(train=train_ratio,val=val_ratio),
+                    note='按类别划分训练集和验证集。同父图或同内容图片保持在同一划分。')
             for asset in sorted(assets.values(),key=lambda a:a.id):
                 ann=annotations.get(asset.id);data=ann.annotation_data if ann else {}
                 extension={'JPEG':'jpg','PNG':'png','WEBP':'webp','BMP':'bmp'}.get(asset.format,'img')

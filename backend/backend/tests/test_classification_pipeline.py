@@ -2,9 +2,11 @@ import hashlib
 import json
 import os
 import sys
+from collections import Counter
 from io import BytesIO
 from pathlib import Path
 from types import SimpleNamespace
+from zipfile import ZipFile
 
 import httpx
 import pytest
@@ -180,6 +182,110 @@ async def test_workflow_classifies_and_branches(work_env, existing, overwrite, a
         else:
             assert ann is None
             assert '未配置的类别' in first.error
+
+
+@pytest.mark.asyncio
+async def test_classification_split_ratio_matches_preview_download_and_freeze(client, auth_headers, work_env):
+    from services.snapshot_jobs import process_one
+    from services.storage import get_storage
+
+    env = work_env
+    labels = ['清晰', '模糊']
+    env.project.task_type = 'classification'
+    env.project.label_schema = {'labels': labels}
+    linked = []
+    for category, label in enumerate(labels):
+        group = []
+        for index in range(10):
+            content = BytesIO()
+            Image.new('RGB', (32, 32), (category, index, 0)).save(content, 'PNG')
+            raw = content.getvalue()
+            name = f'{category}-{index}.png'
+            asset = Asset(project_id=env.project.id, original_name=name, blob_path=name,
+                content_hash=hashlib.sha256(raw).hexdigest(), file_size=len(raw), source_type='upload',
+                width=32, height=32, format='PNG', annotation_status='reviewed',
+                device_info={'parent_image_id': f'parent-{category}'} if index >= 7 else None)
+            await get_storage().save_file(BytesIO(raw), asset.blob_path)
+            env.db.add(asset)
+            await env.db.flush()
+            env.db.add(Annotation(project_id=env.project.id, asset_id=asset.id, version=1,
+                is_latest=True, review_status='approved', annotation_data={'labels': [label]}))
+            if index >= 7:
+                group.append(str(asset.id))
+        linked.append(group)
+    await env.db.commit()
+
+    root = f'/api/export/projects/{env.project.id}'
+    url = root + '/annotation-snapshots'
+    body = {'dataset_format': 'classification'}
+
+    def preview(**ratio):
+        response = client.post(url + '/preview', headers=auth_headers, json={**body, **ratio})
+        assert response.status_code == 200, response.text
+        return response.json()
+
+    default = preview()
+    assert default == preview(val_ratio=0.2)
+    assert default['images_by_split'] == {'train': 16, 'val': 4}
+    near = preview(val_ratio=0.21)
+    assert near['images_by_split'] == default['images_by_split']
+    assert near['preview_token'] != default['preview_token']
+    stale = client.post(url, headers=auth_headers,
+        json={**body, 'val_ratio': 0.21, 'preview_token': default['preview_token']})
+    assert stale.status_code == 409, stale.text
+
+    for val_ratio, val_per_label in ((0.5, 5), (0.9, 9)):
+        report = preview(val_ratio=val_ratio)
+        assert report['images_by_split'] == {'train': 20 - 2 * val_per_label, 'val': 2 * val_per_label}
+        downloaded = client.get(root + '/export', headers=auth_headers,
+            params={**body, 'format': 'annotation', 'val_ratio': val_ratio})
+        assert downloaded.status_code == 200, downloaded.text
+        job = client.post(url + '/jobs', headers=auth_headers,
+            json={**body, 'val_ratio': val_ratio, 'preview_token': report['preview_token']})
+        assert job.status_code == 202, job.text
+        assert await process_one(env.sessions)
+        frozen = client.get(f"/api/export/snapshots/{job.json()['id']}/download", headers=auth_headers)
+        assert frozen.status_code == 200, frozen.text
+        with ZipFile(BytesIO(downloaded.content)) as archive:
+            manifest = json.loads(archive.read('manifest.json'))
+            for row in manifest['assets']:
+                assert row['image'] in archive.namelist()
+                assert row['image'].split('/')[0] == row['split']
+        with ZipFile(BytesIO(frozen.content)) as archive:
+            frozen_manifest = json.loads(archive.read('manifest.json'))
+            assert frozen_manifest['assets'] == manifest['assets']
+            assert frozen_manifest['split_ratios'] == manifest['split_ratios']
+        assert manifest['split_ratios'] == {'train': pytest.approx(1 - val_ratio), 'val': val_ratio}
+        assert Counter((row['labels'][0], row['split']) for row in manifest['assets']) == {
+            (label, split): count for label in labels
+            for split, count in [('train', 10 - val_per_label), ('val', val_per_label)]
+        }
+        assigned = {row['asset_id']: row['split'] for row in manifest['assets']}
+        assert all(len({assigned[asset_id] for asset_id in group}) == 1 for group in linked)
+
+
+@pytest.mark.parametrize('ratio', [0, 1, -0.1, 1.1, 'NaN', 'Infinity'])
+def test_classification_rejects_invalid_split_ratio(client, auth_headers, test_project, ratio):
+    root = f'/api/export/projects/{test_project.id}'
+    body = {'dataset_format': 'classification', 'val_ratio': ratio}
+    download = client.get(root + '/export', headers=auth_headers, params={**body, 'format': 'annotation'})
+    assert download.status_code == 422, download.text
+    for suffix in ('', '/preview', '/jobs'):
+        response = client.post(root + '/annotation-snapshots' + suffix, headers=auth_headers, json=body)
+        assert response.status_code == 422, response.text
+
+
+def test_classification_split_keeps_transitive_content_and_parent_group():
+    from services.annotation_export import classification_splits
+
+    rows = [(SimpleNamespace(id=key, content_hash=digest, device_info={'parent_image_id': parent}),
+        SimpleNamespace(annotation_data={'labels': [label]})) for key, digest, parent, label in [
+            ('a', '1', 'parent', '清晰'), ('b', '2', 'parent', '清晰'), ('c', '2', None, '清晰'),
+            ('d', '3', None, '清晰'), ('e', '4', None, '模糊'), ('f', '5', None, '模糊'),
+        ]]
+    splits = classification_splits(rows, val_ratio=0.95)
+    assert splits['a'] == splits['b'] == splits['c'] != splits['d']
+    assert splits['e'] != splits['f']
 
 
 @pytest.mark.asyncio

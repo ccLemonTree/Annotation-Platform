@@ -27,6 +27,7 @@ from api.asset_routes import scoped_project, scoped_asset
 from services.storage import LocalStorage, get_storage
 from services.auth import create_access_token, decode_access_token
 from services.snapshot_manifests import manifest_summary, read_manifest, write_manifest
+from services.annotation_export import DEFAULT_CLASSIFICATION_VAL_RATIO
 from services.detection_export import training_package, export_rows, category_labels, coco_document, preview_splits, preview_simple_split
 from services.annotation_scope import eligible_assets
 from services.dataset_splits import SplitPolicy, SplitSource, source_metadata
@@ -66,6 +67,7 @@ async def export_project_data(
     approved_only: bool = True,
     package: bool = True,
     dataset_format:Literal['portable','classification','swift_sft','infonce','contrastive','online_contrastive','cosine_similarity']='portable',
+    val_ratio: float = Query(DEFAULT_CLASSIFICATION_VAL_RATIO, gt=0, lt=1),
     sample_source:TrainingTextSource='descriptions',
     single_attribute:str|None=Query(None,max_length=3000),
     explicit_negatives:bool=False,
@@ -100,7 +102,7 @@ async def export_project_data(
         stream,manifest=await image_training_package(db,project,approved_only,dataset_format,sample_source,instruction,scope=scope,
             source={'work_job_id':str(work_job_id) if work_job_id else None,'image_kind':image_kind} if automatic_negative_job_id else None,
             explicit_negatives=explicit_negatives,automatic_negative_job_id=automatic_negative_job_id,
-            single_attribute=parse_single_attribute(single_attribute))
+            single_attribute=parse_single_attribute(single_attribute),val_ratio=val_ratio)
         db.add(AnnotationEvent(project_id=project.id,user_id=current_user.id,action='export',detail=manifest))
         await db.commit()
         return package_response(stream,f'project_{project.id}_annotations.zip')
@@ -350,6 +352,7 @@ class SplitPreviewRequest(DatasetScopeRequest):
 class AnnotationSnapshotRequest(DatasetScopeRequest):
     model_config = ConfigDict(extra='forbid')
     dataset_format: Literal['classification','swift_sft','infonce','contrastive','online_contrastive','cosine_similarity']
+    val_ratio: float = Field(default=DEFAULT_CLASSIFICATION_VAL_RATIO, gt=0, lt=1)
     sample_source: TrainingTextSource = 'descriptions'
     approved_only: bool = True
     explicit_negatives:bool=False
@@ -369,7 +372,7 @@ async def preview_annotation_snapshot(project_id:UUID,request:AnnotationSnapshot
     return await image_training_package(db,project,request.approved_only,request.dataset_format,request.sample_source,request.instruction,
         scope=scope,source=request.source(),preview=True,explicit_negatives=request.explicit_negatives,
         automatic_negative_job_id=request.automatic_negative_job_id,
-        single_attribute=request.single_attribute.model_dump() if request.single_attribute else None)
+        single_attribute=request.single_attribute.model_dump() if request.single_attribute else None,val_ratio=request.val_ratio)
 
 
 @router.post('/projects/{project_id}/annotation-snapshots',status_code=201)
@@ -385,7 +388,7 @@ async def freeze_annotation_package(db,user,project_id,request,*,progress=None,j
     stream,manifest=await image_training_package(db,project,request.approved_only,request.dataset_format,request.sample_source,request.instruction,
         scope=scope,source=request.source(),preview_token=request.preview_token,explicit_negatives=request.explicit_negatives,
         automatic_negative_job_id=request.automatic_negative_job_id,
-        single_attribute=request.single_attribute.model_dump() if request.single_attribute else None,progress=progress)
+        single_attribute=request.single_attribute.model_dump() if request.single_attribute else None,progress=progress,val_ratio=request.val_ratio)
     return await save_snapshot(db,user,project,request.dataset_format,stream,manifest,request.version_label,job=job)
 
 
@@ -683,9 +686,31 @@ async def list_snapshots(project_id: UUID, db: AsyncSession = Depends(get_db), u
     for row in rows:
         manifest = await read_manifest(row.manifest_path, row.manifest)
         listed.append(dict(id=str(row.id), format=row.export_format, content_hash=row.content_hash,
-            version_label=manifest.get('version_label'), manifest=manifest,
+            version_label=(row.list_metadata or {}).get('version_label',manifest.get('version_label')), manifest=manifest,
             created_at=row.created_at.replace(tzinfo=timezone.utc)))
     return listed
+
+class SnapshotVersionLabelRequest(BaseModel):
+    model_config = ConfigDict(extra='forbid')
+    version_label: str = Field(max_length=100)
+
+
+@router.patch('/projects/{project_id}/snapshots/{snapshot_id}')
+async def rename_snapshot(project_id: UUID, snapshot_id: UUID, request: SnapshotVersionLabelRequest,
+                          db: AsyncSession = Depends(get_db), user: User = Depends(get_current_superuser)):
+    await scoped_project(db, project_id, user.tenant_id)
+    row = await db.scalar(select(ExportSnapshot).where(
+        ExportSnapshot.id == snapshot_id, ExportSnapshot.project_id == project_id).with_for_update())
+    if row is None:
+        raise HTTPException(404, '冻结导出不存在')
+    metadata = row.list_metadata
+    if metadata is None:
+        metadata = manifest_summary(await read_manifest(row.manifest_path, row.manifest))
+    version_label = request.version_label.strip() or None
+    row.list_metadata = {**metadata, 'version_label': version_label}
+    await db.commit()
+    return {'version_label': version_label}
+
 
 async def snapshot_for_download(db, snapshot_id, user):
     row = await db.get(ExportSnapshot, snapshot_id)

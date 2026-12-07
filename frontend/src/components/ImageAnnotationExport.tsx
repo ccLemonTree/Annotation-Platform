@@ -17,6 +17,10 @@ export default function ImageAnnotationExport({projectId,taskType,classification
     sample==='attribute_descriptions'?'请用自然语言描述图中目标的可见属性。':
     sample==='labels'?'请识别图片中的类别，以JSON数组回答。':'请描述这张图片。';
   const [format,setFormat]=useState('portable'),[source,setSource]=useState(taskType==='classification'?'labels':'descriptions'),[instruction,setInstruction]=useState(defaultInstruction);
+  const [valPercent,setValPercent]=useState<number|null>(20);
+  const classification=format==='classification';
+  const invalidRatio=classification&&(valPercent===null||valPercent<1||valPercent>99);
+  const val_ratio=classification&&valPercent!==null?valPercent/100:undefined;
   const [attributes,setAttributes]=useState<AttributeFilters>({});
   const exportingAttributes=format==='attributes';
   const trainable=format!=='portable'&&!exportingAttributes;
@@ -35,12 +39,12 @@ export default function ImageAnnotationExport({projectId,taskType,classification
   const automatic=manualAvailable&&negativeMode==='automatic';
   const generationKey=JSON.stringify([source,!pending,scope]);
   const automatic_negative_job_id=automatic&&generated?.key===generationKey?generated.id:undefined;
-  const [preview,setPreview]=useState<{preview_token:string;asset_count:number;sample_count?:number;negative_image_count?:number;key:string}>();
+  const [preview,setPreview]=useState<{preview_token:string;asset_count:number;sample_count?:number;negative_image_count?:number;images_by_split?:{train:number;val:number};key:string}>();
   const changeSource=(sample:string)=>{
     if(instruction===instructionFor(source))setInstruction(instructionFor(sample));
     setSource(sample);setError('');
   };
-  const snapshotRequest={...scope,dataset_format:format,sample_source:single||source!=='single_attribute'?source:'descriptions',approved_only:!pending,explicit_negatives,automatic_negative_job_id,single_attribute,instruction:format==='swift_sft'?instruction:defaultInstruction};
+  const snapshotRequest={...scope,dataset_format:format,sample_source:single||source!=='single_attribute'?source:'descriptions',approved_only:!pending,explicit_negatives,automatic_negative_job_id,single_attribute,instruction:format==='swift_sft'?instruction:defaultInstruction,val_ratio};
   const requestKey=JSON.stringify(snapshotRequest);
   const confirmed=preview?.key===requestKey?preview:undefined;
   const negativesChanged=()=>{setNegativeMode('manual');setPreview(undefined);};
@@ -69,7 +73,7 @@ export default function ImageAnnotationExport({projectId,taskType,classification
     try {
       const response=await apiClient.get(exportingAttributes?`/api/projects/${projectId}/attributes/export`:`/api/export/projects/${projectId}/export`,{
         params:exportingAttributes?{...scope,...attributes,approved_only:!pending&&attributes.review_status!=='pending'}:
-          {...scope,format:'annotation',approved_only:!pending,dataset_format:format,sample_source:snapshotRequest.sample_source,explicit_negatives,automatic_negative_job_id,single_attribute:single_attribute?JSON.stringify(single_attribute):undefined,instruction:format==='swift_sft'?instruction:undefined},
+          {...scope,format:'annotation',approved_only:!pending,dataset_format:format,sample_source:snapshotRequest.sample_source,explicit_negatives,automatic_negative_job_id,single_attribute:single_attribute?JSON.stringify(single_attribute):undefined,instruction:format==='swift_sft'?instruction:undefined,val_ratio:snapshotRequest.val_ratio},
         responseType:'blob',timeout:0,signal:controller.signal,skipErrorToast:true});
       const url=URL.createObjectURL(response.data);const link=document.createElement('a');link.href=url;link.download=`${exportingAttributes?'attributes':'annotations'}_${projectId}.zip`;link.click();setTimeout(()=>URL.revokeObjectURL(url),10000);setOpen(false);
     } catch(error) {
@@ -88,11 +92,11 @@ export default function ImageAnnotationExport({projectId,taskType,classification
   const title=taskType==='classification'?'分类标注':'描述与属性';
   return <><Button onClick={()=>{setPreview(undefined);setError('');setOpen(true);}}>导出 / 冻结{title}</Button>
     <Modal title={`${title}数据`} open={open} onCancel={close} footer={<Space wrap>
-      <Button disabled={busy&&!downloadRequest.current} onClick={close}>{downloadRequest.current?'取消下载':'关闭'}</Button><Button loading={!!downloadRequest.current} disabled={busy||invalidLimit||automatic&&!automatic_negative_job_id} onClick={download}>下载 ZIP</Button>
-      {trainable&&<><Button disabled={busy||invalidLimit||automatic&&!automatic_negative_job_id||format==='swift_sft'&&!instruction.trim()} onClick={()=>void prepare(false)}>预览冻结范围</Button>
-        <Button type="primary" disabled={busy||!confirmed?.asset_count} onClick={()=>void prepare(true)}>冻结数据</Button></>}
+      <Button disabled={busy&&!downloadRequest.current} onClick={close}>{downloadRequest.current?'取消下载':'关闭'}</Button><Button loading={!!downloadRequest.current} disabled={busy||invalidRatio||invalidLimit||automatic&&!automatic_negative_job_id} onClick={download}>下载 ZIP</Button>
+      {trainable&&<><Button disabled={busy||invalidRatio||invalidLimit||automatic&&!automatic_negative_job_id||format==='swift_sft'&&!instruction.trim()} onClick={()=>void prepare(false)}>预览冻结范围</Button>
+        <Button type="primary" disabled={busy||invalidRatio||!confirmed?.asset_count} onClick={()=>void prepare(true)}>冻结数据</Button></>}
     </Space>}>
-    <p>{format==='classification'?'按类别划分训练集和验证集，每类约 20% 用于验证。同一父图或同内容的图片归入同一划分。ZIP 包含 train、val 和类别编号映射。':
+    <p>{classification?'按类别和设定比例划分训练集与验证集。同一父图或同内容的图片归入同一划分，实际比例可能略有偏差。ZIP 包含 train、val 和类别编号映射。':
       exportingAttributes?'属性 ZIP 包含图片、属性 CSV、结构化 JSONL 和来源清单。':taskType==='classification'?'通用分类包包含图片、类别 JSONL 和来源清单。':
         '包含图片、描述/类别 JSONL 和来源清单。同一原图的裁剪图应归入同一训练或验证划分。'}</p>
     <Space orientation="vertical" style={{width:'100%',marginBottom:16}}>
@@ -100,6 +104,16 @@ export default function ImageAnnotationExport({projectId,taskType,classification
         options={[{value:'portable',label:'通用标注包（保留原始数据）'},
           ...(taskType==='classification'&&classificationMode!=='multi'?[{value:'classification',label:'YOLO 图片分类（单选）'}]:[]),
           ...(attributeSchema?[{value:'attributes',label:'目标属性 ZIP · CSV 与图片'}]:[]),{value:'swift_sft',label:'大模型 SFT · messages + images'},...(taskType==='caption'||taskType==='vector'?[{value:'infonce',label:'向量 InfoNCE'},{value:'contrastive',label:'向量 Contrastive'},{value:'online_contrastive',label:'向量 Online Contrastive'},{value:'cosine_similarity',label:'向量 Cosine Similarity'}]:[])]}/>
+      {classification&&<>
+        <Space wrap>
+          <label htmlFor="classification-val-ratio">验证集比例（%）</label>
+          <InputNumber id="classification-val-ratio" min={1} max={99} precision={0} value={valPercent}
+            disabled={busy} status={invalidRatio?'error':undefined}
+            onChange={value=>{setValPercent(value);setPreview(undefined);setError('');}}/>
+          <span>训练集 {invalidRatio||valPercent===null?'—':`${100-valPercent}%`}</span>
+        </Space>
+        {invalidRatio&&<Alert type="warning" title="请填写 1%–99% 的验证集比例"/>}
+      </>}
       {exportingAttributes&&<Space wrap>
         <Select aria-label="导出属性字段" placeholder="全部属性" allowClear style={{width:160}} value={attributes.attribute_key}
           options={attributeSchema?.fields.map(field=>({value:field.key,label:field.name}))}
@@ -146,7 +160,8 @@ export default function ImageAnnotationExport({projectId,taskType,classification
     <Checkbox checked={exportingAttributes&&attributes.review_status?attributes.review_status==='pending':pending} disabled={busy||exportingAttributes&&!!attributes.review_status}
       onChange={e=>setPending(e.target.checked)}>{exportingAttributes?'包含待审核属性标注':'包含待审核标注（含匹配判定，不含AI分歧待复核项）'}</Checkbox>
     {trainable&&confirmed&&<Alert type={confirmed.asset_count?'info':'warning'}
-      title={single||explicit_negatives||automatic?`本次冻结 ${confirmed.sample_count||0} 条配对，包含 ${confirmed.negative_image_count||0} 张负图`:`本次冻结范围 ${confirmed.asset_count} 张图片`} style={{marginTop:12}}/>}
+      title={single||explicit_negatives||automatic?`本次冻结 ${confirmed.sample_count||0} 条配对，包含 ${confirmed.negative_image_count||0} 张负图`:`本次冻结范围 ${confirmed.asset_count} 张图片`}
+      description={confirmed.images_by_split&&`训练集 ${confirmed.images_by_split.train} 张，验证集 ${confirmed.images_by_split.val} 张`} style={{marginTop:12}}/>}
     {error&&<Alert type="error" title={error} style={{marginTop:12}}/>}
   </Modal>
     {picker&&<EmbeddingNegatives projectId={projectId} scope={scope} source={source} onClose={()=>setPicker(false)}

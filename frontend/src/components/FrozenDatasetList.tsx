@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from 'react';
-import { Alert, Button, Card, Popconfirm, Progress, Space, Table } from 'antd';
+import { Alert, Button, Card, Input, Modal, Popconfirm, Progress, Space, Table } from 'antd';
 import { isAxiosError } from 'axios';
 import apiClient, { API_BASE_URL } from '../api/client';
 import { useCurrentUser } from './currentUser';
@@ -45,6 +45,8 @@ export default function FrozenDatasetList({ projectId, revision, onDeleted, down
   const [jobs, setJobs] = useState<FreezeJob[]>([]);
   const [jobError, setJobError] = useState('');
   const [completed, setCompleted] = useState('');
+  const [rename, setRename] = useState<{id: string; label: string}>();
+  const [renameError, setRenameError] = useState('');
   const startedDownloads = useRef(new Set<string>());
 
   useEffect(() => {
@@ -126,6 +128,21 @@ export default function FrozenDatasetList({ projectId, revision, onDeleted, down
     } finally { setBusy(''); }
   };
 
+  const renameSnapshot = async () => {
+    if (!rename || busy) return;
+    setBusy(rename.id);
+    setRenameError('');
+    try {
+      await apiClient.patch(`/api/export/projects/${projectId}/snapshots/${rename.id}`,
+        { version_label: rename.label }, { skipErrorToast: true });
+      setRename(undefined);
+      setReload(value => value + 1);
+    } catch (cause) {
+      const detail = isAxiosError(cause) ? cause.response?.data?.detail : undefined;
+      setRenameError(typeof detail === 'string' ? detail : '保存版本名称失败，请重试。');
+    } finally { setBusy(''); }
+  };
+
   return <Card title="冻结版本" extra={<Button size="small" disabled={loading || !!busy} onClick={() => setReload(value => value + 1)}>刷新</Button>}>
     {jobError && <Alert type="warning" showIcon title={jobError} style={{ marginBottom: 12 }} />}
     {jobs.filter(job => job.status !== 'completed').map(job => <Alert key={job.id} showIcon
@@ -147,11 +164,22 @@ export default function FrozenDatasetList({ projectId, revision, onDeleted, down
         { title: '操作', render: (_, row) => <Space>
           <Button size="small" loading={downloading.includes(row.id)} disabled={busy === row.id}
             onClick={() => void download(row.id)}>下载</Button>
-          {admin && <Popconfirm title="删除此冻结版本？" description="删除冻结包和版本记录，原图与项目标注保留。"
-            okText="删除" cancelText="取消" onConfirm={() => removeSnapshot(row)} disabled={!!busy || loading || downloading.includes(row.id)}>
-            <Button size="small" danger disabled={!!busy || loading || downloading.includes(row.id)} aria-label={`删除冻结版本 ${row.version_label || row.id}`}>删除</Button>
-          </Popconfirm>}
+          {admin && <>
+            <Button size="small" disabled={!!busy || loading} aria-label={`重命名冻结版本 ${row.version_label || row.id}`}
+              onClick={() => { setRename({ id: row.id, label: row.version_label || '' }); setRenameError(''); }}>重命名</Button>
+            <Popconfirm title="删除此冻结版本？" description="删除冻结包和版本记录，原图与项目标注保留。"
+              okText="删除" cancelText="取消" onConfirm={() => removeSnapshot(row)} disabled={!!busy || loading || downloading.includes(row.id)}>
+              <Button size="small" danger disabled={!!busy || loading || downloading.includes(row.id)} aria-label={`删除冻结版本 ${row.version_label || row.id}`}>删除</Button>
+            </Popconfirm>
+          </>}
         </Space> },
       ]} />
+    {rename && <Modal title="重命名冻结版本" open okText="保存" cancelText="取消" confirmLoading={!!busy}
+      onOk={() => void renameSnapshot()} onCancel={() => { if (!busy) setRename(undefined); }}>
+      <label htmlFor="frozen-version-name">版本名称</label>
+      <Input id="frozen-version-name" value={rename.label} maxLength={100} disabled={!!busy} placeholder="留空则显示版本 ID"
+        onChange={event => setRename({ ...rename, label: event.target.value })} onPressEnter={() => void renameSnapshot()} />
+      {renameError && <Alert type="error" showIcon title={renameError} style={{ marginTop: 12 }} />}
+    </Modal>}
   </Card>;
 }
