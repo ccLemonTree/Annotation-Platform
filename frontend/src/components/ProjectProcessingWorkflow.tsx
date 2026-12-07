@@ -269,6 +269,7 @@ export default function ProjectProcessingWorkflow({
   const [dryRunOpen, setDryRunOpen] = useState(false);
   const [dryRunByNode, setDryRunByNode] = useState<Map<string, WorkflowDryRunNodeReport>>();
   const lastLoadedSeq = useRef(0);
+  const startAttempt = useRef<{ draft: string; id: string } | undefined>(undefined);
   const pendingModelNames = useRef<Map<string, string>>(new Map());
 
   const applyHistoryConfig = (config: WorkflowHistoryConfig) => {
@@ -468,23 +469,37 @@ export default function ProjectProcessingWorkflow({
   };
 
   const submit = async () => {
-    if (!validateBeforeSaveOrRun()) return;
+    if (busy || !validateBeforeSaveOrRun()) return;
+    const kind = (['originals', 'crops', 'all', 'uploads'] as const).find(value => value === source);
+    const input = {
+      name: workflowName.trim(),
+      image_kind: kind || 'all' as const,
+      source_job_id: kind ? undefined : source,
+      follow_uploads: canFollow(kind) && !!followUploads,
+      attribute_schema: templateAttributes,
+      steps,
+      edges,
+    };
+    const draft = JSON.stringify([projectId, input]);
+    if (startAttempt.current?.draft !== draft) {
+      const id = Array.from(crypto.getRandomValues(new Uint32Array(4)), value => value.toString(16).padStart(8, '0')).join('');
+      startAttempt.current = { draft, id };
+    }
+    const requestId = startAttempt.current.id;
     setBusy(true);
     setError('');
     try {
-      const kind = (['originals', 'crops', 'all', 'uploads'] as const).find(value => value === source);
-      await createWorkflow(projectId, {
-        name: workflowName.trim(),
-        image_kind: kind || 'all',
-        source_job_id: kind ? undefined : source,
-        follow_uploads: canFollow(kind) && !!followUploads,
-        attribute_schema: templateAttributes,
-        steps,
-        edges,
-      });
+      await createWorkflow(projectId, { ...input, request_id: requestId });
+      startAttempt.current = undefined;
       onNavigate('history');
     } catch (cause) {
-      setError(errorText(cause));
+      const status = isAxiosError(cause) ? cause.response?.status : undefined;
+      if (status && status >= 400 && status < 500 && status !== 408) {
+        startAttempt.current = undefined;
+        setError(errorText(cause));
+      } else {
+        setError('暂时无法确认启动结果。请查看工作流历史，或用当前配置再次点击启动以核对本次请求。');
+      }
     } finally {
       setBusy(false);
     }
@@ -894,11 +909,13 @@ export default function ProjectProcessingWorkflow({
                             ? '已取消'
                             : needsRetry
                               ? '需重试'
-                              : job.follow_uploads
-                                ? '等待新图片'
-                                : waiting
-                                  ? '等待上游结果'
-                                  : '已完成';
+                              : waitingToStart(job)
+                                ? '准备图片队列'
+                                : job.follow_uploads
+                                  ? '等待新图片'
+                                  : waiting
+                                    ? '等待上游结果'
+                                    : '已完成';
                         return (
                           <Space wrap>
                             <Tag color={active ? 'processing' : cancelled ? 'default' : needsRetry ? 'error' : waiting || job.follow_uploads ? 'processing' : 'success'}>

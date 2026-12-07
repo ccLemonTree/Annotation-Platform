@@ -257,8 +257,8 @@ export const deleteWorkflow = async (id: string, workflow: string): Promise<void
   await apiClient.delete(base(id) + `/work/workflows/${workflow}`, { skipErrorToast: true });
 };
 export const cancelWorkflow = async (id: string, workflow: string) => (await apiClient.post(base(id) + `/work/workflows/${workflow}/cancel`)).data;
-export const createWorkflow = async (id: string, input: WorkflowConfig & { image_kind: 'all' | 'originals' | 'crops' | 'uploads'; source_job_id?: string; follow_uploads?: boolean }): Promise<{ id: string }> =>
-  (await apiClient.post(base(id) + '/work/workflows', input, { timeout: 120000 })).data;
+export const createWorkflow = async (id: string, input: WorkflowConfig & { request_id: string; image_kind: 'all' | 'originals' | 'crops' | 'uploads'; source_job_id?: string; follow_uploads?: boolean }): Promise<{ id: string }> =>
+  (await apiClient.post(base(id) + '/work/workflows', input, { skipErrorToast: true })).data;
 
 export const dryRunWorkflow = async (
   id: string,

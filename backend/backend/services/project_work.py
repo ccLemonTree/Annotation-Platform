@@ -471,6 +471,8 @@ async def summary(db,job,details=False,page=1):
 async def delete_job(db,project,job_id):
     job=await scoped_job(db,project,job_id)
     if job.follow_uploads:raise HTTPException(409,'请先关闭自动加入新上传图片')
+    if job.options.get('workflow_started') is False and not job.options.get('workflow_cancelled'):
+        raise HTTPException(409,'任务仍在等待或处理中，请完成或取消后删除')
     state=await summary(db,job,details=job.operation=='attributes')
     if state.get('parent'):raise HTTPException(409,'请在所属主批次删除任务')
     stages=[state['counts'],state.get('pipeline',{}).get('attributes',{}).get('counts',{})]
@@ -1004,7 +1006,8 @@ async def process_one(sessions,client):
         candidates = (await db.execute(
             select(ProjectWorkJob.id, has_pending.label('has_pending'), workflow_active.label('wf_active'))
             .outerjoin(active, active.c.job_id == ProjectWorkJob.id)
-            .where(or_(has_pending, has_retry_due))
+            .where(ProjectWorkJob.options['workflow_started'].as_boolean().is_not(False),
+                or_(has_pending, has_retry_due))
             .order_by(ProjectWorkJob.created_at, func.coalesce(active.c.running, 0), stage.desc(), ProjectWorkJob.id)
             .limit(32)
         )).all()
@@ -1393,11 +1396,11 @@ async def start_worker():
     global _worker
     if _worker and not _worker.done():return
     from database import AsyncSessionLocal
-    from services.project_workflow import resume_waiting_workflows
+    from services.project_workflow import resume_waiting_workflows, run_workflow_initializer
     # shortcut: one backend process; use leases before running multiple workers.
     await resume_waiting_workflows(AsyncSessionLocal)
     await recover_running(AsyncSessionLocal)
-    _worker=asyncio.create_task(run_worker(AsyncSessionLocal))
+    _worker=asyncio.gather(run_worker(AsyncSessionLocal), run_workflow_initializer(AsyncSessionLocal))
 
 
 async def stop_worker():

@@ -1,10 +1,51 @@
 import httpx
 import pytest
-from sqlalchemy import delete, select
+from sqlalchemy import delete, func, insert, select
 
 from models import Annotation, Asset
 from models.project_work import ProjectWorkItem, ProjectWorkJob
 from tests.test_project_work import work_env
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('cancel', [False, True])
+async def test_large_workflow_start_persists_snapshot_before_enqueue(client, auth_headers, work_env, cancel):
+    from uuid import UUID, uuid4
+    from services import project_workflow
+
+    env = work_env
+    env.project.task_type = 'classification'
+    env.project.label_schema = {'labels': ['清晰']}
+    await env.db.execute(insert(Asset), [
+        dict(project_id=env.project.id, original_name='a.jpg', blob_path='a.jpg',
+             source_type='upload', content_hash=f'bulk-{i}', file_size=1)
+        for i in range(6937)
+    ])
+    await env.db.commit()
+    url = f'/api/projects/{env.project.id}/work/workflows'
+    payload = {'request_id': str(uuid4()), 'steps': [
+        {'operation': 'classify', 'model_id': str(env.models[1].id), 'labels': ['清晰']},
+    ]}
+    result = client.post(url, headers=auth_headers, json=payload)
+    assert result.status_code == 201, result.text
+    assert client.post(url, headers=auth_headers, json=payload).json() == result.json()
+    job_id = UUID(result.json()['id'])
+    count_items = select(func.count()).select_from(ProjectWorkItem).where(ProjectWorkItem.job_id == job_id)
+    await project_workflow.resume_waiting_workflows(env.sessions)
+    async with env.sessions() as db:
+        assert await db.scalar(select(func.count()).select_from(ProjectWorkJob)) == 1
+        assert await db.scalar(count_items) == 0
+        assert (await db.get(ProjectWorkJob, job_id)).options['workflow_started'] is False
+        db.add(Asset(project_id=env.project.id, original_name='late.jpg', blob_path='late.jpg',
+            source_type='upload', content_hash='late', file_size=1))
+        await db.commit()
+    if cancel:
+        assert client.post(f'{url}/{job_id}/cancel', headers=auth_headers).status_code == 200
+    await project_workflow.initialize_workflow(env.sessions, job_id)
+    await project_workflow.initialize_workflow(env.sessions, job_id)
+    async with env.sessions() as db:
+        assert await db.scalar(count_items) == (0 if cancel else 6938)
+        assert (await db.get(ProjectWorkJob, job_id)).options['workflow_started'] is True
 
 
 @pytest.mark.asyncio

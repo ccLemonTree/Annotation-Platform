@@ -1,4 +1,6 @@
 """Ordered and DAG processing stages backed by the existing project work queue."""
+import asyncio
+import logging
 from collections import defaultdict
 from uuid import UUID, uuid4
 
@@ -15,6 +17,9 @@ from schemas.project_work import MODEL_WORKFLOW_OPERATIONS, OPERATION_TITLES, re
 from services.image_semantics import model_snapshot
 from services.model_inference import supports_prompt
 from services.object_attributes import validate_choice_schema
+
+logger = logging.getLogger(__name__)
+INLINE_ENQUEUE_LIMIT = 500
 
 
 def classification_options(project, step, protocol):
@@ -109,6 +114,17 @@ async def enqueue(db, job, inputs, deduplicate=False):
 
 
 async def create(db, project, request, user_id):
+    root = request.request_id or uuid4()
+    if request.request_id:
+        if db.bind.dialect.name == 'postgresql':
+            await db.execute(select(func.pg_advisory_xact_lock(int.from_bytes(root.bytes[:8], 'big', signed=True))))
+        existing = await db.get(ProjectWorkJob, root)
+        if existing:
+            if (existing.project_id != project.id or existing.user_id != user_id
+                    or existing.options.get('workflow_step') != 0):
+                raise HTTPException(409, '工作流启动标识已使用')
+            return [existing]
+
     if request.source_job_id:
         source = await result_job(db, project, request.source_job_id)
         if source.follow_uploads or source.options.get('workflow_started') is False or await db.scalar(
@@ -123,11 +139,12 @@ async def create(db, project, request, user_id):
         inputs = [] if request.image_kind == 'all' else [
             Asset.source_type == 'model_crop' if request.image_kind == 'crops' else Asset.source_type != 'model_crop'
         ]
-    if not request.follow_uploads and not await db.scalar(select(Asset.id).where(Asset.project_id == project.id, *inputs).limit(1)):
+    asset_query = select(Asset.id).where(Asset.project_id == project.id, *inputs)
+    asset_ids = (await db.scalars(asset_query)).all() if not request.follow_uploads else []
+    if not request.follow_uploads and not asset_ids:
         raise HTTPException(400, '当前输入范围没有图片')
 
     topo_keys, by_key, adj, entry_keys, resolved_edges = resolve_workflow_dag(request.steps, request.edges)
-    root = uuid4()
     steps: list[ProjectWorkJob] = []
     jobs_by_key: dict[str, ProjectWorkJob] = {}
 
@@ -232,11 +249,60 @@ async def create(db, project, request, user_id):
     if request.follow_uploads:
         from services.upload_follow import set_follow_uploads
         await set_follow_uploads(db, steps[0], True)
-    if request.image_kind != 'uploads':
+        if request.image_kind != 'uploads':
+            asset_ids = (await db.scalars(asset_query)).all()
+    if len(asset_ids) > INLINE_ENQUEUE_LIMIT:
+        # The captured set survives a restart and excludes later uploads unless the workflow follows them.
+        for job in steps:
+            job.options = {**job.options, 'workflow_started': False}
+        steps[0].options = {**steps[0].options, 'workflow_pending_assets': [str(aid) for aid in asset_ids]}
+    elif asset_ids:
+        from services.image_library import id_in_condition
+        selected = id_in_condition(db, Asset.id, asset_ids)
         for entry_job in entry_jobs:
-            await enqueue(db, entry_job, inputs, deduplicate=len(entry_jobs) > 1)
+            await enqueue(db, entry_job, [selected], deduplicate=len(entry_jobs) > 1)
     await db.commit()
     return steps
+
+
+async def initialize_workflow(sessions, workflow_id):
+    from services.image_library import iter_id_conditions
+
+    async with sessions() as db:
+        jobs = (await db.scalars(select(ProjectWorkJob).where(
+            ProjectWorkJob.options['workflow_id'].as_string() == str(workflow_id),
+        ).order_by(ProjectWorkJob.id).with_for_update())).all()
+        root = next((job for job in jobs if job.id == workflow_id), None)
+        if not root or 'workflow_pending_assets' not in root.options:
+            return
+        asset_ids = [UUID(aid) for aid in root.options['workflow_pending_assets']]
+        entries = set(root.options['workflow_entry_job_ids'])
+        for job in jobs:
+            if str(job.id) in entries and not job.options.get('workflow_cancelled'):
+                for condition in iter_id_conditions(db, Asset.id, asset_ids):
+                    await enqueue(db, job, [condition], deduplicate=True)
+            job.options = {**job.options, 'workflow_started': True}
+        options = dict(root.options)
+        options.pop('workflow_pending_assets')
+        root.options = options
+        await db.commit()
+
+
+async def run_workflow_initializer(sessions):
+    while True:
+        try:
+            async with sessions() as db:
+                ids = (await db.scalars(select(ProjectWorkJob.id).where(
+                    ProjectWorkJob.options['workflow_pending_assets'].as_string().is_not(None),
+                ).order_by(ProjectWorkJob.created_at))).all()
+            for workflow_id in ids:
+                try:
+                    await initialize_workflow(sessions, workflow_id)
+                except Exception:
+                    logger.exception('Failed to initialize workflow %s', workflow_id)
+        except Exception:
+            logger.exception('Failed to load workflows awaiting initialization')
+        await asyncio.sleep(1)
 
 
 async def history_steps(db, project, workflow_id, lock=False):
@@ -353,8 +419,12 @@ async def forward(db, work, result):
 async def resume_waiting_workflows(sessions):
     async with sessions() as db:
         workflow_id = ProjectWorkJob.options['workflow_id'].as_string()
+        initializing = select(workflow_id).where(
+            ProjectWorkJob.options['workflow_pending_assets'].as_string().is_not(None),
+        )
         waiting = select(workflow_id).where(
             ProjectWorkJob.options['workflow_started'].as_boolean().is_(False),
+            workflow_id.not_in(initializing),
             ProjectWorkJob.options['workflow_cancelled'].as_boolean().is_not(True),
         )
         jobs = (

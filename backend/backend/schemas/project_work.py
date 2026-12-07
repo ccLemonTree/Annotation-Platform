@@ -398,6 +398,7 @@ class WorkflowTemplateCreate(BaseModel):
 
 class WorkflowCreate(WorkflowTemplateCreate):
     name: str = Field(default='批量处理', min_length=1, max_length=100)
+    request_id: UUID | None = None
     source_job_id: UUID | None = None
     image_kind: Literal['originals', 'crops', 'all', 'uploads'] = 'originals'
     follow_uploads: bool = False
