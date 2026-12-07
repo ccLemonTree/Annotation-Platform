@@ -10,7 +10,7 @@ from models import Annotation, Asset, Project, User
 from models.automation import AutomationJob, AutomationItem
 from models.model_service import ModelService
 from schemas.automation import AutomationConfig
-from schemas.model_service import ModelServiceConfig
+from schemas.model_service import ModelServiceConfig, ModelServiceRuntimeConfig
 from services.annotations import save_annotation, review, record_event, detection_boxes, register_detection_labels
 from services.model_inference import infer,reject_offline_model
 from services.automation_review import audit_image, auto_pass
@@ -59,18 +59,20 @@ async def validate_context(db, job, asset, item, lock=False):
     if actor is None or not actor.is_active or actor.role!='admin' or actor.tenant_id!=job.tenant_id:
         raise HTTPException(403,'任务创建人已失去管理员权限，停止写入')
     await validate_example(db,project,job.config.get('example'))
-    for snapshot in job.models.values():
+    configs = {}
+    for kind, snapshot in job.models.items():
         query=select(ModelService).where(ModelService.id==UUID(snapshot['id']),ModelService.tenant_id==job.tenant_id)
         if lock:query=query.with_for_update()
         model=await db.scalar(query)
         if model is None or not model.enabled or model.revision!=snapshot['revision']:
             raise HTTPException(409,'模型已停用、删除或修改，请按新配置重新创建任务')
+        configs[kind] = ModelServiceRuntimeConfig.from_snapshot(snapshot, model)
     latest=await db.scalar(select(Annotation).where(Annotation.asset_id==asset.id,Annotation.is_latest.is_(True)))
     if (latest.version if latest else 0)!=item.annotation_version or (latest and latest.id!=item.annotation_id):
         raise HTTPException(409,'标注版本已变化，旧模型结果不会覆盖人工修改')
     if review_state(latest)!=item.review_baseline:
         raise HTTPException(409,'人工审核结论已变化，旧模型结果不会覆盖人工审核')
-    return latest
+    return latest, configs
 
 
 async def recount(db, job):
@@ -102,7 +104,7 @@ async def process_one(sessions):
         job_id,item_id,attempt=job.id,item.id,item.attempt
         asset=await db.get(Asset,item.asset_id)
         try:
-            annotation=await validate_context(db,job,asset,item)
+            annotation,configs=await validate_context(db,job,asset,item)
         except HTTPException as error:
             item.status='skipped';item.reason=str(error.detail);await recount(db,job);await db.commit();return True
         path,width,height=asset.blob_path,asset.width,asset.height
@@ -121,7 +123,7 @@ async def process_one(sessions):
         with await get_storage().get_file(path) as stream:
             content=await asyncio.to_thread(_read_automation_image,stream,item.content_hash)
         if job.kind=='preannotate':
-            detector=ModelServiceConfig.model_validate(job.models['detector']['config']).model_copy(update={
+            detector=configs['detector'].model_copy(update={
                 'confidence':policy.confidence,'iou':policy.iou})
             if policy.labels:detector.labels=policy.labels
             detector.label_mapping={**detector.label_mapping,**policy.label_mapping}
@@ -141,7 +143,7 @@ async def process_one(sessions):
             evidence={'boxes':[],'completeness':'uncertain','negative':'uncertain','reason':
                 '检测到新类别，检测框交由人工审核' if job.kind=='preannotate' and not job.config.get('example') else '模型类别未映射到项目类别，请人工修正映射或标注'}
         elif policy.auto_review and (job.kind=='review' or high or not boxes):
-            reviewer=ModelServiceConfig.model_validate(job.models['reviewer']['config'])
+            reviewer=configs['reviewer']
             if policy.review_prompt.strip():reviewer=reviewer.model_copy(update={'chat_prompts':reviewer.chat_prompts.model_copy(update={'review':policy.review_prompt.strip()})})
             stage='audit'
             evidence=await audit_image(reviewer,content,boxes,review_labels,policy.crop_expansion,policy.prompt,should_continue=still_current)
@@ -166,7 +168,7 @@ async def process_one(sessions):
         if current_job is None or current is None or current_job.status=='canceled' or current.status!='running' or current.attempt!=attempt:return True
         asset=await db.scalar(select(Asset).where(Asset.id==current.asset_id).with_for_update())
         try:
-            annotation=await validate_context(db,current_job,asset,current,lock=True)
+            annotation,_=await validate_context(db,current_job,asset,current,lock=True)
         except HTTPException as error:
             current.status='skipped';current.reason=str(error.detail)
         else:

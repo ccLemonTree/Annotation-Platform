@@ -10,7 +10,9 @@ from api.deps import get_current_user, get_current_superuser
 from api.asset_routes import scoped_asset
 from database import get_db_session
 from models import ModelService, LibraryImage, Tenant, User
-from schemas.model_service import ModelServiceConfig, ModelServiceResponse, PredictionRequest
+from schemas.model_service import (ModelServiceConfig, ModelServiceResponse, ModelServiceRuntimeConfig,
+                                   ModelServiceWrite, PredictionRequest)
+from services.model_credentials import encrypt_api_key
 from services.model_inference import headers, infer, infer_text, supports_captcha, supports_workflow_llm, test_connection
 from services.storage import get_storage
 from config.settings import settings
@@ -99,10 +101,18 @@ async def list_models(kind: str | None = None, enabled: bool | None = None,
     return (await db.scalars(query.order_by(ModelService.key))).all()
 
 
+def save_api_key(row, request):
+    if request.clear_api_key:
+        row.api_key_encrypted = None
+    elif request.api_key:
+        row.api_key_encrypted = encrypt_api_key(request.api_key.get_secret_value())
+
+
 @router.post('', response_model=ModelServiceResponse, status_code=201)
-async def create_model(request: ModelServiceConfig, db: AsyncSession = Depends(get_db_session),
+async def create_model(request: ModelServiceWrite, db: AsyncSession = Depends(get_db_session),
                        user: User = Depends(get_current_superuser)):
     row = ModelService(tenant_id=user.tenant_id, **request.model_dump())
+    save_api_key(row, request)
     db.add(row); await commit_config(db); await db.refresh(row)
     return row
 
@@ -136,11 +146,12 @@ async def add_defaults(db: AsyncSession = Depends(get_db_session), user: User = 
 
 
 @router.put('/{service_id}', response_model=ModelServiceResponse)
-async def update_model(service_id: UUID, request: ModelServiceConfig, db: AsyncSession = Depends(get_db_session),
+async def update_model(service_id: UUID, request: ModelServiceWrite, db: AsyncSession = Depends(get_db_session),
                        user: User = Depends(get_current_superuser)):
     row = await scoped(db, service_id, user.tenant_id, lock=True)
     for key, value in request.model_dump().items():
         setattr(row, key, value)
+    save_api_key(row, request)
     row.revision += 1
     row.connection_check = None
     await commit_config(db); await db.refresh(row)
@@ -156,7 +167,7 @@ async def delete_model(service_id: UUID, db: AsyncSession = Depends(get_db_sessi
 @router.post('/{service_id}/test')
 async def check_model(service_id: UUID, db: AsyncSession = Depends(get_db_session), user: User = Depends(get_current_superuser)):
     row = await scoped(db, service_id, user.tenant_id)
-    config = ModelServiceConfig.model_validate(row)
+    config = ModelServiceRuntimeConfig.model_validate(row)
     revision, tenant_id = row.revision, user.tenant_id
     await db.rollback()
     error = None
@@ -185,7 +196,7 @@ async def predict(service_id: UUID, request: PredictionRequest, db: AsyncSession
     row = await scoped(db, service_id, tenant_id)
     if not row.enabled:
         raise HTTPException(400, '此模型已停用')
-    config = ModelServiceConfig.model_validate(row)
+    config = ModelServiceRuntimeConfig.model_validate(row)
     revision = row.revision
     if config.kind == 'llm' and not request.asset_id and not request.image_id:
         await db.rollback()

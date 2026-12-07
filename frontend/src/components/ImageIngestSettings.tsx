@@ -7,6 +7,8 @@ import type { ModelService } from '../api/modelServices';
 import {SceneCategoryEditor,configSceneGroups,sceneGroupFields,validateSceneGroups} from './SceneCategories';
 import PromptEditor from './PromptEditor';
 
+const canCopyModel = (model: ModelService) => !model.has_api_key && (!model.api_key_env || model.api_key_env === 'QWEN_API_KEY');
+
 export default function ImageIngestSettings({collectionId,collectionName,onSaved,createNamed=false,disabled=false}:{
   collectionId?:string;collectionName?:string;onSaved?:(config:ImageIngestConfig)=>void;createNamed?:boolean;disabled?:boolean
 }) {
@@ -75,10 +77,10 @@ export default function ImageIngestSettings({collectionId,collectionName,onSaved
           <InputNumber aria-label="默认长边阈值" min={0} max={32768} precision={0} style={{width:'100%'}}/>
         </Form.Item>
         <Form.Item name="classification_enabled" valuePropName="checked"><Checkbox>启用自动场景分类</Checkbox></Form.Item>
-        <Form.Item label="从模型管理复制（可选）" extra="只复制地址和模型 ID，不动态覆盖各图片集规则；复制后仍可手动修改。仅支持空鉴权或 QWEN_API_KEY，其他环境变量暂不支持复制鉴权。">
+        <Form.Item label="从模型管理复制（可选）" extra="复制地址和模型 ID，复制后可手动修改。可选无需鉴权或使用 QWEN_API_KEY 的模型。">
           <Select aria-label="复制模型管理配置" placeholder="选择已启用的 OpenAI Chat 模型" allowClear value={copiedModel}
-            options={models.map(model=>({value:model.id,label:model.api_key_env&&model.api_key_env!=='QWEN_API_KEY'?`${model.name}（暂不支持复制鉴权）`:model.name,disabled:!!model.api_key_env&&model.api_key_env!=='QWEN_API_KEY'}))} onChange={id=>{
-              setCopiedModel(id);const model=models.find(item=>item.id===id&&(!item.api_key_env||item.api_key_env==='QWEN_API_KEY'));
+            options={models.map(model=>({value:model.id,label:canCopyModel(model)?model.name:`${model.name}（暂不支持复制鉴权）`,disabled:!canCopyModel(model)}))} onChange={id=>{
+              setCopiedModel(id);const model=models.find(item=>item.id===id&&canCopyModel(item));
               if(model){form.setFieldsValue({base_url:model.base_url,model:model.model_name});setConnection('');}
             }}/>
         </Form.Item>

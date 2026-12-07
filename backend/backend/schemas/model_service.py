@@ -1,7 +1,7 @@
 import re
 from typing import Literal
 from uuid import UUID
-from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
+from pydantic import BaseModel, ConfigDict, Field, SecretStr, field_validator, model_validator
 from schemas.image_ingest import ImageIngestConfig
 from schemas.prompts import ChatPrompts
 
@@ -73,10 +73,34 @@ class ModelServiceConfig(BaseModel):
         return self
 
 
+class ModelServiceWrite(ModelServiceConfig):
+    api_key: SecretStr | None = Field(default=None, exclude=True, repr=False, max_length=4096)
+    clear_api_key: bool = Field(default=False, exclude=True)
+
+    @field_validator('api_key')
+    @classmethod
+    def valid_api_key(cls, key):
+        if key is None:
+            return None
+        value = key.get_secret_value().strip(' ')
+        if value and not re.fullmatch(r'[!-~]+', value):
+            raise ValueError('API Key 须为不含空白或控制字符的 ASCII 字符串')
+        return SecretStr(value)
+
+
+class ModelServiceRuntimeConfig(ModelServiceConfig):
+    api_key_encrypted: str | None = Field(default=None, exclude=True, repr=False)
+
+    @classmethod
+    def from_snapshot(cls, snapshot, model):
+        return cls(**snapshot['config'], api_key_encrypted=model.api_key_encrypted)
+
+
 class ModelServiceResponse(ModelServiceConfig):
     model_config = ConfigDict(from_attributes=True)
     id: UUID
     revision: int
+    has_api_key: bool
     connection_check: dict | None = None
 
 

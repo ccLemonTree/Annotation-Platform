@@ -12,7 +12,6 @@ from typing import Literal
 from sqlalchemy import select
 from models import Asset,Project,User,LibraryImage
 from models.project_work import MatchQuery,ProjectWorkJob,ProjectWorkItem
-from schemas.model_service import ModelServiceConfig
 from services.annotation_scope import eligible_assets,require_annotation_asset
 from services.automation_review import picture_content
 from services.image_semantics import model_snapshot,validate_snapshots
@@ -119,9 +118,9 @@ async def process(sessions,work,client):
     try:
         async with sessions() as db:
             _,asset,_,_,reference=await context(db,work)
-            await validate_snapshots(db,work['tenant_id'],[work['model']],lock=False)
+            configs=await validate_snapshots(db,work['tenant_id'],[work['model']],lock=False)
             content=await read_content(asset);reference_content=await read_content(reference) if reference else None
-        config=ModelServiceConfig(**work['model']['config'])
+        config=configs[work['model']['id']]
         if work['options'].get('review_prompt','').strip():config=config.model_copy(update={'chat_prompts':config.chat_prompts.model_copy(update={'match_review':work['options']['review_prompt'].strip()})})
         verdict=await audit_match(config,content,work['options']['query'],reference_content,work['options']['prompt'],client)
     except HTTPException as exc:failure=str(exc.detail)[:500]

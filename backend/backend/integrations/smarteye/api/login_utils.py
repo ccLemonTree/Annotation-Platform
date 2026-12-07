@@ -17,7 +17,7 @@ logger = logging.getLogger(__name__)
 def selected_captcha_model():
     from integrations.smarteye.runtime import actor, execution, get_runtime
     from models import ModelService, Tenant
-    from schemas.model_service import ModelServiceConfig
+    from schemas.model_service import ModelServiceRuntimeConfig
     from services.model_inference import supports_captcha
 
     owner = actor.get()
@@ -36,7 +36,7 @@ def selected_captcha_model():
                            service.c.tenant_id == owner['tenant_id'])).mappings().one_or_none()
     if row is None:
         raise ValueError('验证码识别模型已移除')
-    config = ModelServiceConfig.model_validate({name: row[name] for name in ModelServiceConfig.model_fields})
+    config = ModelServiceRuntimeConfig.model_validate({name: row[name] for name in ModelServiceRuntimeConfig.model_fields})
     if not supports_captcha(config):
         raise ValueError('验证码识别模型已停用或不支持图像对话')
     return config
@@ -66,12 +66,17 @@ def recognize_captcha(captcha_binary: bytes) -> str:
         if model is None or 'qwen' in model.model_name.casefold():
             payload["chat_template_kwargs"] = {"enable_thinking": False}
         if model:
+            auth = headers(model)
             response = requests.post(model.base_url + model.endpoint, json=payload, timeout=model.timeout_seconds,
-                                     headers=headers(model), allow_redirects=False)
+                                     headers=auth, allow_redirects=False)
         else:
+            auth = {}
             response = requests.post(CAPTCHA_MODEL_API, json=payload, timeout=60)
         response.raise_for_status()
         code = response.json()["choices"][0]["message"]["content"].strip()
+        token = auth.get('Authorization', '').removeprefix('Bearer ')
+        if token and token in code:
+            return ""
         return code if re.fullmatch(r"-?\d+", code) else ""
     except Exception as e:
         logger.warning('验证码识别异常: %s', type(e).__name__)

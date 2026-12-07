@@ -1111,7 +1111,7 @@ async def process_one(sessions,client):
                             ProjectWorkItem.job_id == work['job_id'], ProjectWorkItem.status == 'completed',
                             ProjectWorkItem.result['passed'].as_boolean().is_(True), phash_col.is_not(None),
                         ).limit(5000))).all())
-                await validate_snapshots(db,work['tenant_id'],[work['model'],work['options'].get('attribute_model')],lock=False)
+                configs=await validate_snapshots(db,work['tenant_id'],[work['model'],work['options'].get('attribute_model')],lock=False)
                 if work['options'].get('attribute_schema') and not work['options'].get('workflow_attribute_override') and work['options']['attribute_schema']!=((await db.get(Project,work['project_id'])).label_schema or {}).get('object_attributes'):
                     raise HTTPException(409,'属性配置已变更，请新建批次')
                 reference_asset=await validate_example(db,await db.get(Project,work['project_id']),work['options'].get('attribute_example'))
@@ -1147,7 +1147,7 @@ async def process_one(sessions,client):
                                               description=desc, timeout_seconds=scfg.get('timeout_seconds', 5.0))
                 await finish(sessions, work, result, None)
                 return True
-            config=ModelServiceConfig(**work['model']['config'])
+            config=configs[work['model']['id']]
             if work['operation']=='caption':
                 result={'description':await caption(config,content,options['prompt'],client)}
             elif work['operation']=='classify':
@@ -1259,8 +1259,9 @@ async def search(db,project,request,client):
         content=await read_content(image)
         query.update(content_hash=image.content_hash,blob_path=image.blob_path)
     if not allowed:raise HTTPException(409,'当前项目和模型版本尚无可用向量，请先建立索引')
+    configs=await validate_snapshots(db,tenant_id,[snapshot],lock=False)
     await db.rollback()
-    vector=await embedding(ModelServiceConfig(**snapshot['config']),content=content,text=request.text,client=client)
+    vector=await embedding(configs[snapshot['id']],content=content,text=request.text,client=client)
     raw_hits=await Milvus(client).search(vector,tenant_id,project_id,key,list(allowed),request.top_k)
     project=await db.scalar(select(Project).where(Project.id==project_id,Project.tenant_id==tenant_id,project_condition(db)).with_for_update())
     if project is None:raise HTTPException(404,'项目不存在或已撤销分配')

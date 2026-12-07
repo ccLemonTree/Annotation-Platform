@@ -7,7 +7,7 @@ from fastapi import HTTPException
 from sqlalchemy import select
 
 from models import ModelService, ObjectAttributeTemplate, Tenant
-from schemas.model_service import ModelServiceConfig
+from schemas.model_service import ModelServiceRuntimeConfig
 from schemas.project_work import (
     MODEL_WORKFLOW_OPERATIONS,
     WorkflowAiGenerateRequest,
@@ -20,7 +20,7 @@ from services.preannotation_examples import json_object
 from services.script_sandbox import validate_script
 
 
-async def resolve_orchestrator_model(db, tenant_id: int, requested_id: UUID | None) -> tuple[UUID, ModelServiceConfig]:
+async def resolve_orchestrator_model(db, tenant_id: int, requested_id: UUID | None) -> tuple[UUID, ModelServiceRuntimeConfig]:
     if requested_id is not None:
         row = await db.scalar(select(ModelService).where(ModelService.id == requested_id, ModelService.tenant_id == tenant_id))
         if row is None:
@@ -28,7 +28,7 @@ async def resolve_orchestrator_model(db, tenant_id: int, requested_id: UUID | No
         if not supports_workflow_llm(row):
             raise HTTPException(400, '请选择已启用的 OpenAI 文本/编排或图像对话模型')
         reject_offline_model(row)
-        return row.id, ModelServiceConfig.model_validate(row)
+        return row.id, ModelServiceRuntimeConfig.model_validate(row)
 
     default_id = await db.scalar(select(Tenant.workflow_model_service_id).where(Tenant.id == tenant_id))
     if default_id is not None:
@@ -36,7 +36,7 @@ async def resolve_orchestrator_model(db, tenant_id: int, requested_id: UUID | No
         if row is not None and supports_workflow_llm(row):
             try:
                 reject_offline_model(row)
-                return row.id, ModelServiceConfig.model_validate(row)
+                return row.id, ModelServiceRuntimeConfig.model_validate(row)
             except HTTPException:
                 pass
 
@@ -50,7 +50,7 @@ async def resolve_orchestrator_model(db, tenant_id: int, requested_id: UUID | No
             continue
         try:
             reject_offline_model(row)
-            return row.id, ModelServiceConfig.model_validate(row)
+            return row.id, ModelServiceRuntimeConfig.model_validate(row)
         except HTTPException:
             continue
 

@@ -11,7 +11,7 @@ from typing import Annotated
 from sqlalchemy import select
 from models.training_run import TrainingAnalysis
 from models.model_service import ModelService
-from schemas.model_service import ModelServiceConfig
+from schemas.model_service import ModelServiceRuntimeConfig
 from services import training_runs
 from services.model_inference import headers,response_json
 
@@ -186,7 +186,7 @@ async def analyze(db,user,run_id,request):
     model=await db.scalar(select(ModelService).where(ModelService.id==request.model_id,ModelService.tenant_id==user.tenant_id))
     if not model:raise HTTPException(404,'模型配置不存在')
     if not model.enabled or model.protocol!='openai_chat':raise HTTPException(400,'请选择已启用的OpenAI对话大模型')
-    config=ModelServiceConfig.model_validate(model)
+    config=ModelServiceRuntimeConfig.model_validate(model)
     model_info=dict(id=str(model.id),name=model.name,model_name=model.model_name,revision=model.revision)
     prompt=request.prompt or config.chat_prompts.training_analysis
     bundle=await evidence(db,user,run_id,request)

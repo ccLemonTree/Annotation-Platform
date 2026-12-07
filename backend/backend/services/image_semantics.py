@@ -11,7 +11,7 @@ from models.image import LibraryImage
 from models.image_collection import ImageCollection, ImageCollectionMember
 from models.model_service import ModelService
 from models.image_semantic import ImageSemanticJob, ImageSemanticItem, ImageSemanticVector
-from schemas.model_service import DEFAULT_DETECTION_CONFIDENCE, ModelServiceConfig
+from schemas.model_service import DEFAULT_DETECTION_CONFIDENCE, ModelServiceConfig, ModelServiceRuntimeConfig
 from services.model_inference import headers, response_json, image_content,reject_offline_model
 from services.storage import get_storage
 
@@ -43,6 +43,7 @@ async def model_snapshot(db, tenant_id, model_id, kind):
 
 async def validate_snapshots(db, tenant_id, snapshots, lock=True):
     # Concurrent inference results can share the lock while blocking configuration edits.
+    configs = {}
     for snapshot in sorted((value for value in snapshots if value and value.get('id')), key=lambda value: value['id']):
         statement=select(ModelService).where(ModelService.id == UUID(snapshot['id']), ModelService.tenant_id == tenant_id)
         if lock:statement=statement.with_for_update(read=True)
@@ -53,6 +54,8 @@ async def validate_snapshots(db, tenant_id, snapshots, lock=True):
         exclude={'confidence'} if row.kind=='detection' and row.confidence==DEFAULT_DETECTION_CONFIDENCE else None
         if ModelServiceConfig.model_validate(row).model_dump(exclude=exclude) != ModelServiceConfig.model_validate(snapshot['config']).model_dump(exclude=exclude):
             raise HTTPException(409, '模型配置已变更，请按当前配置新建批次')
+        configs[snapshot['id']] = ModelServiceRuntimeConfig.from_snapshot(snapshot, row)
+    return configs
 
 
 async def create_job(db, tenant_id, request):
@@ -221,10 +224,11 @@ async def process_one(sessions, client):
     description=vector=error=None
     try:
         if not work['path']:raise HTTPException(409,'图片已删除或内容已变更，请新建批次')
-        async with sessions() as db:await validate_snapshots(db,work['tenant_id'],[work['caption_model'],work['embedding_model']])
+        async with sessions() as db:
+            configs=await validate_snapshots(db,work['tenant_id'],[work['caption_model'],work['embedding_model']])
         with await get_storage().get_file(work['path']) as file:content=file.read()
-        if work['caption_model']:description=await caption(ModelServiceConfig(**work['caption_model']['config']),content,work['prompt'],client)
-        if work['embedding_model']:vector=await embedding(ModelServiceConfig(**work['embedding_model']['config']),content=content,client=client)
+        if work['caption_model']:description=await caption(configs[work['caption_model']['id']],content,work['prompt'],client)
+        if work['embedding_model']:vector=await embedding(configs[work['embedding_model']['id']],content=content,client=client)
     except asyncio.CancelledError:
         raise
     except HTTPException as exc:error=str(exc.detail)[:500]
@@ -250,13 +254,14 @@ async def search(db,tenant_id,request,client):
         if image is None:raise HTTPException(404,'查询图片不存在或不属于所选图片集')
         with await get_storage().get_file(image.blob_path) as file:content=file.read()
     candidates=[dict(image_id=image.id,content_hash=row.content_hash,original_name=image.original_name,caption=row.caption,vector=row.vector) for row,image in rows]
-    # Release the read transaction during remote inference; recheck config before responding.
-    await db.rollback()
     return await search_vectors(db,tenant_id,request,client,snapshot,candidates,content)
 
 
 async def search_vectors(db,tenant_id,request,client,snapshot,rows,content):
-    query=await embedding(ModelServiceConfig(**snapshot['config']),content=content,text=request.text,client=client)
+    configs=await validate_snapshots(db,tenant_id,[snapshot],lock=False)
+    # Release the read transaction during remote inference; recheck config before responding.
+    await db.rollback()
+    query=await embedding(configs[snapshot['id']],content=content,text=request.text,client=client)
     await validate_snapshots(db,tenant_id,[snapshot])
     conditions=await image_scope(db,tenant_id,request.collection_id)
     allowed=dict((await db.execute(select(LibraryImage.id,LibraryImage.content_hash).where(*conditions,LibraryImage.id.in_([row['image_id'] for row in rows])))).all())

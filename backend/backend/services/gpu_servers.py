@@ -1,5 +1,4 @@
 """Tenant-scoped GPU connection storage and authenticated encryption."""
-import base64
 import hashlib
 import json
 
@@ -12,14 +11,14 @@ from config.settings import settings
 from models.gpu_server import GpuServer
 from models.tenant import Tenant
 from services import gpu_resources
+from services.credentials import derive_credential_key
 
 
 def credential_cipher():
     key = settings.GPU_CREDENTIAL_KEY
     if not key:
         # shortcut: JWT-derived fallback; resave passwords when rotating JWT, or configure a dedicated key.
-        key = base64.urlsafe_b64encode(hashlib.sha256(
-            b'data-platform-gpu-credentials-v1\0' + settings.JWT_SECRET_KEY.encode()).digest())
+        key = derive_credential_key(b'data-platform-gpu-credentials-v1', settings.JWT_SECRET_KEY)
     try:
         return Fernet(key)
     except (ValueError, TypeError):

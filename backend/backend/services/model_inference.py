@@ -3,13 +3,12 @@ import base64
 import asyncio
 import json
 import math
-import os
 from io import BytesIO
 import httpx
 from fastapi import HTTPException
 from PIL import Image
-from config.settings import settings
 from schemas.prompts import CAPTION_PROMPT
+from services.model_credentials import headers as headers
 
 
 def reject_offline_model(model):
@@ -31,12 +30,14 @@ def supports_workflow_llm(config):
     return config.enabled and config.protocol == 'openai_chat' and config.kind in ('llm', 'caption')
 
 
-def headers(config):
-    key = config.api_key_env
-    value = (getattr(settings, key, '') or os.environ.get(key, '')) if key else ''
-    if key and not value:
-        raise HTTPException(400, '配置的模型鉴权环境变量未设置')
-    return {'Authorization': 'Bearer ' + value} if value else {}
+def contains_credential(data, token):
+    if isinstance(data, str):
+        return token in data
+    if isinstance(data, dict):
+        return any(token in key or contains_credential(value, token) for key, value in data.items())
+    if isinstance(data, list):
+        return any(contains_credential(value, token) for value in data)
+    return False
 
 
 async def response_json(client, method, url, retry_transient=False, **kwargs):
@@ -52,6 +53,9 @@ async def response_json(client, method, url, retry_transient=False, **kwargs):
             data = json.loads(content)
             if not isinstance(data, dict):
                 raise ValueError('Object required')
+            token = (kwargs.get('headers') or {}).get('Authorization', '').removeprefix('Bearer ')
+            if token and contains_credential(data, token):
+                raise HTTPException(502, '模型响应包含鉴权凭据，已拒绝该响应')
             return data
         except httpx.TimeoutException:
             raise HTTPException(504, '模型服务超时，请稍后重试')

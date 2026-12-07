@@ -9,13 +9,12 @@ from PIL import Image
 from sqlalchemy import select
 
 from models import Annotation, Asset
-from schemas.model_service import ModelServiceConfig
 from schemas.object_attributes import AttributeSchema
 from schemas.project_work import MODEL_WORKFLOW_OPERATIONS, OPERATION_TITLES, WorkflowDryRunRequest, resolve_workflow_dag
 from services import workflow_builtins as builtins
 from services.automation_review import audit_image, auto_pass
 from services.image_quality import analyze as quality_analyze
-from services.image_semantics import caption, classify_image, model_snapshot
+from services.image_semantics import caption, classify_image, model_snapshot, validate_snapshots
 from services.project_workflow import classification_options
 from services.model_inference import infer
 from services.object_attributes import analyze as analyze_attributes
@@ -101,6 +100,7 @@ async def run_dry_run(db, project, request: WorkflowDryRunRequest) -> dict:
             'annotation_source': ann.annotation_source if ann else None,
         })
 
+    configs = await validate_snapshots(db, project.tenant_id, snapshots.values(), lock=False)
     # Ensure read-only session leaves zero pending state before network/sandbox execution.
     await db.rollback()
 
@@ -227,7 +227,7 @@ async def run_dry_run(db, project, request: WorkflowDryRunRequest) -> dict:
                             summary_row.update(preview_url=_preview_data_url(content), width=width, height=height)
                         item_summaries.append(summary_row)
                     else:
-                        cfg = ModelServiceConfig(**snapshots[node_key]['config'])
+                        cfg = configs[snapshots[node_key]['id']]
                         if op == 'caption':
                             desc = await caption(cfg, content, step.prompt, client)
                             next_sim = {**sim, 'description': desc}

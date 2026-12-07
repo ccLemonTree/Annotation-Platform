@@ -18,7 +18,7 @@ from models.annotation_event import ExportSnapshot
 from models.image import LibraryImage
 from models.model_service import ModelService
 from models.validation import ValidationSet, ValidationRun, ValidationItem
-from schemas.model_service import ModelServiceConfig
+from schemas.model_service import ModelServiceConfig, ModelServiceRuntimeConfig
 from schemas.validation import ValidationConfig
 from services.annotations import detection_boxes
 from services.annotation_scope import eligible_assets
@@ -308,6 +308,7 @@ async def validate_context(db, run, lock=False):
     model = await db.scalar(query.execution_options(populate_existing=True))
     if model is None or not model.enabled or model.revision != snapshot['revision'] or model.kind != multimodal.task_type(run):
         raise HTTPException(409, '模型已停用、删除或修改，请新建验证任务')
+    return model
 
 
 async def recount(db, run):
@@ -436,7 +437,7 @@ async def process_one(sessions):
         run.status = 'running'
         run_id, item_id, attempt = run.id, item.id, item.attempt
         try:
-            await validate_context(db, run)
+            model = await validate_context(db, run)
             sample_meta = (item.evaluation or {}).get('_sample')
             sample_idx = sample_meta.get('sample_index') if isinstance(sample_meta, dict) else None
             if isinstance(sample_idx, int):
@@ -472,7 +473,7 @@ async def process_one(sessions):
                 labels = deepcopy(dataset.labels)
             truth = deepcopy(item.truth)
             policy = ValidationConfig.model_validate(run.config)
-            config = None if run.model_snapshot.get('source')=='checkpoint' else ModelServiceConfig.model_validate(run.model_snapshot['config']).model_copy(update=dict(
+            config = None if run.model_snapshot.get('source')=='checkpoint' else ModelServiceRuntimeConfig.from_snapshot(run.model_snapshot, model).model_copy(update=dict(
                 confidence=policy.inference_confidence, iou=policy.nms_iou, labels=policy.labels, label_mapping=policy.label_mapping))
         except Exception:
             item.status = 'failed'

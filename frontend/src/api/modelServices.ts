@@ -26,7 +26,12 @@ export interface ModelServiceConfig {
 }
 export interface ModelService extends ModelServiceConfig {
   id: string; revision: number;
+  has_api_key: boolean;
   connection_check?: {status:'online'|'offline';detail:string;checked_at:string;checked_revision:number}|null;
+}
+export interface ModelServiceWrite extends ModelServiceConfig {
+  api_key?: string;
+  clear_api_key?: boolean;
 }
 export const isModelOffline=(model?:Pick<ModelService,'revision'|'connection_check'>):boolean=>
   model?.connection_check?.status==='offline'&&model.connection_check.checked_revision===model.revision;
@@ -74,10 +79,10 @@ export async function saveWorkflowModel(model_id: string | null): Promise<string
 export async function getPromptDefaults(): Promise<PromptDefaults> {
   return (await apiClient.get('/api/model-services/prompt-defaults')).data;
 }
-export async function createModelService(config: ModelServiceConfig): Promise<ModelService> {
+export async function createModelService(config: ModelServiceWrite): Promise<ModelService> {
   return (await apiClient.post('/api/model-services', config)).data;
 }
-export async function updateModelService(id: string, config: ModelServiceConfig): Promise<ModelService> {
+export async function updateModelService(id: string, config: ModelServiceWrite): Promise<ModelService> {
   return (await apiClient.put(`/api/model-services/${id}`, config)).data;
 }
 export async function deleteModelService(id: string): Promise<void> {

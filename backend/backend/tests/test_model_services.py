@@ -51,6 +51,111 @@ def test_captcha_model_selection_requires_enabled_visual_chat(client, auth_heade
     assert client.put(route, headers=auth_headers, json={'model_id':None}).json() == {'model_id':None}
 
 
+@pytest.mark.asyncio
+async def test_saved_key_lifecycle_and_authenticated_requests(client, auth_headers, test_db, monkeypatch, caplog):
+    from sqlalchemy import select
+    from models import ModelService
+    from services import model_inference
+    from services.image_semantics import model_snapshot, validate_snapshots
+
+    root = '/api/model-services'
+    legacy = 'legacy-test-key'
+    first, replacement = 'saved-test-key', 'replacement-test-key'
+    monkeypatch.setenv('MODEL_API_KEY_TEST_LIFECYCLE', legacy)
+    payload = dict(key='text', name='Text model', kind='llm', protocol='openai_chat',
+                   base_url='http://model.test/v1', endpoint='/chat/completions',
+                   model_name='fixture-model', api_key_env='MODEL_API_KEY_TEST_LIFECYCLE')
+    sent = []
+    echo_key = False
+
+    def upstream(request):
+        sent.append(request.headers.get('Authorization'))
+        if echo_key:
+            return httpx.Response(200, json={'reflected': sent[-1]})
+        if request.url.path.endswith('/models'):
+            return httpx.Response(200, json={'data': [{'id': 'fixture-model'}]})
+        return httpx.Response(200, json={'choices': [{'message': {'content': 'fixture response'}}]})
+
+    original_client = httpx.AsyncClient
+    monkeypatch.setattr(model_inference.httpx, 'AsyncClient',
+                        lambda **kwargs: original_client(transport=httpx.MockTransport(upstream), **kwargs))
+
+    def assert_public(response, expected):
+        assert response.status_code in (200, 201), response.text
+        data = response.json()
+        assert not {'api_key', 'api_key_encrypted', 'clear_api_key'} & data.keys()
+        assert data['has_api_key'] is expected
+        assert all(key not in response.text for key in (first, replacement, legacy))
+        return data
+
+    invalid = client.post(root, headers=auth_headers, json={**payload, 'api_key': first + '\ninvalid'})
+    assert invalid.status_code == 422 and first not in invalid.text
+    record = assert_public(client.post(root, headers=auth_headers, json={**payload, 'api_key': first}), True)
+    path = root + '/' + record['id']
+    row = await test_db.scalar(select(ModelService).where(ModelService.key == 'text'))
+    encrypted = row.api_key_encrypted
+    assert encrypted and first not in encrypted
+    snapshot = await model_snapshot(test_db, row.tenant_id, row.id, 'llm')
+    assert first not in json.dumps(snapshot) and encrypted not in json.dumps(snapshot)
+    configs = await validate_snapshots(test_db, row.tenant_id, [snapshot], lock=False)
+    assert model_inference.headers(configs[record['id']]) == {'Authorization': 'Bearer ' + first}
+    assert encrypted not in repr(configs)
+    await test_db.commit()
+
+    assert_public(client.put(path, headers=auth_headers, json={**payload, 'api_key': '  '}), True)
+    await test_db.refresh(row)
+    assert row.api_key_encrypted == encrypted
+    await test_db.commit()
+    assert client.post(path + '/test', headers=auth_headers).status_code == 200
+    assert client.post(path + '/predict', headers=auth_headers, json={'prompt': 'hello'}).status_code == 200
+    assert sent == ['Bearer ' + first] * 2
+
+    assert_public(client.put(path, headers=auth_headers, json={**payload, 'api_key': replacement}), True)
+    assert client.post(path + '/test', headers=auth_headers).status_code == 200
+    assert sent[-1] == 'Bearer ' + replacement
+    listing = client.get(root, headers=auth_headers)
+    assert listing.json()[0]['has_api_key'] is True
+    assert all(key not in listing.text for key in (first, replacement, legacy, encrypted))
+
+    echo_key = True
+    for suffix, data in (('/test', None), ('/predict', {'prompt': 'hello'})):
+        reflected = client.post(path + suffix, headers=auth_headers, json=data)
+        assert reflected.status_code == 502 and replacement not in reflected.text
+    assert replacement not in client.get(root, headers=auth_headers).text
+    echo_key = False
+
+    assert_public(client.put(path, headers=auth_headers, json={**payload, 'api_key': first, 'clear_api_key': True}), False)
+    await test_db.refresh(row)
+    assert row.api_key_encrypted is None
+    await test_db.commit()
+    assert client.post(path + '/test', headers=auth_headers).status_code == 200
+    assert client.post(path + '/predict', headers=auth_headers, json={'prompt': 'hello'}).status_code == 200
+    assert sent[-2:] == ['Bearer ' + legacy] * 2
+    assert all(key not in caplog.text for key in (first, replacement, legacy))
+
+
+def test_model_api_key_migration_upgrade_and_downgrade():
+    from pathlib import Path
+    from alembic.config import Config
+    from alembic.migration import MigrationContext
+    from alembic.operations import Operations
+    from alembic.script import ScriptDirectory
+    from sqlalchemy import create_engine, inspect, text
+
+    scripts = ScriptDirectory.from_config(Config(str(Path(__file__).resolve().parents[1] / 'alembic.ini')))
+    assert scripts.get_current_head() == '062'
+    migration = scripts.get_revision('062')
+    assert migration.down_revision == '061'
+    with create_engine('sqlite://').begin() as conn:
+        conn.execute(text('CREATE TABLE model_services (api_key_env VARCHAR(100))'))
+        conn.execute(text("INSERT INTO model_services VALUES ('QWEN_API_KEY')"))
+        with Operations.context(MigrationContext.configure(conn)):
+            migration.module.upgrade()
+            assert conn.execute(text('SELECT * FROM model_services')).one() == ('QWEN_API_KEY', None)
+            migration.module.downgrade()
+        assert [column['name'] for column in inspect(conn).get_columns('model_services')] == ['api_key_env']
+
+
 def test_model_connection_state_is_separate_from_enabled_and_survives_refresh(client, auth_headers, monkeypatch):
     from fastapi import HTTPException
     from api import model_service_routes as routes
@@ -228,7 +333,7 @@ def test_known_defaults_are_idempotent_and_do_not_overwrite_edits(client,auth_he
     records=response.json();assert len(records)==9
     assert next(row for row in records if row['key']=='rfdetr_fire_sahi')['enabled'] is False
     qwen=next(row for row in records if row['key']=='qwen')
-    payload={key:value for key,value in qwen.items() if key not in ('id','revision','connection_check')};payload['name']='My Qwen'
+    payload={key:value for key,value in qwen.items() if key not in ('id','revision','connection_check','has_api_key')};payload['name']='My Qwen'
     assert client.put('/api/model-services/'+qwen['id'],headers=auth_headers,json=payload).status_code==200
     again=client.post('/api/model-services/defaults',headers=auth_headers).json()
     assert len(again)==9 and next(row for row in again if row['key']=='qwen')['name']=='My Qwen'

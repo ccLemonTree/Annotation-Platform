@@ -4,7 +4,7 @@ import { Alert, App, Button, Card, Checkbox, Collapse, Form, Input, InputNumber,
 import { PlusOutlined } from '@ant-design/icons';
 import { getCurrentUser } from '../api/auth';
 import { DEFAULT_DETECTION_CONFIDENCE, addDefaultModelServices, createModelService, deleteModelService, getCaptchaModel, getModelServices, getPromptDefaults, getWorkflowModel, predictModelService, saveCaptchaModel, saveWorkflowModel, supportsModelPrompt, testModelService, updateModelService } from '../api/modelServices';
-import type { ModelKind, ModelProtocol, ModelService, ModelServiceConfig, PredictionResult, PromptDefaults } from '../api/modelServices';
+import type { ModelKind, ModelProtocol, ModelService, ModelServiceConfig, ModelServiceWrite, PredictionResult, PromptDefaults } from '../api/modelServices';
 import { PredictionResultView } from '../components/ModelPrediction';
 import JsonInput from '../components/JsonInput';
 import TrialImagePicker from '../components/TrialImagePicker';
@@ -15,7 +15,7 @@ const protocols: Record<ModelProtocol, ModelKind[]> = { model_service: ['detecti
 const defaults: ModelServiceConfig = { key: '', name: '', base_url: '', endpoint: '/detect', protocol: 'model_service', kind: 'detection', model_name: '',
   enabled: true, timeout_seconds: 60, confidence: DEFAULT_DETECTION_CONFIDENCE, iou: .45, labels: [], label_mapping: {}, api_key_env: '' };
 const uuid = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
-type ModelForm = Omit<ModelServiceConfig, 'label_mapping'> & { label_mapping_text: string };
+type ModelForm = Omit<ModelServiceWrite, 'label_mapping'> & { label_mapping_text: string };
 type TrialForm = { source: 'image_id' | 'asset_id'; reference_id: string; prompt?: string };
 
 export default function ModelServicesPage() {
@@ -40,6 +40,7 @@ export default function ModelServicesPage() {
   const [form] = Form.useForm<ModelForm>(), [trialForm] = Form.useForm<TrialForm>();
   const kind = Form.useWatch('kind', form) || 'detection';
   const protocol = Form.useWatch('protocol', form) || 'model_service';
+  const clearApiKey = Form.useWatch('clear_api_key', form);
   const source = Form.useWatch('source', trialForm) || 'image_id';
   const referenceId = Form.useWatch('reference_id', trialForm);
   const load = async () => {
@@ -91,22 +92,25 @@ export default function ModelServicesPage() {
     let values: ModelForm;
     try { values = await form.validateFields(); } catch { return; }
     if (!admin || working) return;
-    const config: ModelServiceConfig = {
+    const config: ModelServiceWrite = {
       key: values.key.trim(), name: values.name.trim(), base_url: values.base_url.trim(), endpoint: values.endpoint.trim(),
       protocol: values.protocol, kind: values.kind, model_name: values.model_name?.trim() || '', enabled: values.enabled,
       timeout_seconds: values.timeout_seconds, confidence: values.confidence, iou: values.iou,
       labels: values.labels || [], label_mapping: JSON.parse(values.label_mapping_text), api_key_env: values.api_key_env?.trim() || '',
+      api_key: values.clear_api_key ? undefined : values.api_key,
+      clear_api_key: values.clear_api_key,
       ...(values.protocol === 'openai_chat' && values.kind === 'caption' ? { chat_prompts: values.chat_prompts } : editing?.chat_prompts ? { chat_prompts: editing.chat_prompts } : {}),
     };
     setWorking(true); setEditorError('');
     try { if (editing) await updateModelService(editing.id, config); else await createModelService(config);
+      form.resetFields(['api_key', 'clear_api_key']);
       setEditorOpen(false); notice.success(editing ? '模型已更新' : '模型已创建'); await load();
     } catch { setEditorError('保存失败，请检查模型配置；当前输入已保留'); }
     finally { setWorking(false); }
   };
   const toggle = async (model: ModelService) => {
     if (!admin || working) return;
-    const { id, revision: _revision, connection_check: _connectionCheck, ...config } = model;
+    const { id, revision: _revision, connection_check: _connectionCheck, has_api_key: _hasApiKey, ...config } = model;
     setWorking(true); setError('');
     try { await updateModelService(id, { ...config, enabled: !model.enabled }); await load(); }
     catch { setError('启停失败，请重试'); }
@@ -253,10 +257,12 @@ export default function ModelServicesPage() {
       ]} />
     </Card>
     <Modal title={editing ? '编辑模型' : '添加模型'} open={editorOpen} forceRender width={680} okText="保存模型" cancelText="取消" confirmLoading={working}
-      onOk={save} onCancel={() => { if (!working) setEditorOpen(false); }} okButtonProps={{ disabled: !admin || working, 'aria-label': '保存模型' }} styles={{ body: { maxHeight: '65vh', overflowY: 'auto' } }}>
+      onOk={save} onCancel={() => {
+        if (!working) { form.resetFields(['api_key', 'clear_api_key']); setEditorOpen(false); }
+      }} okButtonProps={{ disabled: !admin || working, 'aria-label': '保存模型' }} styles={{ body: { maxHeight: '65vh', overflowY: 'auto' } }}>
       {editorError && <Alert type="error" showIcon title={editorError} style={{ marginBottom: 16 }} />}
       <Form form={form} layout="vertical" disabled={working}>
-        <Form.Item label="模型标识" name="key" extra="如 qwen-vision；API 密钥请使用下方的环境变量配置。" rules={[{ required: true, pattern: /^[a-zA-Z0-9_-]+$/, message: '使用字母、数字、下划线或连字符' }]}><Input aria-label="模型标识" maxLength={80} /></Form.Item>
+        <Form.Item label="模型标识" name="key" extra="例如 qwen-vision" rules={[{ required: true, pattern: /^[a-zA-Z0-9_-]+$/, message: '使用字母、数字、下划线或连字符' }]}><Input aria-label="模型标识" maxLength={80} /></Form.Item>
         <Form.Item label="名称" name="name" rules={[{ required: true, whitespace: true }]}><Input aria-label="名称" maxLength={200} /></Form.Item>
         <Form.Item label="URL" name="base_url" rules={[{ required: true }, { validator: (_, value) => {
           try { const url = new URL(value); if (['http:', 'https:'].includes(url.protocol) && !url.username && !url.password && !url.search && !url.hash) return Promise.resolve(); } catch { /* invalid URL */ }
@@ -297,7 +303,13 @@ export default function ModelServicesPage() {
           <DefaultPromptPreview value={promptDefaults?.training_analysis} label="查看平台默认训练分析提示词" expanded={false}/>
           <Button disabled={!promptDefaults} onClick={()=>form.setFieldValue(['chat_prompts','training_analysis'],promptDefaults!.training_analysis)} style={{marginBottom:16}}>恢复默认训练分析提示词</Button>
         </>}
-        <Form.Item label="密钥环境变量名（可选）" name="api_key_env" extra="只填写名称，例如 QWEN_API_KEY。密钥值在 115 后端配置。" rules={[{ validator: (_, value) => !value || /^(QWEN_API_KEY|EMBEDDING_API_KEY|RERANKER_API_KEY|MODEL_API_KEY_[A-Z0-9_]+)$/.test(value) ? Promise.resolve() : Promise.reject(new Error('只允许指定环境变量或 MODEL_API_KEY_ 开头的名称')) }]}>
+        <Form.Item label="API Key（可选）" name="api_key" extra={editing?.has_api_key ? '已配置，留空保持不变' : '两项密钥设置均留空时，无需鉴权'}>
+          <Input.Password aria-label="API Key" autoComplete="new-password" maxLength={4096} disabled={working || clearApiKey} />
+        </Form.Item>
+        {editing?.has_api_key && <Form.Item name="clear_api_key" valuePropName="checked">
+          <Checkbox>清除已保存的 API Key</Checkbox>
+        </Form.Item>}
+        <Form.Item label="密钥环境变量名（兼容选项）" name="api_key_env" extra="未保存 API Key 时才读取此环境变量。只填写变量名，留空跳过。" rules={[{ validator: (_, value) => !value || /^(QWEN_API_KEY|EMBEDDING_API_KEY|RERANKER_API_KEY|MODEL_API_KEY_[A-Z0-9_]+)$/.test(value) ? Promise.resolve() : Promise.reject(new Error('只允许指定环境变量或 MODEL_API_KEY_ 开头的名称')) }]}>
           <Input aria-label="密钥环境变量名" maxLength={100} placeholder="QWEN_API_KEY / EMBEDDING_API_KEY / MODEL_API_KEY_…" />
         </Form.Item>
         <Space wrap align="start">

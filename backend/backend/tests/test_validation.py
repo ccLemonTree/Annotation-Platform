@@ -224,15 +224,23 @@ async def test_frozen_set_batches_database_reads(vclient, auth_headers, ready, t
 
 @pytest.mark.asyncio
 async def test_worker_uses_frozen_truth_and_survives_asset_and_project_deletion(vclient, auth_headers, ready, test_engine, test_db, monkeypatch):
-    from models import Annotation, Asset, Project
+    from models import Annotation, Asset, Project, ValidationRun
     from services import validation
+    from services.model_credentials import encrypt_api_key, headers
+    key = 'validation-worker-fixture-key'
+    ready['model'].api_key_encrypted = encrypt_api_key(key)
+    await test_db.commit()
     run = create_run(vclient, auth_headers, ready)
+    stored = await test_db.get(ValidationRun, UUID(run['id']))
+    assert 'api_key_encrypted' not in stored.model_snapshot['config']
+    assert key not in str(stored.model_snapshot)
     await test_db.execute(delete(Annotation).where(Annotation.id == ready['annotation'].id))
     await test_db.execute(delete(Asset).where(Asset.id == ready['asset'].id))
     await test_db.execute(delete(Project).where(Project.id == ready['project'].id))
     await test_db.commit()
     async def infer(config, content, width, height):
         assert config.confidence == .001 and config.iou == .45
+        assert headers(config) == {'Authorization': 'Bearer ' + key}
         assert content == ready['content'] and (width, height) == (64, 48)
         return dict(boxes=[dict(label='person', x=1, y=2, width=10, height=20, score=.99)], warnings=[])
     monkeypatch.setattr(validation, 'infer', infer)
@@ -248,7 +256,7 @@ async def test_worker_uses_frozen_truth_and_survives_asset_and_project_deletion(
     assert image.status_code == 200 and image.content == ready['content']
     report = vclient.get('/api/validation/runs/' + run['id'] + '/report', headers=auth_headers)
     assert 'attachment' in report.headers['content-disposition']
-    assert 'blob_path' not in report.text and 'MODEL_API_KEY' not in report.text and 'http://det.test' not in report.text
+    assert all(value not in report.text for value in ('blob_path', 'MODEL_API_KEY', 'http://det.test', key))
 
 
 @pytest.mark.asyncio
