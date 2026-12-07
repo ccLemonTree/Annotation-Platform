@@ -42,6 +42,9 @@ export default function ImageUploadDialog({open,initialName,collections,onClose,
   const [busy,setBusy]=useState(false),[error,setError]=useState(''),[notice,setNotice]=useState('');
   useEffect(()=>{onBusyChange?.(busy);return()=>onBusyChange?.(false);},[busy,onBusyChange]);
   const [annotated,setAnnotated]=useState(false),[trust,setTrust]=useState(false);
+  const classification=taskType==='classification'&&!!projectId;
+  const annotation=annotated
+    ?{annotation_format:classification?'classification' as const:'yolo' as const,trust_annotations:!classification&&trust}:undefined;
   const [admin]=useState(()=>{try{return JSON.parse(localStorage.getItem('user')||'null')?.role==='admin';}catch{return false;}});
   const abort=useRef<AbortController|null>(null),picker=useRef<HTMLInputElement>(null),folder=useRef<HTMLInputElement>(null);
   const history=useRef<HTMLElement>(null);
@@ -81,7 +84,8 @@ export default function ImageUploadDialog({open,initialName,collections,onClose,
   const resetRows=()=>{setBatchId(undefined);setRows(current=>current.map(({file,key})=>({file,key,transferred:0})));};
   const uploadExtensions=annotated?archiveExtensions:[...imageExtensions,...archiveExtensions];
   const add=(files:File[])=>{
-    const valid=files.filter(file=>uploadExtensions.some(ext=>file.name.toLowerCase().endsWith(ext)));
+    const valid=files.filter(file=>(annotated&&classification&&file.webkitRelativePath?imageExtensions:uploadExtensions)
+      .some(ext=>file.name.toLowerCase().endsWith(ext)));
     if(valid.length<files.length)setNotice(`已忽略 ${files.length-valid.length} 个不支持的文件`);
     const names=new Set(valid.map(file=>file.webkitRelativePath||file.name));
     const newBatch=rows.length>0&&rows.every(row=>row.done);
@@ -107,7 +111,7 @@ export default function ImageUploadDialog({open,initialName,collections,onClose,
       fileKeys=await Promise.all(rows.map(row=>sha256(new TextEncoder().encode(row.key).buffer)));
       const batch=await saveUploadBatch({project_id:projectId,batch_id:batchId,collection_name:collection,
         image_kind:projectId?imageKind:'originals',file_keys:fileKeys,min_long_edge:minimum,
-        ...(annotated?{annotation_format:'yolo',trust_annotations:trust}:{})},controller.signal);
+        ...annotation},controller.signal);
       savedBatchId=batch.id;setBatchId(batch.id);setViewBatchId(batch.id);
       savedCompleted=new Set(batch.completed_keys);
     }catch(error){
@@ -151,7 +155,7 @@ export default function ImageUploadDialog({open,initialName,collections,onClose,
           await uploadResumable(row.file,collection,minimum,config,controller.signal,
             (bytes,phase)=>{
               if(!controller.signal.aborted)update(index,phase==='preparing'?{prepared:bytes}:{preparing:false,transferred:bytes});
-            },annotated?{annotation_format:'yolo',trust_annotations:trust}:undefined,projectId,projectId?imageKind:undefined,
+            },annotation,projectId,projectId?imageKind:undefined,
             {batch_id:savedBatchId,file_key:fileKeys[index]});
         }catch(error){
           if(controller.signal.aborted)return;
@@ -236,8 +240,9 @@ export default function ImageUploadDialog({open,initialName,collections,onClose,
     if(row.active&&row.preparing)preparing=true;
     if(row.result){
       imported+=row.result.imported;duplicates+=row.result.duplicates;filtered+=row.result.filtered;invalid+=row.result.invalid;
-      added+=row.result.added_count||0;queued+=row.result.queued_count||0;annotatedCount+=row.result.annotated||0;
-      queueWarning ||=row.result.queue_warning||'';importWarning ||=row.result.errors[0]||'';
+      added+=row.result.added_count||0;queued+=row.result.queued_count||0;annotatedCount+=row.result.annotations?.imported??row.result.annotated??0;
+      const issue=row.result.annotations?.errors[0];
+      queueWarning ||=row.result.queue_warning||'';importWarning ||=row.result.errors[0]||(issue?`${issue.filename}：${issue.message||issue.status}`:'');
     }
   }
   const visibleBatch=batches.find(batch=>batch.id===viewBatchId)??batches[0];
@@ -269,7 +274,7 @@ export default function ImageUploadDialog({open,initialName,collections,onClose,
             options={batches.map(batch=>({value:batch.id,label:batchLabel(batch)}))} style={{minWidth:255}}/>
           {visibleBatch.can_resume&&!visibleBatch.archive_progress&&(visibleBatch.failed>0||visibleBatch.remaining>0)&&<Button size="small" disabled={busy||!!rows.length||batchId===visibleBatch.id}
             onClick={()=>{setBatchId(visibleBatch.id);setName(visibleBatch.collection_name);setImageKind(visibleBatch.image_kind);
-              setMinimum(visibleBatch.min_long_edge??undefined);setAnnotated(visibleBatch.annotation_format==='yolo');
+              setMinimum(visibleBatch.min_long_edge??undefined);setAnnotated(!!visibleBatch.annotation_format);
               setTrust(visibleBatch.trust_annotations);setError('');}}>
             {batchId===visibleBatch.id?'已选择此批续传':'选择此批续传'}</Button>}
           {batchId&&!rows.length&&<Button size="small" disabled={busy} onClick={()=>setBatchId(undefined)}>改为新建批次</Button>}
@@ -289,12 +294,15 @@ export default function ImageUploadDialog({open,initialName,collections,onClose,
       onChange={event=>{setImageKind(event.target.value);resetRows();}}/></Space>
     </div>}
     <Space wrap>
-      <Checkbox checked={annotated} disabled={busy||!!projectId&&taskType!=='detection'} onChange={event=>{setAnnotated(event.target.checked);setBatchId(undefined);setRows([]);setError('');setNotice('');}}>同时导入 YOLO 标注（ZIP/TAR）</Checkbox>
+      <Checkbox checked={annotated} disabled={busy||(classification?!admin:!!projectId&&taskType!=='detection')} onChange={event=>{setAnnotated(event.target.checked);setBatchId(undefined);setRows([]);setError('');setNotice('');}}>
+        {classification?'同时导入分类标注':'同时导入 YOLO 标注（ZIP/TAR）'}
+      </Checkbox>
       {projectId&&taskType==='detection'&&<ProjectYoloLabelUpload key={projectId} projectId={projectId} disabled={busy} onImported={()=>void onImported(name.trim())}/>}
-      {projectId&&<ProjectDescriptionUpload key={`annotations-${projectId}`} projectId={projectId} disabled={busy} onImported={()=>void onImported(name.trim())}/>}
+      {projectId&&<ProjectDescriptionUpload key={`annotations-${projectId}`} projectId={projectId} classification={classification} disabled={busy||classification&&!admin} onImported={()=>void onImported(name.trim())}/>}
       {projectId&&taskType==='caption'&&<ProjectDescriptionUpload key={`descriptions-${projectId}`} projectId={projectId} disabled={busy} reviewedDescriptions onImported={()=>void onImported(name.trim())}/>}
     </Space>
-    {annotated&&<Space orientation="vertical" style={{width:'100%',margin:'12px 0'}}>
+    {annotated&&classification&&<p>点击「选择文件夹」，按每张图片的直接上级文件夹名分类。也可以选择 ZIP/TAR 压缩包，支持平台分类导出包、含 annotations.json 的图片包和类别目录。类别须已在项目中配置，导入后待审核，已有标注会保留。</p>}
+    {annotated&&!classification&&<Space orientation="vertical" style={{width:'100%',margin:'12px 0'}}>
       <Checkbox checked={trust} disabled={busy||!admin} onChange={event=>{setTrust(event.target.checked);resetRows();}}>信任已有标注，直接用于训练/验证（管理员）</Checkbox>
     </Space>}
     <label htmlFor="upload-collection">目标图片集</label>
@@ -314,11 +322,11 @@ export default function ImageUploadDialog({open,initialName,collections,onClose,
       onChange={event=>{add(Array.from(event.target.files||[]));event.target.value='';}}/>
     <input type="file" multiple hidden ref={element=>{folder.current=element;element?.setAttribute('webkitdirectory','');}} aria-label="上传图片文件夹"
       onChange={event=>{add(Array.from(event.target.files||[]));event.target.value='';}}/>
-    <Space wrap style={{marginBottom:12}}><Button disabled={busy} onClick={()=>picker.current?.click()}>选择图片或压缩包</Button>
-      {!annotated&&<Button disabled={busy} onClick={()=>folder.current?.click()}>选择文件夹</Button>}
+    <Space wrap style={{marginBottom:12}}><Button disabled={busy} onClick={()=>picker.current?.click()}>{annotated?'选择压缩包':'选择图片或压缩包'}</Button>
+      {(!annotated||classification)&&<Button disabled={busy} onClick={()=>folder.current?.click()}>选择文件夹</Button>}
       <Button disabled={busy} onClick={()=>{setRows([]);setBatchId(undefined);setNotice('');}}>清空所选</Button><span>已选择 {rows.length} 个文件</span></Space>
     <div onDragOver={event=>event.preventDefault()} onDrop={event=>{event.preventDefault();if(!busy)add(Array.from(event.dataTransfer.files));}}
-      style={{padding:12,border:'1px dashed var(--ui-border)',borderRadius:8,marginBottom:12}}>拖拽图片或压缩包到此处</div>
+      style={{padding:12,border:'1px dashed var(--ui-border)',borderRadius:8,marginBottom:12}}>{annotated?'拖拽压缩包到此处':'拖拽图片或压缩包到此处'}</div>
     {!!rows.length&&<section aria-label="本批上传进度">
       {busy&&preparing&&<div>
         <strong>正在校验文件</strong>
@@ -349,12 +357,15 @@ export default function ImageUploadDialog({open,initialName,collections,onClose,
     {historyError&&<Alert type="error" showIcon title="上传记录读取失败，请刷新记录"/>}
     <Table rowKey="id" size="small" dataSource={records} pagination={{pageSize:5}} scroll={{x:710}}
       locale={{emptyText:historyError?'读取失败':projectId?'暂无按项目保存的上传记录。旧记录可从图片库查看，重选原文件继续上传后会归入当前项目。':'暂无上传记录'}}
-      columns={[{title:'文件',render:(_,job:UploadJob)=><>{job.filename}{job.project_id&&<Tag>{job.image_kind==='crops'?'裁剪图':'原图'}</Tag>}{job.annotation_format&&<Tag>YOLO · {job.trust_annotations?'直接可用':'待审核'}</Tag>}<div className="workspace-help">图片集：{collections.find(group=>group.id===job.collection_id)?.name||'读取中'}</div></>},{title:'状态',render:(_,job:UploadJob)=><Tag color={job.status==='completed'&&!job.result.imported&&!job.result.duplicates?'warning':undefined}>{job.status==='completed'&&!job.result.imported&&!job.result.duplicates?'无图片入库':({uploading:'传输未完成',pending:'等待处理',processing:'正在处理',completed:'已完成',failed:'失败，可重试'} as Record<string,string>)[job.status]}</Tag>},
+      columns={[{title:'文件',render:(_,job:UploadJob)=><>{job.filename}{job.project_id&&<Tag>{job.image_kind==='crops'?'裁剪图':'原图'}</Tag>}{job.annotation_format&&<Tag>{job.annotation_format==='classification'?'分类':'YOLO'} · {job.trust_annotations?'直接可用':'待审核'}</Tag>}<div className="workspace-help">图片集：{collections.find(group=>group.id===job.collection_id)?.name||'读取中'}</div></>},{title:'状态',render:(_,job:UploadJob)=><Tag color={job.status==='completed'&&!job.result.imported&&!job.result.duplicates?'warning':undefined}>{job.status==='completed'&&!job.result.imported&&!job.result.duplicates?'无图片入库':({uploading:'传输未完成',pending:'等待处理',processing:'正在处理',completed:'已完成',failed:'失败，可重试'} as Record<string,string>)[job.status]}</Tag>},
         {title:'大小',width:92,render:(_,job:UploadJob)=>`${(job.size/1024**2).toFixed(1)} MiB`},
         {title:'传输进度',width:132,render:(_,job:UploadJob)=><Progress percent={Math.round(job.uploaded_bytes/job.size*100)} size="small"/>},
         {title:'入库结果',render:(_,job:UploadJob)=><>
           <div>入库 {job.result.imported} 张；已存在 {job.result.duplicates} 张；尺寸过滤 {job.result.filtered} 张；无效 {job.result.invalid} 张；忽略 {job.result.ignored} 项</div>
-          {job.annotation_format&&<div>标注 {job.result.annotated||0}；已有相同标注 {job.result.annotation_skipped||0}；冲突 {job.result.conflicts||0}</div>}
+          {job.annotation_format==='yolo'&&<div>标注 {job.result.annotated||0}；已有相同标注 {job.result.annotation_skipped||0}；冲突 {job.result.conflicts||0}</div>}
+          {job.result.annotations&&<div>待审核 {job.result.annotations.imported}；相同 {job.result.annotations.unchanged}；缺图 {job.result.annotations.missing}；冲突 {job.result.annotations.conflict}；无效 {job.result.annotations.invalid}
+            {job.result.annotations.errors.map((item,index)=><div key={index}>{item.filename} · {item.message||item.status}</div>)}
+          </div>}
           {job.result.added_count!==undefined&&<div>{projectResult(job).slice(1)}</div>}
           {job.result.errors.map((text,index)=><div key={index}>{text}</div>)}
           {job.error&&<div>{job.error}</div>}

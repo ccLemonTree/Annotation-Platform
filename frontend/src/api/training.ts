@@ -31,7 +31,8 @@ export interface ParameterField {
 }
 export interface TrainingTemplate {
   name: string; image: string; defaults: Record<string, unknown>; environment: Record<string, string>;
-  dataset_formats?: TrainerDatasetFormat[];
+  dataset_formats?: (TrainerDatasetFormat | 'classification')[];
+  model_options?: string[];
   overrides?: Record<string, unknown>;
   schema: { properties: Record<string, ParameterField> };
 }
@@ -169,7 +170,7 @@ export const getTrainingLogs = async (id: string, node?:string, options?:{signal
   (await apiClient.get(`/api/training/runs/${id}/logs`, { timeout: 360000, params: node ? {node} : undefined, ...options })).data;
 export const getTrainingArtifacts = async (id: string, options?:{signal?:AbortSignal;skipErrorToast?:boolean}): Promise<{ files: TrainingArtifact[]; truncated: boolean; cached?: boolean }> =>
   (await apiClient.get(`/api/training/runs/${id}/artifacts`, { timeout: 360000, ...options })).data;
-export const getTrainingSnapshots = async (project: string, trainingOnly: boolean, signal?: AbortSignal): Promise<TrainingSnapshot[]> =>
+export const getTrainingSnapshots = async (project: string, trainingOnly: boolean, signal?: AbortSignal, classificationOnly=false): Promise<TrainingSnapshot[]> =>
   (await apiClient.get(`/api/export/projects/${project}/snapshots`, {
-    params: trainingOnly ? { training_only: true } : { detection_only: true }, signal, skipErrorToast: true,
+    params: classificationOnly ? { classification_only: true } : trainingOnly ? { training_only: true } : { detection_only: true }, signal, skipErrorToast: true,
   })).data;

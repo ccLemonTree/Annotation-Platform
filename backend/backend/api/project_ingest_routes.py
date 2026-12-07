@@ -189,7 +189,7 @@ async def ingest_images(project_id: UUID,
         raise HTTPException(422, '按框裁剪需要 JSON 标注')
     records = await read_annotation_records(annotations) if annotations else []
     if files:
-        result, deferred_ids = await ingest_image_files(db, project, files, image_kind, annotation_image_kinds(records),
+        result, deferred_ids = await ingest_image_files(db, project, files, image_kind, annotation_image_kinds(records, project.task_type),
             defer_queue=bool(annotations or labels))
     else:
         result = IngestResult(asset_ids=[], added_count=0, duplicate_count=0, queued_count=0, queue_warning=None)

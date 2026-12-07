@@ -97,7 +97,7 @@ async def servers(db:AsyncSession=Depends(get_db_session),user:User=Depends(get_
 
 @router.get('/k8s/nodes')
 async def k8s_nodes(db:AsyncSession=Depends(get_db_session),user:User=Depends(get_current_superuser)):
-    from schemas.training_run import K8S_NFS_ROOT,DETECTION_IMAGE,SWIFT_IMAGE
+    from schemas.training_run import K8S_NFS_ROOT,UNIFIED_TRAINING_IMAGE,SWIFT_IMAGE
     from services.k8s_training_recipes import recipe_defaults
     rows=await asyncio.to_thread(training_runs.bridge,training_runs.K8S_SERVER['name'],
         dict(executor='k8s_training',payload=dict(action='nodes')))
@@ -106,7 +106,7 @@ async def k8s_nodes(db:AsyncSession=Depends(get_db_session),user:User=Depends(ge
     wemm=recipe_defaults('wemm')
     wemm['parameters'].update((await training_runs.builtin_defaults(db,user.tenant_id)).get('wemm',{}))
     return dict(nodes=nodes,namespace='aisfprod',pvc='nfs-pvc-ai',nfs_root=K8S_NFS_ROOT,
-        output_root=K8S_NFS_ROOT+'/runs',images=dict(detection=DETECTION_IMAGE,wemm=SWIFT_IMAGE),
+        output_root=K8S_NFS_ROOT+'/runs',images=dict(detection=UNIFIED_TRAINING_IMAGE,wemm=SWIFT_IMAGE),
         wemm_defaults=wemm)
 
 

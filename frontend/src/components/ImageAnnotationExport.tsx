@@ -9,7 +9,7 @@ import type { ExportScope } from './ProjectExport';
 import EmbeddingNegatives from './EmbeddingNegatives';
 import EmbeddingNegativeRecommendations from './EmbeddingNegativeRecommendations';
 
-export default function ImageAnnotationExport({projectId,taskType,attributeSchema,scope,onFrozen}:{projectId:string;taskType:TaskType;attributeSchema?:AttributeSchema;scope:ExportScope;onFrozen:()=>void}) {
+export default function ImageAnnotationExport({projectId,taskType,classificationMode,attributeSchema,scope,onFrozen}:{projectId:string;taskType:TaskType;classificationMode?:unknown;attributeSchema?:AttributeSchema;scope:ExportScope;onFrozen:()=>void}) {
   const [open,setOpen]=useState(false),[pending,setPending]=useState(false),[busy,setBusy]=useState(false),[error,setError]=useState('');
   const downloadRequest=useRef<AbortController|null>(null);
   const defaultInstruction=taskType==='classification'?'请识别图片中的类别，以JSON数组回答。':'请描述这张图片。';
@@ -85,17 +85,21 @@ export default function ImageAnnotationExport({projectId,taskType,attributeSchem
     downloadRequest.current?.abort();
     setOpen(false);
   };
-  return <><Button onClick={()=>{setPreview(undefined);setError('');setOpen(true);}}>导出 / 冻结描述与属性</Button>
-    <Modal title="描述与属性数据" open={open} onCancel={close} footer={<Space wrap>
+  const title=taskType==='classification'?'分类标注':'描述与属性';
+  return <><Button onClick={()=>{setPreview(undefined);setError('');setOpen(true);}}>导出 / 冻结{title}</Button>
+    <Modal title={`${title}数据`} open={open} onCancel={close} footer={<Space wrap>
       <Button disabled={busy&&!downloadRequest.current} onClick={close}>{downloadRequest.current?'取消下载':'关闭'}</Button><Button loading={!!downloadRequest.current} disabled={busy||invalidLimit||automatic&&!automatic_negative_job_id} onClick={download}>下载 ZIP</Button>
       {trainable&&<><Button disabled={busy||invalidLimit||automatic&&!automatic_negative_job_id||format==='swift_sft'&&!instruction.trim()} onClick={()=>void prepare(false)}>预览冻结范围</Button>
         <Button type="primary" disabled={busy||!confirmed?.asset_count} onClick={()=>void prepare(true)}>冻结数据</Button></>}
     </Space>}>
-    <p>{exportingAttributes?'属性 ZIP 包含图片、属性 CSV、结构化 JSONL 和来源清单。':'包含图片、描述/类别 JSONL、来源清单；单选分类另按类别编号分目录。向量匹配默认仅导出审核通过的正负配对，AI分歧需先人工复核，无法判断不作为负样本。'}</p>
-    <p>同一原图的所有裁剪图应归入同一训练/验证划分，本包不自动划分。</p>
+    <p>{format==='classification'?'按类别划分训练集和验证集，每类约 20% 用于验证。同一父图或同内容的图片归入同一划分。ZIP 包含 train、val 和类别编号映射。':
+      exportingAttributes?'属性 ZIP 包含图片、属性 CSV、结构化 JSONL 和来源清单。':taskType==='classification'?'通用分类包包含图片、类别 JSONL 和来源清单。':
+        '包含图片、描述/类别 JSONL 和来源清单。同一原图的裁剪图应归入同一训练或验证划分。'}</p>
     <Space orientation="vertical" style={{width:'100%',marginBottom:16}}>
       <label htmlFor="training-dataset-format">数据格式</label><Select id="training-dataset-format" aria-label="训练数据格式" value={format} disabled={busy} style={{width:'100%'}} onChange={value=>{setFormat(value);setError('');if(value==='swift_sft'&&['matches','single_attribute'].includes(source))changeSource('descriptions');}}
-        options={[{value:'portable',label:'通用标注包（保留原始数据）'},...(attributeSchema?[{value:'attributes',label:'目标属性 ZIP · CSV 与图片'}]:[]),{value:'swift_sft',label:'大模型 SFT · messages + images'},...(taskType==='caption'||taskType==='vector'?[{value:'infonce',label:'向量 InfoNCE'},{value:'contrastive',label:'向量 Contrastive'},{value:'online_contrastive',label:'向量 Online Contrastive'},{value:'cosine_similarity',label:'向量 Cosine Similarity'}]:[])]}/>
+        options={[{value:'portable',label:'通用标注包（保留原始数据）'},
+          ...(taskType==='classification'&&classificationMode!=='multi'?[{value:'classification',label:'YOLO 图片分类（单选）'}]:[]),
+          ...(attributeSchema?[{value:'attributes',label:'目标属性 ZIP · CSV 与图片'}]:[]),{value:'swift_sft',label:'大模型 SFT · messages + images'},...(taskType==='caption'||taskType==='vector'?[{value:'infonce',label:'向量 InfoNCE'},{value:'contrastive',label:'向量 Contrastive'},{value:'online_contrastive',label:'向量 Online Contrastive'},{value:'cosine_similarity',label:'向量 Cosine Similarity'}]:[])]}/>
       {exportingAttributes&&<Space wrap>
         <Select aria-label="导出属性字段" placeholder="全部属性" allowClear style={{width:160}} value={attributes.attribute_key}
           options={attributeSchema?.fields.map(field=>({value:field.key,label:field.name}))}
@@ -109,7 +113,7 @@ export default function ImageAnnotationExport({projectId,taskType,attributeSchem
         <Select aria-label="导出属性审核状态" placeholder="按审核范围导出" allowClear value={attributes.review_status} style={{width:160}}
           options={[{value:'approved',label:'仅已通过'},{value:'pending',label:'仅待审核'}]} onChange={review_status=>setAttributes(previous=>({...previous,review_status}))}/>
       </Space>}
-      {format!=='portable'&&!exportingAttributes&&<><label htmlFor="training-sample-source">数据来源</label><Select id="training-sample-source" aria-label="训练数据来源" value={source} disabled={busy} style={{width:'100%'}} onChange={changeSource}
+      {format!=='portable'&&format!=='classification'&&!exportingAttributes&&<><label htmlFor="training-sample-source">数据来源</label><Select id="training-sample-source" aria-label="训练数据来源" value={source} disabled={busy} style={{width:'100%'}} onChange={changeSource}
         options={taskType==='classification'?[{value:'labels',label:'分类标签配对'}]:[{value:'descriptions',label:'图片描述配对'},{value:'attributes',label:format==='swift_sft'?'目标属性（结构化 JSON）':'目标属性配对'},{value:'attribute_descriptions',label:'目标属性转自然语言'},...(format!=='swift_sft'?[{value:'single_attribute',label:'单属性文图配对'}]:[]),...(taskType==='vector'&&format!=='swift_sft'?[{value:'matches',label:'检索匹配判定（正确 / 错误）'}]:[])]}/>
         {single&&<>
           <label htmlFor="single-semantics">语义方向</label>

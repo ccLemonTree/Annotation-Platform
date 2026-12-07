@@ -167,6 +167,7 @@ def execute_branch(
     boxes: list[dict],
     attributes: dict,
     config: dict,
+    classification_labels=(),
 ) -> dict:
     cases = config.get('branches') or []
     first_match = config.get('first_match', True)
@@ -179,6 +180,8 @@ def execute_branch(
 
     for case in cases:
         checks: list[bool] = []
+        if case.get('classification_labels'):
+            checks.append(bool(set(classification_labels).intersection(case['classification_labels'])))
         if case.get('crop_labels'):
             targets = {_norm_label(x) for x in case['crop_labels'] if x}
             checks.append(bool(norm_crop and norm_crop in targets))

@@ -1,5 +1,6 @@
 """Single-process durable semantics; full vectors stay server-side."""
 import asyncio
+import json
 import logging
 import math
 from uuid import UUID
@@ -149,6 +150,24 @@ async def caption(config, content, prompt, client):
     except (KeyError,IndexError,TypeError): raise HTTPException(502,'描述响应格式无效')
     if not isinstance(value,str) or not value.strip() or len(value)>20000: raise HTTPException(502,'描述文本无效')
     return value.strip()
+
+
+async def classify_image(config, content, prompt, labels, mode, client):
+    cardinality = '恰好一个类别' if mode == 'single' else '一个或多个不重复的类别'
+    request = f'{prompt}\n请从 {json.dumps(labels, ensure_ascii=False)} 中选择{cardinality}。仅返回 JSON 对象 {{"labels":["类别"]}}。'
+    answer = await caption(config, content, request, client)
+    if answer.startswith('```') and answer.endswith('```'):
+        answer = answer.partition('\n')[2][:-3].strip()
+    try:
+        payload = json.loads(answer)
+    except (ValueError, RecursionError):
+        raise HTTPException(502, '分类模型未返回有效的 JSON') from None
+    values = payload.get('labels') if isinstance(payload, dict) else None
+    if (not isinstance(values, list) or not values or
+            any(not isinstance(value, str) or value not in labels for value in values) or
+            len(set(values)) != len(values) or mode == 'single' and len(values) != 1):
+        raise HTTPException(502, '分类模型返回了未配置的类别、重复类别或错误的类别数量')
+    return values
 
 
 async def finish_item(sessions, work, description, vector, error):

@@ -51,7 +51,8 @@ export default function ProjectWorkflowPage({stage}:{stage:'deliver'|'test'|'cap
           action={<Button size="small" onClick={()=>setParams({})}>切换到全部项目图片</Button>}/>}
         <Space wrap>{project.task_type==='detection'?<ProjectExport projectId={project.id} scope={scope} onFrozen={freezeQueued}/>:
           project.task_type!=='segmentation'&&<ImageAnnotationExport projectId={project.id} taskType={project.task_type} scope={scope}
-            onFrozen={snapshotsChanged} attributeSchema={project.task_type==='classification'?undefined:project.label_schema?.object_attributes as AttributeSchema|undefined}/>}</Space></Card>
+            onFrozen={snapshotsChanged} classificationMode={project.label_schema?.classification_mode}
+            attributeSchema={project.task_type==='classification'?undefined:project.label_schema?.object_attributes as AttributeSchema|undefined}/>}</Space></Card>
       <FrozenDatasetList key={`snapshots-${project.id}`} projectId={project.id} revision={snapshotRevision} onDeleted={snapshotsChanged}
         downloads={downloads} onDownloadHandled={id=>setDownloads(ids=>ids.filter(jobId=>jobId!==id))}/>
       <TrainingPage key={project.id} embeddedProject={project}/>

@@ -10,6 +10,7 @@ export const WORKFLOW_OPERATIONS: Record<WorkflowOperation, string> = {
   filter: '大模型筛选',
   quality: '大模型图片质量分析',
   caption: '大模型描述',
+  classify: '大模型图片分类',
   attributes: '目标属性分析',
   branch: '条件分流',
   img_filter: '图像基础规则过滤',
@@ -21,7 +22,7 @@ export const WORKFLOW_OPERATIONS: Record<WorkflowOperation, string> = {
 export type NodeCategory = 'model' | 'builtin' | 'branch' | 'script';
 
 export const MODEL_OPERATIONS: Set<WorkflowOperation> = new Set([
-  'crop', 'detect', 'preannotate', 'ai_review', 'filter', 'quality', 'caption', 'attributes',
+  'crop', 'detect', 'preannotate', 'ai_review', 'filter', 'quality', 'caption', 'classify', 'attributes',
 ]);
 
 export function getNodeCategory(op: WorkflowOperation): NodeCategory {
@@ -43,7 +44,7 @@ export const NODE_MENU_GROUPS: { group: string; items: { operation: WorkflowOper
     group: '内置功能（零代码 · 极速规则）',
     items: [
       { operation: 'img_filter', label: '图像基础规则过滤', hint: '按分辨率、清晰度、亮度或 pHash 去重筛图' },
-      { operation: 'branch', label: '条件分流', hint: '按裁剪类别、目标框数或属性值路由到不同分支' },
+      { operation: 'branch', label: '条件分流', hint: '按图片分类、裁剪类别、目标框数或属性值路由' },
       { operation: 'box_clean', label: '检测框规则清洗', hint: '按尺寸/面积占比、边缘截断、重命名或 NMS 清洗框' },
       { operation: 'img_transform', label: '图像变换与脱敏', hint: '固定区域 ROI 去水印或对目标框高斯模糊打码' },
     ],
@@ -64,6 +65,7 @@ export const NODE_MENU_GROUPS: { group: string; items: { operation: WorkflowOper
       { operation: 'attributes', label: '目标属性分析', hint: '按统一或分目标模板提取结构化属性' },
       { operation: 'caption', label: '大模型描述', hint: '生成图像内容自然语言描述' },
       { operation: 'filter', label: '大模型筛选', hint: '用自然语言条件筛选符合场景的图片' },
+      { operation: 'classify', label: '大模型图片分类', hint: '在图片分类项目中识别类别并生成待审核标注' },
       { operation: 'quality', label: '大模型图片质量分析', hint: '检查画质合格性（不合格图从本项目删除）' },
     ],
   },
@@ -146,7 +148,7 @@ export function nextNodeKey(existing: WorkflowStep[]): string {
   return `node_${keyCounter++}`;
 }
 
-export function createDefaultStep(operation: WorkflowOperation, existing: WorkflowStep[], models: ModelService[] = []): WorkflowStep {
+export function createDefaultStep(operation: WorkflowOperation, existing: WorkflowStep[], models: ModelService[] = [], classificationLabels?: string[]): WorkflowStep {
   const node_key = nextNodeKey(existing);
   const title = WORKFLOW_OPERATIONS[operation];
   if (operation === 'branch') {
@@ -156,7 +158,9 @@ export function createDefaultStep(operation: WorkflowOperation, existing: Workfl
       operation,
       branch_config: {
         first_match: true,
-        branches: [
+        branches: classificationLabels?.length ? classificationLabels.slice(0, 2).map((name,index)=>({
+          key: `branch_${index+1}`, name, classification_labels:[name],
+        })) : [
           { key: 'b_person', name: '人员分支', match_mode: 'all', crop_labels: ['person', '人'] },
           { key: 'b_vehicle', name: '车辆分支', match_mode: 'all', crop_labels: ['car', 'vehicle', '车'] },
         ],
@@ -221,7 +225,7 @@ export function createDefaultStep(operation: WorkflowOperation, existing: Workfl
   }
 
   const isDet = operation === 'crop' || operation === 'detect' || operation === 'preannotate';
-  const needOpenai = operation === 'filter' || operation === 'quality' || operation === 'ai_review';
+  const needOpenai = operation === 'filter' || operation === 'quality' || operation === 'ai_review' || operation === 'classify';
   const candidate = models.find(m =>
     m.enabled !== false &&
     m.kind === (isDet ? 'detection' : 'caption') &&

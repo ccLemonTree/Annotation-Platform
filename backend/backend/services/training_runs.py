@@ -209,6 +209,7 @@ async def configuration(db,user,request,saved_trainer=None,previous=None):
         config['runtime_dataset']='/output/prepared-dataset/data.yaml' if request.kind=='yolo11' else '/output/prepared-dataset'
     elif request.kind!='custom':
         config['runtime_dataset']=('/output/dataset/train.jsonl' if request.kind in ('swift_sft','wemm') else
+            '/output/dataset' if request.kind=='yolo_classify' else
             '/output/dataset/data.yaml' if request.kind=='yolo26' else '/output/dataset/rfdetr')
     if request.execution_backend=='k8s' and request.kind!='wemm':
         config['runtime_dataset']='/output/prepared-dataset/data.yaml' if request.kind=='yolo26' else '/output/prepared-dataset'

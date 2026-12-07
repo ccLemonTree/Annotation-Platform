@@ -65,7 +65,7 @@ async def export_project_data(
     labels: Optional[str] = Query(None, description="逗号分隔类别名称"),
     approved_only: bool = True,
     package: bool = True,
-    dataset_format:Literal['portable','swift_sft','infonce','contrastive','online_contrastive','cosine_similarity']='portable',
+    dataset_format:Literal['portable','classification','swift_sft','infonce','contrastive','online_contrastive','cosine_similarity']='portable',
     sample_source:TrainingTextSource='descriptions',
     single_attribute:str|None=Query(None,max_length=3000),
     explicit_negatives:bool=False,
@@ -349,7 +349,7 @@ class SplitPreviewRequest(DatasetScopeRequest):
 
 class AnnotationSnapshotRequest(DatasetScopeRequest):
     model_config = ConfigDict(extra='forbid')
-    dataset_format: Literal['swift_sft','infonce','contrastive','online_contrastive','cosine_similarity']
+    dataset_format: Literal['classification','swift_sft','infonce','contrastive','online_contrastive','cosine_similarity']
     sample_source: TrainingTextSource = 'descriptions'
     approved_only: bool = True
     explicit_negatives:bool=False
@@ -644,11 +644,14 @@ async def save_snapshot(db,user,project,format,stream,manifest,version_label='',
 
 @router.get('/projects/{project_id}/snapshots')
 async def list_snapshots(project_id: UUID, db: AsyncSession = Depends(get_db), user: User = Depends(get_current_user),
-                         summary_only: bool = False, training_only: bool = False, detection_only: bool = False):
+                         summary_only: bool = False, training_only: bool = False, detection_only: bool = False,
+                         classification_only: bool = False):
     await scoped_project(db, project_id, user.tenant_id)
     scope = [ExportSnapshot.project_id == project_id]
     if detection_only:
         scope.append(ExportSnapshot.export_format.in_(('yolo', 'coco')))
+    if classification_only:
+        scope.append(ExportSnapshot.export_format=='classification')
     if training_only or summary_only:
         snapshot=ExportSnapshot
         manifest=snapshot.manifest

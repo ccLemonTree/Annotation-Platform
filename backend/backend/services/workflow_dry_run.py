@@ -15,7 +15,8 @@ from schemas.project_work import MODEL_WORKFLOW_OPERATIONS, OPERATION_TITLES, Wo
 from services import workflow_builtins as builtins
 from services.automation_review import audit_image, auto_pass
 from services.image_quality import analyze as quality_analyze
-from services.image_semantics import caption, model_snapshot
+from services.image_semantics import caption, classify_image, model_snapshot
+from services.project_workflow import classification_options
 from services.model_inference import infer
 from services.object_attributes import analyze as analyze_attributes
 from services.project_work import crop_attribute_template, crop_label, crop_region, read_content
@@ -65,11 +66,14 @@ async def run_dry_run(db, project, request: WorkflowDryRunRequest) -> dict:
     }
 
     snapshots: dict[str, dict] = {}
+    classifications = {}
     for key in topo_keys:
         step = by_key[key]
         if step.operation in MODEL_WORKFLOW_OPERATIONS:
             kind = 'detection' if step.operation in ('crop', 'detect', 'preannotate') else 'caption'
             snapshots[key] = await model_snapshot(db, project.tenant_id, step.model_id, kind)
+            if step.operation == 'classify':
+                classifications[key] = classification_options(project, step, snapshots[key]['config']['protocol'])
 
     project_id_str = str(project.id)
     project_labels = list((project.label_schema or {}).get('labels') or [])
@@ -92,6 +96,8 @@ async def run_dry_run(db, project, request: WorkflowDryRunRequest) -> dict:
             'boxes': list(data.get('boxes') or []),
             'attributes': dict(data.get('attributes') or {}),
             'description': str(data.get('description') or ''),
+            'classification_labels': data.get('labels') or [],
+            'has_annotation': ann is not None,
             'annotation_source': ann.annotation_source if ann else None,
         })
 
@@ -124,6 +130,7 @@ async def run_dry_run(db, project, request: WorkflowDryRunRequest) -> dict:
                             width=width, height=height, crop_label=sim['crop_label'],
                             boxes=sim['boxes'], attributes=sim['attributes'],
                             config=step.branch_config.model_dump(),
+                            classification_labels=sim.get('classification_labels') or [],
                         )
                         handles = set(res['matched_branches'])
                         routed_outputs.append((handles, [sim]))
@@ -226,6 +233,16 @@ async def run_dry_run(db, project, request: WorkflowDryRunRequest) -> dict:
                             next_sim = {**sim, 'description': desc}
                             routed_outputs.append(({'default'}, [next_sim]))
                             item_summaries.append({'name': sim['original_name'], 'passed': True, 'reason': desc[:200], 'description': desc})
+                        elif op == 'classify':
+                            options = classifications[node_key]
+                            if sim.get('has_annotation') and not step.overwrite_classification:
+                                labels = sim['classification_labels']
+                                reason = '保留已有标注'
+                            else:
+                                labels = await classify_image(cfg, content, step.prompt, options['labels'], options['classification_mode'], client)
+                                reason = '分类：' + '、'.join(labels)
+                            routed_outputs.append(({'default'}, [{**sim, 'classification_labels': labels, 'has_annotation': True}]))
+                            item_summaries.append({'name': sim['original_name'], 'passed': True, 'reason': reason, 'labels': labels})
                         elif op in ('quality', 'filter'):
                             qres = await quality_analyze(cfg, content, step.prompt, client)
                             if qres['passed']:

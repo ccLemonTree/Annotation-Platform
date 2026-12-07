@@ -15,6 +15,7 @@ class ImageUpload(Base):
     project_id:Mapped[uuid.UUID|None]=mapped_column(UUID(as_uuid=True),ForeignKey('projects.id',ondelete='SET NULL'))
     image_kind:Mapped[str]=mapped_column(String(12),default='originals',server_default='originals')
     annotation_format:Mapped[str|None]=mapped_column(String(20),nullable=True)
+    classification_label:Mapped[str|None]=mapped_column(String(255))
     trust_annotations:Mapped[bool]=mapped_column(Boolean,default=False,server_default=text('false'))
     filename:Mapped[str]=mapped_column(String(255))
     size:Mapped[int]=mapped_column(BigInteger)

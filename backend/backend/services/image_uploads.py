@@ -5,7 +5,7 @@ from pathlib import Path,PurePosixPath,PureWindowsPath
 from uuid import UUID
 from fastapi import HTTPException,UploadFile
 from sqlalchemy import select,update,func,or_
-from models import Asset,ImageUpload,ImageUploadItem,ImageCollection,User
+from models import Asset,ImageUpload,ImageUploadItem,ImageCollection,Project,User
 from models.image_upload import ImageUploadBatchFile
 from config.settings import settings
 
@@ -29,10 +29,11 @@ def remove_staging(id):
 def part_size(job,index):
     return min(CHUNK_SIZE,job.size-index*CHUNK_SIZE)
 
-def resume_keys(filename,size,hashes,collection_id,minimum,annotation_format,trust_annotations,project_id,image_kind='originals'):
+def resume_keys(filename,size,hashes,collection_id,minimum,annotation_format,trust_annotations,project_id,image_kind='originals',classification_label=None):
     identity=[filename,size,hashes,str(collection_id),minimum]
     if annotation_format:identity.extend([annotation_format,trust_annotations])
     if image_kind=='crops':identity.append('crops')
+    if classification_label is not None:identity.append(classification_label)
     def digest(values):
         return hashlib.sha256(json.dumps(values,separators=(',',':')).encode()).hexdigest()
     return digest([*identity,str(project_id) if project_id else None]),digest(identity)
@@ -122,7 +123,7 @@ def import_items(path,filename,cursor,checked=False,*,on_total=None,annotation_f
         for index,item in enumerate(members(file,kind)):
             name,size,directory=member_info(item,kind)
             if index<cursor:continue
-            if not directory and (annotation_format=='json' and name.lower().endswith('.json')
+            if not directory and (annotation_format in ('json','classification') and name.lower().endswith(('.json','.jsonl'))
                     or annotation_format=='yolo' and name.lower().endswith(('.txt','.yaml','.yml'))):
                 continue
             if directory or not name.lower().endswith(IMAGES):yield index,name,None,'ignored';continue
@@ -159,15 +160,80 @@ def read_annotation_json(path, filename):
             return reader.read(settings.MAX_UPLOAD_SIZE + 1)
 
 
-async def external_archive_annotations(db, job, path, records):
+def read_classification_archive(path, kind):
+    from services.annotation_json_import import parse_annotation_records
+
+    images, documents = [], {}
+    with open_archive(path, kind) as package:
+        for entry in members(package, kind):
+            name, size, directory = member_info(entry, kind)
+            if directory:
+                continue
+            if name.lower().endswith(IMAGES):
+                images.append(PurePosixPath(name))
+            elif (filename := PurePosixPath(name).name.lower()) in ('annotations.json', 'manifest.json'):
+                if filename in documents or size > settings.MAX_UPLOAD_SIZE:
+                    raise ValueError('分类压缩包的标注文件重复或超过大小限制')
+                reader = package.open(entry) if kind == 'zip' else package.extractfile(entry)
+                with reader:
+                    documents[filename] = reader.read(settings.MAX_UPLOAD_SIZE + 1)
+    if 'annotations.json' in documents:
+        return parse_annotation_records(documents['annotations.json'])
+    if 'manifest.json' in documents:
+        from services.annotation_json_import import unique_object
+        manifest = json.loads(documents['manifest.json'].decode('utf-8-sig'), object_pairs_hook=unique_object)
+        if not isinstance(manifest, dict) or manifest.get('task_type') != 'classification' or not isinstance(manifest.get('assets'), list):
+            raise ValueError('manifest.json 须为平台导出的图片分类清单')
+        image_paths = set(images)
+        records = []
+        for row in manifest['assets']:
+            if not isinstance(row, dict) or not isinstance(row.get('image'), str):
+                raise ValueError('分类清单包含无效图片路径')
+            image = PurePosixPath(safe_name(row['image']))
+            if image not in image_paths:
+                raise ValueError(f'分类清单引用的图片缺失：{image}')
+            labels = row.get('labels', [])
+            if labels:
+                attributes = {field['name']: row['attributes'][field['key']]['value']
+                    for field in row.get('attribute_schema', {}).get('fields', [])}
+                records.append((image.name, dict(label=labels, description=row.get('description',''), attribute=attributes)))
+        if not records:
+            raise ValueError('分类清单没有带类别的图片')
+        return records
+    if not images or any(image.parent == PurePosixPath('.') for image in images):
+        raise ValueError('请上传平台分类导出包、含 annotations.json 的包，或将图片放入类别文件夹')
+    return [(image.name, {'label': [image.parent.name]}) for image in images]
+
+
+def validate_folder_label(project, label):
+    if project.task_type != 'classification':
+        raise HTTPException(422,'请选择图片分类项目')
+    if label not in ((project.label_schema or {}).get('labels') or ()):
+        raise HTTPException(422,f'类别文件夹「{label}」未在项目中配置')
+
+
+async def apply_upload_annotations(db, job, path, records):
     from api.asset_routes import scoped_project
     from services.annotation_json_import import apply_annotations
     from services.yolo_import import import_label_files
 
     project = await scoped_project(db, job.project_id, job.tenant_id)
-    if job.annotation_format == 'json':
-        response = await apply_annotations(db, project, records, None, commit=False,
-            crop_from_boxes=bool(job.result.get('crop_from_boxes')))
+    if job.annotation_format in ('json','classification'):
+        scope = ()
+        if job.annotation_format == 'classification':
+            actor = await db.get(User, job.user_id)
+            if not actor or not actor.is_active or actor.tenant_id != job.tenant_id or actor.role != 'admin':
+                raise ValueError('上传用户已失去导入分类标注的权限')
+            if project.task_type != 'classification':
+                raise ValueError('项目已变更为其他类型')
+            scope = (Asset.image_id.in_(select(ImageUploadItem.image_id).where(ImageUploadItem.upload_id == job.id)),
+                Asset.source_type == 'model_crop' if job.image_kind == 'crops' else Asset.source_type != 'model_crop')
+            if job.classification_label is not None:
+                # Deduplication can retain an existing asset's filename.
+                name = await db.scalar(select(Asset.original_name).where(Asset.project_id == project.id, *scope))
+                records = [(name or job.filename, {'label': [job.classification_label]})]
+        response = await apply_annotations(db, project, records, job.user_id, commit=False,
+            crop_from_boxes=bool(job.result.get('crop_from_boxes')), asset_scope=scope)
     else:
         with path.open('rb') as file:
             response = await import_label_files(db, project, None, None,
@@ -195,6 +261,7 @@ async def process_one(sessions, *, archives=None):
         if job.project_id and not job.cursor:
             job.result={**job.result,'project_association_complete':True,'added_count':0,'project_duplicates':0,'project_conflicts':0,'queued_count':0}
         id,attempt=job.id,job.attempt
+        task_type=await db.scalar(select(Project.task_type).where(Project.id==job.project_id)) if job.annotation_format=='json' else None
         await db.commit()
     iterator=None
     archive_total=None
@@ -205,20 +272,23 @@ async def process_one(sessions, *, archives=None):
 
     try:
         path=staging(id)/'assembled' if job.user_id is None else await asyncio.to_thread(assemble,job)
-        external_labels=job.annotation_format if job.user_id is None else None
+        bundled_labels=job.annotation_format if job.user_id is None or job.annotation_format=='classification' else None
         records, annotation_kinds = [], {}
-        if external_labels=='json':
+        if bundled_labels in ('json','classification') and job.classification_label is None:
             from services.annotation_json_import import annotation_image_kinds,parse_annotation_records
             kind='zip' if job.filename.lower().endswith('.zip') else 'tar'
             archive_total=await asyncio.to_thread(check_archive,path,kind)
-            raw=await asyncio.to_thread(read_annotation_json,path,job.filename)
-            records=parse_annotation_records(raw)
-            annotation_kinds=annotation_image_kinds(records)
-        if job.annotation_format and job.user_id is not None:
+            if bundled_labels=='classification':
+                records=await asyncio.to_thread(read_classification_archive,path,kind)
+            else:
+                raw=await asyncio.to_thread(read_annotation_json,path,job.filename)
+                records=parse_annotation_records(raw)
+                annotation_kinds=annotation_image_kinds(records, task_type)
+        if job.annotation_format=='yolo' and job.user_id is not None:
             from services import yolo_import
             iterator=yolo_import.import_items(path,job.filename,job.cursor,on_total=set_archive_total)
         else:iterator=import_items(path,job.filename,job.cursor,checked=archive_total is not None,
-            on_total=set_archive_total,annotation_format=external_labels)
+            on_total=set_archive_total,annotation_format=bundled_labels)
         while True:
             # Archive reads and blob writes can be slow. Hold database locks for one item at a time.
             read=asyncio.create_task(asyncio.to_thread(next_item,iterator))
@@ -235,7 +305,7 @@ async def process_one(sessions, *, archives=None):
             if not skip:
                 from api.asset_routes import read_upload
                 from services.image_ingest import ResolutionFiltered
-                minimum=0 if external_labels=='json' and image_kind=='crops' else job.min_long_edge
+                minimum=0 if bundled_labels=='json' and image_kind=='crops' else job.min_long_edge
                 try:values=await read_upload(UploadFile(filename=filename,file=io.BytesIO(content)),minimum)
                 except ResolutionFiltered:skip='filtered'
                 except HTTPException:skip='invalid'
@@ -264,12 +334,16 @@ async def process_one(sessions, *, archives=None):
                                 raise ValueError('上传用户已停用或租户变化')
                             db.info['current_user']={'id':actor.id,'role':actor.role,'tenant_id':actor.tenant_id}
                         project=await scoped_project(db,current.project_id,current.tenant_id)
-                        follow=None if external_labels else await lock_follow_job(db,current.project_id)
+                        if current.classification_label is not None:
+                            if actor.role!='admin':
+                                raise ValueError('上传用户已失去导入分类标注的权限')
+                            validate_folder_label(project,current.classification_label)
+                        follow=None if bundled_labels else await lock_follow_job(db,current.project_id)
                     image=await register_image(db,current.tenant_id,values,str(id))
                     group=await db.get(ImageCollection,current.collection_id)
                     _,added=await assign_collection(db,current.tenant_id,[image.id],group.name)
                     result['imported' if added else 'duplicates']+=1
-                    if current.annotation_format and not external:
+                    if current.annotation_format=='yolo' and not external:
                         from services.yolo_import import save
                         await save(db,current,image,item[4],result)
                     if await db.get(ImageUploadItem,(id,image.id)) is None:
@@ -283,13 +357,13 @@ async def process_one(sessions, *, archives=None):
                                 result['project_conflicts']=result.get('project_conflicts',0)+1
                                 if len(result['errors'])<20:result['errors'].append(name[:255]+'：'+str(exc.detail))
                             else:
-                                if current.annotation_format and not external and project.task_type=='detection':
+                                if current.annotation_format=='yolo' and not external and project.task_type=='detection':
                                     from services.yolo_import import copy_to_project
                                     imported=await copy_to_project(db,assets,actor)
                                     for key,value in imported.items():result['project_'+key]=result.get('project_'+key,0)+value
                                 result['added_count']=result.get('added_count',0)+len(created)
                                 result['project_duplicates']=result.get('project_duplicates',0)+int(not created)
-                                if external_labels:
+                                if bundled_labels:
                                     for asset in created:
                                         asset.device_info={**(asset.device_info or {}),'archive_upload_id':str(id)}
                                 else:
@@ -303,14 +377,16 @@ async def process_one(sessions, *, archives=None):
         async with sessions() as db:
             active=select(ImageUpload).where(ImageUpload.id==id,ImageUpload.status=='processing',ImageUpload.attempt==attempt)
             current=await db.scalar(active.with_for_update().execution_options(populate_existing=True))
-            if current and external_labels and 'annotations' not in current.result:
-                summary=await external_archive_annotations(db,current,path,records)
-                current.result={**current.result,'annotations':summary,'archive_total':archive_total}
-                current.cursor=archive_total
+            if current and bundled_labels and 'annotations' not in current.result:
+                summary=await apply_upload_annotations(db,current,path,records)
+                current.result={**current.result,'annotations':summary}
+                if archive_total is not None:
+                    current.result['archive_total']=archive_total
+                    current.cursor=archive_total
                 await db.commit()
                 current=await db.scalar(active.with_for_update().execution_options(populate_existing=True))
             if current and current.status=='processing' and current.attempt==attempt:
-                if external_labels and current.result['added_count']:
+                if bundled_labels and current.result['added_count']:
                     from services.upload_follow import enqueue_uploads,lock_follow_job
                     follow=await lock_follow_job(db,current.project_id)
                     if follow is not None:

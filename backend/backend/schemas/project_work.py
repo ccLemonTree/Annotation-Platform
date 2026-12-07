@@ -13,10 +13,10 @@ class WorkFollowUploads(FollowUploads):
 
 
 FOLLOW_UPLOAD_OPERATIONS = ('crop', 'caption', 'index', 'detect_attributes', 'attributes', 'quality')
-MODEL_WORKFLOW_OPERATIONS = ('crop', 'detect', 'preannotate', 'ai_review', 'filter', 'quality', 'caption', 'attributes')
+MODEL_WORKFLOW_OPERATIONS = ('crop', 'detect', 'preannotate', 'ai_review', 'filter', 'quality', 'caption', 'classify', 'attributes')
 BUILTIN_WORKFLOW_OPERATIONS = ('branch', 'img_filter', 'box_clean', 'img_transform', 'script')
 WorkflowOperationType = Literal[
-    'crop', 'detect', 'preannotate', 'ai_review', 'filter', 'quality', 'caption', 'attributes',
+    'crop', 'detect', 'preannotate', 'ai_review', 'filter', 'quality', 'caption', 'classify', 'attributes',
     'branch', 'img_filter', 'box_clean', 'img_transform', 'script',
 ]
 
@@ -28,6 +28,7 @@ OPERATION_TITLES: dict[str, str] = {
     'filter': '大模型筛选',
     'quality': '大模型图片质量分析',
     'caption': '大模型描述',
+    'classify': '大模型图片分类',
     'attributes': '目标属性分析',
     'branch': '条件分流',
     'img_filter': '图像基础规则过滤',
@@ -97,6 +98,7 @@ class BranchCase(BaseModel):
     match_mode: Literal['all', 'any'] = 'all'
     crop_labels: list[str] = Field(default_factory=list, max_length=50)
     box_labels: list[str] = Field(default_factory=list, max_length=50)
+    classification_labels: list[str] = Field(default_factory=list, max_length=100)
     min_boxes: StrictInt | None = Field(default=None, ge=0, le=5000)
     max_boxes: StrictInt | None = Field(default=None, ge=0, le=5000)
     attribute_key: str = Field(default='', max_length=100)
@@ -111,7 +113,7 @@ class BranchCase(BaseModel):
         if self.min_boxes is not None and self.max_boxes is not None and self.min_boxes > self.max_boxes:
             raise ValueError('最小框数不能大于最大框数')
         has_cond = any([
-            self.crop_labels, self.box_labels, self.min_boxes is not None, self.max_boxes is not None,
+            self.crop_labels, self.box_labels, self.classification_labels, self.min_boxes is not None, self.max_boxes is not None,
             bool(self.attribute_key), self.min_width is not None, self.min_height is not None,
         ])
         if not has_cond:
@@ -237,6 +239,7 @@ class WorkflowStep(BaseModel):
     expansion: float = Field(default=.2, ge=0, le=1)
     min_crop_long_edge: StrictInt = Field(default=0, ge=0, le=32768)
     save_input_boxes: bool | None = None
+    overwrite_classification: bool = False
     auto_approve_confidence: float = Field(default=.9, ge=0, le=1)
     branch_config: BranchConfig | None = None
     img_filter_config: ImageFilterConfig | None = None
@@ -278,7 +281,9 @@ class WorkflowStep(BaseModel):
         if self.operation == 'quality' and not 1 <= len(self.prompt) <= 2000:
             raise ValueError('请填写 1 至 2000 字的图片质量要求')
         if any(not label or len(label) > 100 for label in self.labels):
-            raise ValueError('请输入有效检测类别')
+            raise ValueError('请输入有效类别')
+        if self.operation == 'classify' and len(set(self.labels)) != len(self.labels):
+            raise ValueError('分类类别不能重复')
         return self
 
 

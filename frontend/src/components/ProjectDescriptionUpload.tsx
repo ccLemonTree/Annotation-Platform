@@ -5,8 +5,8 @@ import apiClient from '../api/client';
 
 type Item={filename:string;status:'imported'|'unchanged'|'conflict'|'missing'|'invalid';message?:string};
 
-export default function ProjectDescriptionUpload({projectId,disabled,onImported,reviewedDescriptions=false}:{
-  projectId:string;disabled:boolean;onImported:()=>void;reviewedDescriptions?:boolean;
+export default function ProjectDescriptionUpload({projectId,disabled,onImported,reviewedDescriptions=false,classification=false}:{
+  projectId:string;disabled:boolean;onImported:()=>void;reviewedDescriptions?:boolean;classification?:boolean;
 }){
   const input=useRef<HTMLInputElement>(null);
   const [open,setOpen]=useState(false),[file,setFile]=useState<File>();
@@ -19,7 +19,7 @@ export default function ProjectDescriptionUpload({projectId,disabled,onImported,
     try{
       const body=new FormData();
       body.append('file',file);
-      if(!reviewedDescriptions&&cropFromBoxes)body.append('crop_from_boxes','true');
+      if(!reviewedDescriptions&&!classification&&cropFromBoxes)body.append('crop_from_boxes','true');
       const endpoint=reviewedDescriptions?'description-labels':'annotation-labels';
       const response=await apiClient.postForm<{items:Item[];crop_count?:number}>(`/api/projects/${projectId}/${endpoint}`,body,
         {timeout:0,skipErrorToast:true});
@@ -36,7 +36,7 @@ export default function ProjectDescriptionUpload({projectId,disabled,onImported,
   const counts={imported:0,unchanged:0,conflict:0,missing:0,invalid:0};
   items?.forEach(item=>counts[item.status]++);
   const issues=items?.filter(item=>!['imported','unchanged'].includes(item.status)).slice(0,20)??[];
-  const title=reviewedDescriptions?'上传描述标注 JSON':'上传标注 JSON';
+  const title=reviewedDescriptions?'上传描述标注 JSON':classification?'上传分类标注 JSON':'上传标注 JSON';
   return <>
     <Button disabled={disabled} onClick={()=>setOpen(true)}>{title}</Button>
     <Modal open={open} title={title} okText={reviewedDescriptions?'导入为已审核通过':'导入待审核'} cancelText="关闭"
@@ -44,8 +44,9 @@ export default function ProjectDescriptionUpload({projectId,disabled,onImported,
       keyboard={!busy} mask={{closable:!busy}} okButtonProps={{disabled:!file||disabled}} cancelButtonProps={{disabled:busy}}>
       <p>图片入库后再导入。平台按文件名匹配当前项目图片，已有标注会保留。</p>
       <p>{reviewedDescriptions?'读取 conversations 中的 gpt 回答作为描述。':
+        classification?'用项目已有类别，例如 {"图片.jpg":{"label":["清晰"]}}。原图与裁剪图均可匹配，单选项目每张图填写一个类别。':
         '文件名对应列表时，为原图导入多个检测框；对应对象时，为裁剪图导入整图标注。box 使用 [左, 上, 右, 下] 像素坐标，description 可填写大模型描述。'}</p>
-      {!reviewedDescriptions&&<p><Checkbox checked={cropFromBoxes} disabled={busy} onChange={event=>setCropFromBoxes(event.target.checked)}>
+      {!reviewedDescriptions&&!classification&&<p><Checkbox checked={cropFromBoxes} disabled={busy} onChange={event=>setCropFromBoxes(event.target.checked)}>
         根据原图检测框生成裁剪图
       </Checkbox></p>}
       <Space wrap>

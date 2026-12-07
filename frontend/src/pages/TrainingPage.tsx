@@ -1,7 +1,7 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { isAxiosError } from 'axios';
 import { Link, useSearchParams } from 'react-router-dom';
-import { Alert, Button, Card, Checkbox, Col, Collapse, Descriptions, Drawer, Form, Input, InputNumber, Modal, Row, Select, Space, Spin, Switch, Table, Tabs, Tag, Typography } from 'antd';
+import { Alert, AutoComplete, Button, Card, Checkbox, Col, Collapse, Descriptions, Drawer, Form, Input, InputNumber, Modal, Row, Select, Space, Spin, Switch, Table, Tabs, Tag, Typography } from 'antd';
 import { getGpuResources } from '../api/gpuResources';
 import type { GpuResource, GpuServer } from '../api/gpuResources';
 import { getProjects } from '../api/projects';
@@ -34,7 +34,7 @@ function errorText(error: unknown): string {
   }
   return e.response?.data?.message || e.message || '操作失败，请重试';
 }
-const k8sKinds=['yolo26','rfdetr_medium','rfdetr_2xlarge','wemm'];
+const k8sKinds=['yolo26','rfdetr_medium','rfdetr_large','rfdetr_2xlarge','wemm'];
 function snapshotSummary(snapshot:TrainingSnapshot) {
   const assets = snapshot.manifest.assets || [], counts = {train:0,val:0,test:0};
   let invalid = 0, pending = 0, rejected = 0, unknown = 0;
@@ -48,7 +48,7 @@ function snapshotSummary(snapshot:TrainingSnapshot) {
   return {counts, problems, pending};
 }
 const outputKinds=['model_export','model_merge'];
-const exportSources=['yolo26','rfdetr_medium','rfdetr_2xlarge'];
+const exportSources=['yolo26','rfdetr_medium','rfdetr_large','rfdetr_2xlarge'];
 const mergeSources=['swift_sft','wemm'];
 const isJsonlTrainer = (trainer?: TrainingTrainer) => !!trainer && !['yolo', 'coco'].includes(trainer.dataset_format);
 const outputNames:Record<string,string>={model_export:'模型导出',model_merge:'LoRA合并'};
@@ -206,21 +206,22 @@ export default function TrainingPage({ embeddedProject }: { embeddedProject?: Pr
   useEffect(() => {
     if (!open || !admin || backend !== 'k8s') return;
     const controller = new AbortController(); setK8sError('');
-    getTrainingK8sNodes(controller.signal).then(info => { setK8sInfo(info); if (!restoring) { const currentKind = form.getFieldValue('kind'); if (currentKind === 'wemm') { const defaults = info.wemm_defaults; if (!form.getFieldValue('image')) { form.setFieldValue('image', info.images.wemm === '(later)' ? '' : info.images.wemm); form.setFieldsValue({parameters:{...catalog.wemm?.defaults,...defaults?.parameters},environment:{...catalog.wemm?.environment,...defaults?.environment}}); } if (!form.getFieldValue('model_path')) form.setFieldValue('model_path', defaults?.model_path); } else if (!form.getFieldValue('image') || form.getFieldValue('image') === 'aisfh5.com:9091/ai/jashan_train:yolo-rfdetr') form.setFieldValue('image', info.images.detection); } }).catch(e => { if (!controller.signal.aborted) setK8sError(errorText(e)); });
+    getTrainingK8sNodes(controller.signal).then(info => { setK8sInfo(info); if (!restoring) { const currentKind = form.getFieldValue('kind'); if (currentKind === 'wemm') { const defaults = info.wemm_defaults; if (!form.getFieldValue('image')) { form.setFieldValue('image', info.images.wemm === '(later)' ? '' : info.images.wemm); form.setFieldsValue({parameters:{...catalog.wemm?.defaults,...defaults?.parameters},environment:{...catalog.wemm?.environment,...defaults?.environment}}); } if (!form.getFieldValue('model_path')) form.setFieldValue('model_path', defaults?.model_path); } else if (!form.getFieldValue('image') || form.getFieldValue('image') === catalog[currentKind]?.image) form.setFieldValue('image', info.images.detection); } }).catch(e => { if (!controller.signal.aborted) setK8sError(errorText(e)); });
     return () => controller.abort();
   }, [open, admin, backend, restoring, form, catalog]);
   const clearLabels = () => {
     setDatasetLabels([]); form.setFieldValue('selected_labels', null);
   };
-  const loadSnapshots = (projectId:string) => {
+  const loadSnapshots = (projectId:string,trainerKind=kind) => {
     snapshotRequest.current?.abort();
     const controller=new AbortController();
     snapshotRequest.current=controller;
     setError('');setSnapshots([]);setSnapshotLoading(true);
-    getTrainingSnapshots(projectId,false,controller.signal).then(rows=>{if(!controller.signal.aborted)setSnapshots(rows);})
+    getTrainingSnapshots(projectId,false,controller.signal,trainerKind==='yolo_classify').then(rows=>{if(!controller.signal.aborted)setSnapshots(rows);})
       .catch(cause=>{if(!controller.signal.aborted)setError(errorText(cause));}).finally(()=>{if(!controller.signal.aborted)setSnapshotLoading(false);});
   };
-  const k8sImage = (value:string) => value === 'wemm' ? k8sInfo?.images.wemm || '' : k8sInfo?.images.detection || 'aisfh5.com:9091/ai/jashan_train:yolo-rfdetr';
+  const k8sImage = (value:string) => value === 'wemm' ? k8sInfo?.images.wemm || '' : k8sInfo?.images.detection || catalog[value]?.image || '';
+  const modelOptions = catalog[kind]?.model_options;
   const applyBuiltinDefaults = (value: string, template: TrainingTemplate) => {
     setCatalog(current => ({ ...current, [value]: template }));
     if (value === 'wemm') setK8sInfo(undefined);
@@ -234,12 +235,14 @@ export default function TrainingPage({ embeddedProject }: { embeddedProject?: Pr
     form.setFieldValue('trainer_parameters', registered ? JSON.stringify(registered.parameters, null, 2) : undefined);
     if (registered) form.setFieldValue('mounts', []);
     const projectId=form.getFieldValue('project_id');
-    if(projectId&&!isJsonlTrainer(registered)&&!['swift_sft','wemm'].includes(value))loadSnapshots(projectId);
+    if(projectId&&!isJsonlTrainer(registered)&&!['swift_sft','wemm'].includes(value))loadSnapshots(projectId,value);
   };
   const showCreate = () => {
     setSavedTrainer(undefined);
     setAdvancedKeys([]);setConfigKeys([]);
-    const initialKind=context?.task_type==='vector'?'wemm':context&&['caption','classification'].includes(context.task_type)?'swift_sft':'yolo26';
+    const initialKind=context?.task_type==='vector'?'wemm':
+      context?.task_type==='classification'&&context.label_schema?.classification_mode!=='multi'?'yolo_classify':
+        context&&['caption','classification'].includes(context.task_type)?'swift_sft':'yolo26';
     setBackend('docker'); setRestoring(false); setEditing(undefined);
     setSaveError('');
     const initialServer = trainingServers.find(server=>server.duplicate_of_default)?.id || trainingServers[0]?.id;
@@ -248,7 +251,7 @@ export default function TrainingPage({ embeddedProject }: { embeddedProject?: Pr
     clearLabels();
     form.resetFields(); form.setFieldsValue({ execution_backend:'docker', kind: initialKind, server_id: initialServer, image: catalog[initialKind]?.image,
       project_id:context?.id, output_subdir: 'train', shm_size_gb: 16, parameters: catalog[initialKind]?.defaults, environment: catalog[initialKind]?.environment, mounts: [], accept_platform_model_license: false });
-    if(context&&!['swift_sft','wemm'].includes(initialKind))loadSnapshots(context.id);
+    if(context&&!['swift_sft','wemm'].includes(initialKind))loadSnapshots(context.id,initialKind);
     setOpen(true);
   };
   const showEdit = (run: TrainingRun, copy = false, modelPath?: string, repositoryId?: string) => {
@@ -278,7 +281,7 @@ export default function TrainingPage({ embeddedProject }: { embeddedProject?: Pr
     if(modelPath)form.setFieldValue('model_path',modelPath);
     form.setFieldValue('repository_model_id',repositoryId||(!modelPath?run.source.repository_model_id:undefined));
     const projectId=context?.id || run.source.project_id;
-    if(projectId&&!isJsonlTrainer(currentTrainer)&&!['swift_sft','wemm'].includes(run.kind))loadSnapshots(projectId);
+    if(projectId&&!isJsonlTrainer(currentTrainer)&&!['swift_sft','wemm'].includes(run.kind))loadSnapshots(projectId,run.kind);
     setOpen(true);
   };
   const trainFromMerged = async(run:TrainingRun) => {
@@ -424,7 +427,7 @@ export default function TrainingPage({ embeddedProject }: { embeddedProject?: Pr
           <Col xs={24} md={12}><Form.Item name="execution_backend" label="运行环境" rules={[{required:true}]}><Select options={[{value:'docker',label:'Docker'},{value:'k8s',label:'嘉善移动K8s'}]} onChange={(value:'docker'|'k8s') => {
             setRestoring(false); setBackend(value);
             const nextKind = value === 'k8s' && !k8sKinds.includes(kind) ? 'yolo26' : kind;
-            if (nextKind !== kind) { clearLabels(); form.setFieldsValue({snapshot_id:undefined, project_id:context?.id || form.getFieldValue('project_id')}); const id=form.getFieldValue('project_id');if(id)loadSnapshots(id); }
+            if (nextKind !== kind) { clearLabels(); form.setFieldsValue({snapshot_id:undefined, project_id:context?.id || form.getFieldValue('project_id')}); const id=form.getFieldValue('project_id');if(id)loadSnapshots(id,nextKind); }
             setKind(nextKind);
             form.setFieldsValue({kind:nextKind, model_path:value === 'k8s' && nextKind === 'wemm' ? k8sInfo?.wemm_defaults?.model_path : undefined, output_root:value === 'k8s' ? k8sInfo?.output_root || '/adb-ssd-mount/ai/chen/training/runs' : undefined, image:value === 'k8s' ? k8sImage(nextKind) : catalog[nextKind]?.image, parameters:{...catalog[nextKind]?.defaults,...(value === 'k8s' ? nextKind === 'yolo26' ? {device:'auto'} : nextKind.startsWith('rfdetr_') ? {devices:'auto'} : k8sInfo?.wemm_defaults?.parameters : {})}, environment:value === 'k8s' && nextKind === 'wemm' ? {...catalog[nextKind]?.environment,...k8sInfo?.wemm_defaults?.environment} : catalog[nextKind]?.environment, mounts:[], k8s:{nodes:[],gpus_per_node:1}});
           }} /></Form.Item></Col>
@@ -437,7 +440,7 @@ export default function TrainingPage({ embeddedProject }: { embeddedProject?: Pr
           </Form.Item></Col>}
           {backend === 'docker' ? <><Col xs={24} md={12}><Form.Item name="server_id" label="训练服务器" rules={[{ required: true }]} extra={!trainingServers.length?<Link to="/gpu-servers">前往服务器管理指定训练服务器</Link>:undefined}><Select onChange={id => { setServerId(id); setGpuLoading(true); setGpuError(''); setGpus([]); form.setFieldsValue({ gpu_uuids: [], model_path: undefined, output_root: undefined }); }} placeholder="选择已指定的训练服务器" options={serverChoices.map(s => ({ value: s.id, label: s.name }))} /></Form.Item></Col>
           <Col xs={24} md={12}><Form.Item name="gpu_uuids" label="物理GPU（明确分配）" rules={[{ required: true, message: '请选择至少一张物理GPU' }]}><Select mode="multiple" loading={gpuLoading} placeholder="选择GPU；启动前再次检查占用" options={gpus.map(g => ({ value: g.uuid, label: `${g.index} · ${g.name} · 空闲${Math.round((g.memory_free_mib || 0) / 1024)}GiB` }))} /></Form.Item></Col>
-          </> : <><Col xs={24} md={12}><Form.Item name={['k8s','nodes']} label="训练节点" rules={[{required:true,type:'array',min:1,message:'请选择至少一个节点'}]}><Select mode="multiple" options={(k8sInfo?.nodes || []).map(n=>({value:n.name,label:`${n.name} · ${n.ready ? 'Ready' : '未就绪'} · 可用 ${n.gpu_available}/${n.gpu_capacity} 卡`,disabled:!n.ready}))} /></Form.Item></Col><Col xs={24} md={12}><Form.Item name={['k8s','gpus_per_node']} label="每节点GPU数" rules={[{required:true,type:'number',min:1}]}><InputNumber min={1} precision={0} style={{width:'100%'}} /></Form.Item></Col><Col span={24}><Typography.Paragraph>总卡数：{(nodes?.length || 0) * (gpusPerNode || 0)}（{nodes?.length || 0} 节点 × {gpusPerNode || 0} 卡）；输出默认位于 {k8sInfo?.output_root || '/adb-ssd-mount/ai/chen/training/runs'}。冻结数据自动传输到训练PV；基础模型须预先放在同一PV中。</Typography.Paragraph></Col></>}
+          </> : <><Col xs={24} md={12}><Form.Item name={['k8s','nodes']} label="训练节点" rules={[{required:true,type:'array',min:1,message:'请选择至少一个节点'}]}><Select mode="multiple" options={(k8sInfo?.nodes || []).map(n=>({value:n.name,label:`${n.name} · ${n.ready ? 'Ready' : '未就绪'} · 可用 ${n.gpu_available}/${n.gpu_capacity} 卡`,disabled:!n.ready}))} /></Form.Item></Col><Col xs={24} md={12}><Form.Item name={['k8s','gpus_per_node']} label="每节点GPU数" rules={[{required:true,type:'number',min:1}]}><InputNumber min={1} precision={0} style={{width:'100%'}} /></Form.Item></Col><Col span={24}><Typography.Paragraph>总卡数：{(nodes?.length || 0) * (gpusPerNode || 0)}（{nodes?.length || 0} 节点 × {gpusPerNode || 0} 卡）；输出默认位于 {k8sInfo?.output_root || '/adb-ssd-mount/ai/chen/training/runs'}。冻结数据自动传输到训练 PV。自定义权重需预先放在同一 PV。</Typography.Paragraph></Col></>}
         </Row>
         {backend === 'k8s' && k8sError && <Alert type="error" title={k8sError} showIcon />}
         {backend === 'docker' && gpuError && <Alert type="error" title={gpuError} showIcon />}
@@ -452,10 +455,17 @@ export default function TrainingPage({ embeddedProject }: { embeddedProject?: Pr
             title="没有可用于当前训练器的冻结版本" description={<Space wrap><span>请重新冻结同时包含训练集和验证集的版本。取消勾选「仅审核通过」可纳入待审核标注。</span><Link to={`/annotations?project_id=${selectedProjectId}&review_status=pending`}>查看待审核</Link>{!context&&<Link to={`/projects/${selectedProjectId}/deliver`}>去项目导出</Link>}</Space>}/>}
           {snapshotInfo && <Alert type={snapshotInfo.problems.length ? 'warning' : 'success'} showIcon title={`训练集 ${snapshotInfo.counts.train} · 验证集 ${snapshotInfo.counts.val} · 测试集 ${snapshotInfo.counts.test}；${snapshotInfo.problems.length ? snapshotInfo.problems.join('；') : snapshotInfo.pending ? `待审核 ${snapshotInfo.pending} 张，可用于训练` : '全部已审核通过'}`} style={{ marginBottom: 16 }} />}
           <Typography.Text type="secondary">平台自动生成训练配置</Typography.Text>
-          <Form.Item name="selected_labels" label="训练标签" rules={datasetLabels.length ? [{ required: true, type: 'array', min: 1, message: '至少选择一个训练标签' }] : []} extra="默认训练全部标签；按原顺序重新编号。未选类别的框被移除，图片保留为背景样本。">
+          <Form.Item name="selected_labels" label="训练标签" rules={datasetLabels.length ? [{ required: true, type: 'array', min: kind==='yolo_classify'?2:1, message: kind==='yolo_classify'?'至少选择两个分类标签':'至少选择一个训练标签' }] : []}
+            extra={kind==='yolo_classify'?'默认训练全部类别。训练和验证仅使用已选类别的图片。':'默认训练全部标签；按原顺序重新编号。未选类别的框被移除，图片保留为背景样本。'}>
             <Select mode="multiple" disabled={!datasetLabels.length} placeholder="选择冻结版本后可选择训练标签" options={datasetLabels.map(label => ({ value: label, label }))} />
           </Form.Item>
         </>}
+        {modelOptions&&<Form.Item name="model_path" label="基础权重"
+          extra="选择镜像内置权重，也可以填写服务器上的绝对路径。"
+          rules={kind==='yolo_classify'?[{pattern:/^\/.*\.pt$/i,message:'请填写分类 .pt 权重的绝对路径'}]:[]}>
+          <AutoComplete options={modelOptions.map(value=>({value,label:value.split('/').pop()}))}
+            placeholder={`默认使用镜像内置 ${modelOptions[0].split('/').pop()}`} allowClear />
+        </Form.Item>}
         {kind === 'rfdetr_2xlarge' && <Form.Item name="accept_platform_model_license" valuePropName="checked"><Checkbox>我已阅读并确认适用的 <a href="https://rfdetr.roboflow.com/latest/reference/2xlarge/" target="_blank" rel="noreferrer">Platform Model License</a></Checkbox></Form.Item>}
         <Collapse activeKey={advancedKeys} onChange={setAdvancedKeys} style={{marginBottom:20}} items={[{key:'advanced',label:'高级配置（权重路径、镜像与训练参数）',forceRender:true,children:<>
         {mergeSources.includes(kind)&&<Form.Item name="repository_model_id" label="仓库基础模型（可选）" extra="启动时自动传输，已有相同文件时复用。">
@@ -465,8 +475,10 @@ export default function TrainingPage({ embeddedProject }: { embeddedProject?: Pr
             onSearch={value=>{void loadRepositoryChoices(value);}}
             options={repositoryChoices.map(row=>({value:row.id,label:`${row.name} · ${row.version.slice(0,8)}`}))}/>
         </Form.Item>}
-        <Form.Item noStyle shouldUpdate>{()=>form.getFieldValue('repository_model_id')?null:
-          <Form.Item name="model_path" label={dinov3?'服务器DINOv3完整检测权重路径':allowedFormats?'服务器基础权重文件（可选）':'服务器基础权重文件或模型目录'} rules={[{required:!trainer&&!allowedFormats}]}><Input placeholder={allowedFormats?'留空时使用镜像内对应尺寸的预训练权重':'填写所选服务器上的绝对路径'}/></Form.Item>}</Form.Item>
+        {!modelOptions&&<Form.Item noStyle shouldUpdate>{()=>form.getFieldValue('repository_model_id')?null:
+          <Form.Item name="model_path" label={dinov3?'服务器DINOv3完整检测权重路径':allowedFormats?'服务器基础权重文件（可选）':'服务器基础权重文件或模型目录'}
+            rules={[{required:!trainer&&!allowedFormats}]}><Input
+              placeholder={allowedFormats?'留空时使用镜像内对应尺寸的预训练权重':'填写所选服务器上的绝对路径'}/></Form.Item>}</Form.Item>}
         <Form.Item name="image" label="训练镜像" rules={[{ required: true }]} extra={trainer ? '使用登记的训练镜像。' : '需要已在服务器就绪；平台不会重复拉取镜像。'}><Input readOnly={!!trainer} /></Form.Item>
         <Row gutter={16}>
           <Col xs={24} md={12}><Form.Item name="output_root" label="服务器输出根目录" rules={[{ required: true }]} extra="默认按北京时间生成，可修改；不存在时自动创建，每任务再增加独立UUID目录。"><Input placeholder="/ai/chen/training/runs/年月日-时分秒" /></Form.Item></Col>
@@ -521,7 +533,7 @@ export default function TrainingPage({ embeddedProject }: { embeddedProject?: Pr
           {admin&&canReuseFullModel&&<Button disabled={!!busy} onClick={()=>void readOutput('artifacts')}>选择完整模型继续训练</Button>}
           {admin&&selected.status==='completed'&&['model_merge','swift_sft','wemm'].includes(selected.kind)&&<Link to={`/model-deployments?run_id=${selected.id}`}>归档完整目录与更新模型 →</Link>}
           {admin&&selected.status==='completed'&&<Link to={`/model-repository?run_id=${selected.id}`}>存入模型仓库 →</Link>}
-          {selected.config.execution_backend !== 'k8s'&&['yolo26','rfdetr_medium','rfdetr_2xlarge','dinov3_vits16_ltdetr'].includes(selected.kind)&&<Link to={selected.source.project_id ? `/projects/${selected.source.project_id}/test?view=validation&training_run_id=${encodeURIComponent(selected.id)}` : `/validation?training_run_id=${encodeURIComponent(selected.id)}`}>验证模型权重 →</Link>}
+          {selected.config.execution_backend !== 'k8s'&&[...exportSources,'dinov3_vits16_ltdetr'].includes(selected.kind)&&<Link to={selected.source.project_id ? `/projects/${selected.source.project_id}/test?view=validation&training_run_id=${encodeURIComponent(selected.id)}` : `/validation?training_run_id=${encodeURIComponent(selected.id)}`}>验证模型权重 →</Link>}
           {admin&&selected.config.execution_backend !== 'k8s'&&<Link to={`/gpu-terminal?server_id=${encodeURIComponent(selected.server.id)}`}>调试此服务器</Link>}
         </Space>
         {busy && <Space><Spin size="small" /><Typography.Text>{busy === 'start' ? '正在预检查并准备输入，可能需要几分钟；请勿重复启动。' : busy==='download'?'正在校验并下载产物，较大权重需要一些时间，请保持窗口打开…':busy==='delete'?'正在删除平台任务记录…':'正在读取服务器状态…'}</Typography.Text></Space>}

@@ -3,9 +3,10 @@ import json
 from pathlib import Path
 from fastapi import HTTPException
 from pydantic import ValidationError
-from schemas.training_run import BUNDLED_DETECTION,PARAMETERS,ENVIRONMENT,DETECTION_IMAGE,SWIFT_IMAGE,LIGHTLY_IMAGE,absolute_path,trainer_parameters
+from schemas.training_run import BUNDLED_DETECTION,PARAMETERS,ENVIRONMENT,IMAGE_MODELS,UNIFIED_TRAINING_IMAGE,SWIFT_IMAGE,LIGHTLY_IMAGE,absolute_path,trainer_parameters
 
-NAMES={'yolo26':'YOLO26','rfdetr_medium':'RF-DETR Medium','rfdetr_2xlarge':'RF-DETR 2XLarge',
+NAMES={'yolo26':'YOLO26','rfdetr_medium':'RF-DETR Medium','rfdetr_large':'RF-DETR Large','rfdetr_2xlarge':'RF-DETR 2XLarge',
+       'yolo_classify':'YOLO 图片分类',
        'yolo11':'YOLO11','damo_yolo':'DAMO-YOLO',
        'swift_sft':'Swift 大模型SFT','wemm':'WeMM 向量微调','dinov3_vits16_ltdetr':'DINOv3 ViT-S/16 · LTDETR 检测微调'}
 
@@ -15,8 +16,10 @@ def catalog(overrides=None):
     return {kind:dict(name=NAMES[kind],schema=model.model_json_schema(),
         defaults={**model().model_dump(),**overrides.get(kind,{})},overrides=overrides.get(kind,{}),
         image=BUNDLED_DETECTION[kind]['image'] if kind in BUNDLED_DETECTION else
-            LIGHTLY_IMAGE if kind=='dinov3_vits16_ltdetr' else SWIFT_IMAGE if kind in ('swift_sft','wemm') else DETECTION_IMAGE,
+            LIGHTLY_IMAGE if kind=='dinov3_vits16_ltdetr' else SWIFT_IMAGE if kind in ('swift_sft','wemm') else UNIFIED_TRAINING_IMAGE,
+        **({'model_options':list(IMAGE_MODELS[kind])} if kind in IMAGE_MODELS else {}),
         **({'dataset_formats':BUNDLED_DETECTION[kind]['dataset_formats']} if kind in BUNDLED_DETECTION else {}),
+        **({'dataset_formats':['classification']} if kind=='yolo_classify' else {}),
         environment=ENVIRONMENT if kind in ('swift_sft','wemm') else {'CUDA_VISIBLE_DEVICES':'auto'})
         for kind,model in PARAMETERS.items()}
 
@@ -44,6 +47,8 @@ def validate_defaults(kind,parameters):
 
 def effective_config(request):
     config=request.model_dump(mode='json')
+    if config.get('model_path') in IMAGE_MODELS.get(request.kind,()):
+        config['image_model']=config['model_path']
     if config.get('trainer_id') is None:config.pop('trainer_id',None)
     environment=dict(ENVIRONMENT) if request.kind in ('swift_sft','wemm') else {}
     if config.get('execution_backend')=='k8s' and request.kind=='wemm':
@@ -94,13 +99,20 @@ def validate_snapshot(kind,format,manifest,parameters=None):
         if format!=expected or training.get('format')!=expected or training.get('samples',0)<1:
             raise HTTPException(400,'冻结数据格式与训练任务/损失函数不匹配，或没有可用训练样本')
         return
-    formats=BUNDLED_DETECTION.get(kind,{}).get('dataset_formats',('yolo',) if kind=='yolo26' else ('yolo','coco'))
+    formats=BUNDLED_DETECTION.get(kind,{}).get('dataset_formats',
+        ('classification',) if kind=='yolo_classify' else ('yolo',) if kind=='yolo26' else ('yolo','coco'))
     if format not in formats:
         raise HTTPException(400,'所选训练器支持的冻结数据格式：'+'、'.join(value.upper() for value in formats))
     assets=manifest.get('assets',[])
     splits={a.get('split') for a in assets}
     if not {'train','val'}<=splits or splits-{'train','val','test'}:
         raise HTTPException(400,'冻结导出必须包含train和val划分，且只允许train/val/test；不会自动拆分或混用测试集')
+    if kind=='yolo_classify':
+        labels=manifest.get('labels',[])
+        if (manifest.get('task_type')!='classification' or len(set(labels))<2 or
+                any(len(asset.get('labels',[]))!=1 or asset['labels'][0] not in labels for asset in assets) or
+                any({asset['labels'][0] for asset in assets if asset['split']==split} != set(labels) for split in ('train','val'))):
+            raise HTTPException(400,'分类冻结包的训练集和验证集须覆盖相同的至少两个类别')
     approved_only=manifest.get('approved_only')
     for asset in assets:
         status=asset.get('review_status')
@@ -143,7 +155,11 @@ def build_script(config):
     dataset=config.get('runtime_dataset',config['dataset_path'])
     output='/output/'+config['output_subdir']
     lines=['import json, subprocess','',"if __name__ == '__main__':"]
-    if config.get('snapshot_id') and kind not in ('swift_sft','wemm'):
+    if kind=='yolo_classify':
+        helper=Path(__file__).with_name('training_dataset.py').read_text(encoding='utf-8')
+        lines=[helper,*lines]
+        lines.append(f'    dataset, classes = prepare_classification({dataset!r}, "/output/prepared-dataset", {config.get("selected_labels")!r})')
+    elif config.get('snapshot_id') and kind not in ('swift_sft','wemm'):
         helper=Path(__file__).with_name('training_dataset.py').read_text(encoding='utf-8')
         lines=[helper,*lines]
         lines.append(f'    dataset = prepare_detection(frozen_detection_source({dataset!r}), "/output/prepared-dataset", {kind!r}, {config.get("selected_labels")!r})')
@@ -154,12 +170,18 @@ def build_script(config):
         if kind.startswith('rfdetr'):
             lines+=['    from pathlib import Path',
                 "    if Path(dataset).suffix.lower() in ('.yaml', '.yml'): dataset = str(Path(dataset).parent)"]
-    if kind=='yolo26':
+    if kind in ('yolo26','yolo_classify'):
         if params['device']=='auto':params['device']=','.join(str(i) for i in range(len(config['gpu_uuids'])))
         params.update(project='/output',name=config['output_subdir'],exist_ok=False)
-        lines+=['    from ultralytics import YOLO',f'    model = YOLO({config["model_path"]!r})',f'    model.train(data=dataset, **json.loads({json.dumps(params,ensure_ascii=False)!r}))']
+        lines+=['    from ultralytics import YOLO',f'    model = YOLO({config["model_path"]!r})']
+        if kind=='yolo_classify':
+            lines.append("    if model.task != 'classify': raise ValueError('请选择 YOLO 分类权重')")
+        lines.append(f'    model.train(data=dataset, **json.loads({json.dumps(params,ensure_ascii=False)!r}))')
+        if kind=='yolo_classify':
+            lines.append(f'    (Path({output!r}) / "classes.json").write_text(json.dumps(classes, ensure_ascii=False), encoding="utf-8")')
+            lines.append(f'    (Path({output!r}) / "training_config.json").write_text(json.dumps({{"class_names": [classes[key] for key in sorted(classes)]}}, ensure_ascii=False), encoding="utf-8")')
     elif kind.startswith('rfdetr'):
-        cls='RFDETRMedium' if kind=='rfdetr_medium' else 'RFDETR2XLarge'
+        cls={'rfdetr_medium':'RFDETRMedium','rfdetr_large':'RFDETRLarge','rfdetr_2xlarge':'RFDETR2XLarge'}[kind]
         init={}
         if config['model_path']:init['pretrain_weights']=config['model_path']
         if kind=='rfdetr_2xlarge':init['accept_platform_model_license']=config['accept_platform_model_license']

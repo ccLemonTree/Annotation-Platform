@@ -78,7 +78,7 @@ def _available_models_catalog(rows: list[ModelService]) -> list[dict]:
 
 WORKFLOW_SYSTEM_PROMPT = '''你是图像数据管理平台的工作流架构师。请根据管理员的自然语言需求，自动编排一个清晰、可执行的图像处理有向无环工作流（DAG），只输出严格的 JSON 对象，不要附加 Markdown 解释。
 
-【平台支持的 13 种节点 operation】
+【平台支持的节点 operation】
 一、平台内置功能节点（零模型消耗、极速确定性执行，model_id 必须为 null，优先选用）：
 1. "img_filter"（图像基础规则过滤）：配置字段 img_filter_config: {min_width?, max_width?, min_height?, max_height?, min_short_edge?, min_long_edge?, min_aspect_ratio?, max_aspect_ratio?, min_sharpness?(清晰度推荐 60~120), min_brightness?(防黑屏推荐 15), max_brightness?(防过曝推荐 245), dedup_phash_distance?(近重复去重推荐 4~6)}（至少填一项）
 2. "box_clean"（检测框规则清洗）：配置字段 box_clean_config: {min_box_width:0, min_box_height:0, min_area_ratio:0, max_area_ratio:1, edge_margin_px:0, keep_labels:[], drop_labels:[], rename_map:{}, nms_iou_threshold:null(如 0.5), pass_when_empty:false, save_boxes:true}
@@ -103,6 +103,8 @@ WORKFLOW_SYSTEM_PROMPT = '''你是图像数据管理平台的工作流架构师�
 12. "caption"（大模型图像描述，需 kind="caption" 模型）：prompt:""
 13. "attributes"（目标属性分析，需 protocol="openai_chat" 或 "jev_decide" 模型）：可选 attribute_prompt:"", prompt:"", attribute_templates:[...]
    - 【重要】：若对特定类别切图（如 person、car 等）进行属性分析，且当前项目的默认 object_attributes 不匹配该类别时，必须为该节点配置 `attribute_templates`（优先原样复用下方【租户已保存的目标属性模板列表】中 target_label 匹配的项；若租户尚无该类别模板，则内联构造：`[{"id": "tpl_person", "name": "人员属性", "config": {"target_label": ["person"], "fields": [{"key": "gender", "name": "性别", "options": ["男", "女"], "instruction": "判断人员可见性别"}, {"key": "upper_color", "name": "上衣颜色", "options": [], "instruction": "判断上衣主色"}]}}]`，注意 field.key 必须满足正则 `^[a-z][a-z0-9_]{0,49}$`）。
+
+14. "classify"（仅用于图片分类项目，需 kind="caption"、protocol="openai_chat" 模型）：可选 labels:[]（留空使用项目类别）、prompt:""、overwrite_classification:false。分类写入待审核标注；下游 "branch" 可设置 classification_labels:[] 匹配图片类别。
 
 【输出 JSON 格式要求】
 {
@@ -171,7 +173,7 @@ def _sanitize_generated_workflow(raw: dict, valid_model_ids: set[str]) -> dict:
     allowed_step_keys = {
         'node_key', 'title', 'operation', 'model_id', 'prompt', 'attribute_prompt',
         'attribute_templates', 'labels', 'confidence', 'expansion', 'min_crop_long_edge',
-        'save_input_boxes', 'auto_approve_confidence', 'branch_config', 'img_filter_config',
+        'save_input_boxes', 'overwrite_classification', 'auto_approve_confidence', 'branch_config', 'img_filter_config',
         'box_clean_config', 'img_transform_config', 'script_config',
     }
     cleaned_steps = []

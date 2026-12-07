@@ -16,7 +16,7 @@ from api.asset_routes import scoped_project
 from config.settings import settings
 from models import Annotation, Asset
 from services.annotation_scope import eligible_assets
-from services.annotations import register_detection_labels, save_annotation
+from services.annotations import register_detection_labels, save_annotation, validate_image_annotation
 from services.image_library import iter_id_conditions
 from services.object_attributes import UNKNOWN
 
@@ -114,7 +114,9 @@ async def read_annotation_records(file):
     return parse_annotation_records(await file.read(settings.MAX_UPLOAD_SIZE + 1))
 
 
-def annotation_image_kinds(entries):
+def annotation_image_kinds(entries, task_type=None):
+    if task_type == 'classification':
+        return {}
     kinds = defaultdict(set)
     for name, record in entries:
         if isinstance(record, (dict, list)):
@@ -183,16 +185,21 @@ async def import_annotations(db, project, file, actor_id, *, crop_from_boxes=Fal
         crop_from_boxes=crop_from_boxes)
 
 
-async def apply_annotations(db, project, entries, actor_id, *, commit=True, crop_from_boxes=False):
-    keys = Counter((name.lower(), isinstance(record, dict)) for name, record in entries if valid_text(name, 255))
+async def apply_annotations(db, project, entries, actor_id, *, commit=True, crop_from_boxes=False, asset_scope=()):
+    classification = project.task_type == 'classification'
+    if classification and crop_from_boxes:
+        raise HTTPException(422, '分类标注不能按检测框裁剪')
+    def match_key(name, is_crop):
+        return name.lower(), is_crop and not classification
+    keys = Counter(match_key(name, isinstance(record, dict)) for name, record in entries if valid_text(name, 255))
     matches = defaultdict(list)
     project_id = project.id
     name_column = type_coerce(func.lower(Asset.original_name), String)
     for condition in iter_id_conditions(db, name_column, {name for name, _ in keys}):
         assets = await db.scalars(select(Asset).where(Asset.project_id == project_id, eligible_assets(project),
-            condition).order_by(Asset.id).with_for_update())
+            condition, *asset_scope).order_by(Asset.id).with_for_update())
         for asset in assets:
-            matches[asset.original_name.lower(), asset.source_type == 'model_crop'].append(asset)
+            matches[match_key(asset.original_name, asset.source_type == 'model_crop')].append(asset)
     project = await scoped_project(db, project_id, project.tenant_id, for_update=True)
     existing = {}
     ids = [assets[0].id for key, assets in matches.items() if keys[key] == len(assets) == 1]
@@ -206,10 +213,12 @@ async def apply_annotations(db, project, entries, actor_id, *, commit=True, crop
     for name, record in entries:
         item = {'filename': name if valid_text(name, 255) else '无效文件名'}
         items.append(item)
-        key = name.lower(), isinstance(record, dict)
+        key = match_key(name, isinstance(record, dict))
         assets = matches.get(key, [])
         if not valid_text(name, 255) or name in ('', '.', '..') or not isinstance(record, (dict, list)):
             item.update(status='invalid', message='需要图片文件名和对应的标注列表或对象')
+        elif classification and not isinstance(record, dict):
+            item.update(status='invalid', message='分类标注须为包含 label 类别数组的对象')
         elif keys[key] > 1 or len(assets) > 1:
             item.update(status='conflict', message='JSON 或项目中有同名图片，无法唯一匹配')
         elif not assets:
@@ -219,8 +228,10 @@ async def apply_annotations(db, project, entries, actor_id, *, commit=True, crop
             item['asset_id'] = asset.id
             try:
                 data, labels = parse_annotation(record, asset)
-            except ValueError as exc:
-                item.update(status='invalid', message=str(exc))
+                if classification:
+                    validate_image_annotation(project, data)
+            except (ValueError, HTTPException) as exc:
+                item.update(status='invalid', message=str(exc.detail if isinstance(exc, HTTPException) else exc))
                 continue
             data['import_source'] = {'source': 'json_labels'}
             previous = existing.get(asset.id)
@@ -230,7 +241,8 @@ async def apply_annotations(db, project, entries, actor_id, *, commit=True, crop
             try:
                 async with db.begin_nested():
                     if previous is None:
-                        await register_detection_labels(db, project, [{'label': label} for label in labels])
+                        if not classification:
+                            await register_detection_labels(db, project, [{'label': label} for label in labels])
                         await save_annotation(db, asset, data, 0, actor_id or 0, source='import_json',
                             workflow_attribute_schema=data.get('attribute_schema'))
                     created_crops = await create_json_crops(db, project, asset, data.get('boxes', []), actor_id) if crop_from_boxes else []

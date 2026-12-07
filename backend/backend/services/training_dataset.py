@@ -14,6 +14,31 @@ def _inside(root,value):
     return path
 
 
+def prepare_classification(source, destination, selected_labels=None):
+    root = Path(source)
+    output = Path(destination)
+    classes = json.loads((root/'classes.json').read_text(encoding='utf-8'))
+    selected = set(classes.values() if selected_labels is None else selected_labels)
+    if len(selected) < 2 or selected - set(classes.values()):
+        raise ValueError('请从分类冻结包中选择至少两个类别')
+    mapping = {key: label for key, label in classes.items() if label in selected}
+    for split in ('train', 'val', 'test'):
+        if split == 'test' and not (root/split).is_dir():
+            continue
+        for key in mapping:
+            if len(key) < 3 or not key.isascii() or not key.isdecimal():
+                raise ValueError('分类冻结包的目录编号无效')
+            folder = _inside(root, Path(split)/key)
+            images = [image for image in folder.iterdir() if image.is_file() and image.suffix.lower() in IMAGE_SUFFIXES]
+            if not images:
+                raise ValueError(f'{split} 缺少类别「{mapping[key]}」的图片')
+            target = output/split/key
+            target.mkdir(parents=True)
+            for image in images:
+                (target/image.name).symlink_to(_inside(root, image.relative_to(root.resolve())))
+    return str(output), mapping
+
+
 def _description(source):
     import yaml
     path=Path(source)

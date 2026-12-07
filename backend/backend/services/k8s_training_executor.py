@@ -122,7 +122,7 @@ def validate_config(config, run_id):
     name_for(run_id)
     if not config.get('snapshot_id'): dataset_relative(config['dataset_path'], config['kind'])
     elif config.get('dataset_path'): raise ValueError('冻结数据不能同时使用服务器数据路径')
-    model_relative(config['model_path'])
+    if config.get('image_model')!=config['model_path']:model_relative(config['model_path'])
     training_relative(config['output_root'])
     if not re.match(r'^[A-Za-z0-9_.-]+$', config['output_subdir']) or config['output_subdir'] in ('.', '..'):
         raise ValueError('产物子目录非法')
@@ -132,7 +132,7 @@ def validate_config(config, run_id):
         raise ValueError('节点列表非法')
     if isinstance(count, bool) or not isinstance(count, int) or count < 1 or count > 16:
         raise ValueError('每节点 GPU 数量非法')
-    if config['kind'] not in ('rfdetr_medium', 'rfdetr_2xlarge', 'yolo26', 'swift_sft', 'wemm'):
+    if config['kind'] not in ('rfdetr_medium', 'rfdetr_large', 'rfdetr_2xlarge', 'yolo26', 'swift_sft', 'wemm'):
         raise ValueError('不支持此训练类型')
 
 
@@ -143,7 +143,7 @@ def shared_snapshot_paths(config, sha):
     paths = {'dataset': entry + '/dataset'}
     kind = config['kind']
     if kind not in ('wemm', 'swift_sft'):
-        kind = 'rfdetr' if kind in ('rfdetr_medium', 'rfdetr_2xlarge') else kind
+        kind = 'rfdetr' if kind.startswith('rfdetr_') else kind
         labels = config.get('selected_labels')
         selection = config_hash({'kind': kind, 'labels': sorted(set(labels)) if labels is not None else None})
         paths['prepared-dataset'] = entry + '/prepared-' + selection
@@ -264,6 +264,7 @@ def precheck(payload):
     add('PVC', pvc.get('status', {}).get('phase') == 'Bound' and 'ReadWriteMany' in pvc.get('status', {}).get('accessModes', []) and 'ReadWriteMany' in pv.get('spec', {}).get('accessModes', []) and nfs.get('server') == SERVER and nfs.get('path') == EXPORT, '必须绑定指定 NFS PV，且支持 ReadWriteMany')
     root = mount_root()
     for field in (('model_path',) if config.get('snapshot_id') else ('dataset_path', 'model_path')):
+        if field=='model_path' and config.get('image_model')==config[field]:continue
         if field=='model_path' and payload.get('pending_base') and config['kind'] in ('swift_sft','wemm'):continue
         path = safe_path(root, dataset_relative(config[field], config['kind']) if field == 'dataset_path' else model_relative(config[field]))
         add(field, os.path.exists(path), '数据或模型路径必须存在')

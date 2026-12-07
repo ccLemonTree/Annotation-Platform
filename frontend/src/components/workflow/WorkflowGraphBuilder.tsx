@@ -15,6 +15,7 @@ import { createDefaultStep, normalizeGraph } from './workflowGraph';
 
 export default function WorkflowGraphBuilder({
   projectId,
+  classificationLabels,
   workflowName,
   steps,
   edges,
@@ -31,6 +32,7 @@ export default function WorkflowGraphBuilder({
   onChangeGraph,
 }: {
   projectId?: string;
+  classificationLabels?: string[];
   workflowName: string;
   steps: WorkflowStep[];
   edges: WorkflowEdge[];
@@ -53,7 +55,7 @@ export default function WorkflowGraphBuilder({
   const selectedStep = selectedIndex >= 0 ? steps[selectedIndex] : undefined;
 
   const handleInsert = (target: InsertTarget, operation: WorkflowOperation) => {
-    const newStep = createDefaultStep(operation, steps, models);
+    const newStep = createDefaultStep(operation, steps, models, classificationLabels);
     const nextSteps = [...steps, newStep];
     let nextEdges = [...edges];
 
@@ -189,6 +191,7 @@ export default function WorkflowGraphBuilder({
         edges={edges}
         models={models}
         projectId={projectId}
+        classificationLabels={classificationLabels}
         attributeDefault={attributeDefault}
         qualityDefault={qualityDefault}
         attributes={attributes}

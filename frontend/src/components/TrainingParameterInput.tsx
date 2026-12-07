@@ -3,7 +3,7 @@ import type { ParameterField } from '../api/training';
 
 export const parameterLabels: Record<string, string> = {
   size: '模型尺寸', optimizer: '优化器', imgsz: '训练图像尺寸（像素）', workers: '数据加载进程数', amp: '混合精度', eval_period: '验证间隔（轮）',
-  epochs: '训练轮数', batch: '总批次大小', patience: '早停耐心轮数', save_period: '保存间隔（轮）', device: '容器内GPU编号', seed: '随机种子',
+  epochs: '训练轮数', batch: '总批次大小', patience: '早停耐心轮数', save_period: '保存间隔（轮）', device: '容器内GPU编号', seed: '随机种子', pretrained: '使用预训练权重',
   batch_size: '每卡批次大小', grad_accum_steps: '梯度累计步数', lr: '学习率', devices: '训练设备数',
   task_type: '任务类型', loss_type: '损失函数', tuner_type: '微调方式', lora_rank: 'LoRA秩', lora_alpha: 'LoRA缩放',
   torch_dtype: '计算精度', num_train_epochs: '训练轮数', per_device_train_batch_size: '每卡批次大小', gradient_accumulation_steps: '梯度累计步数',

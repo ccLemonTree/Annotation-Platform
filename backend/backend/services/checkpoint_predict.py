@@ -38,7 +38,7 @@ def predict_batch(root='/job'):
         from rfdetr import RFDETR
         model=RFDETR.from_checkpoint(weight,device=device,
             accept_platform_model_license=config['accept_platform_model_license']) if config['kind']=='rfdetr_2xlarge' else RFDETR.from_checkpoint(weight,device=device)
-        expected={'rfdetr_medium':'RFDETRMedium','rfdetr_2xlarge':'RFDETR2XLarge'}[config['kind']]
+        expected={'rfdetr_medium':'RFDETRMedium','rfdetr_large':'RFDETRLarge','rfdetr_2xlarge':'RFDETR2XLarge'}[config['kind']]
         # RF-DETR checkpoints may retain a padded detection head; never resize trained weights.
         if type(model).__name__!=expected or model.model_config.num_classes<len(names):raise ValueError('RF-DETR型号或训练类别数不匹配')
     if sha(weight)!=config['weight_sha256']:raise ValueError('加载期间权重发生变化')

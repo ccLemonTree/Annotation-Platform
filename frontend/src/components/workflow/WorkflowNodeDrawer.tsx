@@ -84,6 +84,7 @@ export default function WorkflowNodeDrawer({
   edges,
   models,
   projectId,
+  classificationLabels,
   attributeDefault,
   qualityDefault,
   attributes,
@@ -103,6 +104,7 @@ export default function WorkflowNodeDrawer({
   edges: WorkflowEdge[];
   models: ModelService[];
   projectId?: string;
+  classificationLabels?: string[];
   attributeDefault?: string;
   qualityDefault?: string;
   attributes?: AttributeSchema;
@@ -150,13 +152,14 @@ export default function WorkflowNodeDrawer({
   const isDetection = op === 'crop' || op === 'detect' || op === 'preannotate';
   const isReview = op === 'ai_review';
   const isQuality = op === 'quality';
+  const isClassification = op === 'classify';
   const requiresPrompt = op === 'filter' || isQuality;
 
   const modelCandidates = models.filter(
     m =>
       m.enabled !== false &&
       m.kind === (isDetection ? 'detection' : 'caption') &&
-      (requiresPrompt || isReview
+      (requiresPrompt || isReview || isClassification
         ? m.protocol === 'openai_chat'
         : op === 'attributes'
           ? ['openai_chat', 'jev_decide'].includes(m.protocol)
@@ -169,8 +172,8 @@ export default function WorkflowNodeDrawer({
   const jev = currentModel?.protocol === 'jev_decide';
   const hasPrompt =
     isModelOp &&
-    (requiresPrompt || op === 'caption' || currentModel?.protocol === 'openai_chat' || currentModel?.endpoint === '/detect/grounding');
-  const promptTitle = isReview
+    (requiresPrompt || isClassification || op === 'caption' || currentModel?.protocol === 'openai_chat' || currentModel?.endpoint === '/detect/grounding');
+  const promptTitle = isClassification ? '分类提示词' : isReview
     ? '补充审核要求'
     : isQuality
       ? '图片质量要求'
@@ -207,7 +210,7 @@ export default function WorkflowNodeDrawer({
     : ['__input__::default'];
 
   const changeOperation = (nextOp: WorkflowOperation) => {
-    const fresh = createDefaultStep(nextOp, allSteps, models);
+    const fresh = createDefaultStep(nextOp, allSteps, models, classificationLabels);
     onUpdateStep({ ...fresh, node_key: nodeKey });
   };
 
@@ -343,6 +346,18 @@ export default function WorkflowNodeDrawer({
                 }))}
               />
             </div>
+
+            {isClassification&&<>
+              {projectId&&!classificationLabels?.length&&<Alert type="warning" title="请在图片分类项目中先配置分类类别"/>}
+              <Select mode={classificationLabels?'multiple':'tags'} aria-label="分类类别" style={{width:'100%'}}
+                disabled={disabled} placeholder="选择分类类别，留空使用项目全部类别"
+                options={classificationLabels?.map(label=>({value:label,label}))}
+                value={step.labels||[]} onChange={labels=>onUpdateStep({...step,labels})}/>
+              <Checkbox disabled={disabled} checked={step.overwrite_classification}
+                onChange={event=>onUpdateStep({...step,overwrite_classification:event.target.checked})}>
+                覆盖已有标注并重新审核
+              </Checkbox>
+            </>}
 
             {(isDetection || isReview) && (
               <div>
@@ -568,7 +583,9 @@ export default function WorkflowNodeDrawer({
                   value={step.prompt || ''}
                   onChange={val => onUpdateStep({ ...step, prompt: val })}
                   help={
-                    isQuality
+                    isClassification
+                      ? '可补充各类别的判定标准。系统会附上类别列表和分类输出格式。'
+                      : isQuality
                       ? '填写合格条件，例如主体完整、清晰，无严重遮挡。'
                       : op === 'filter'
                         ? '填写命中保留条件，例如只保留人物正在吸烟的画面。'
@@ -649,6 +666,10 @@ export default function WorkflowNodeDrawer({
                       ]}
                     />
                   </Space>
+                  {(!projectId||classificationLabels)&&<Select mode={classificationLabels?'multiple':'tags'}
+                    aria-label="匹配图片分类" placeholder="匹配任一图片分类" style={{width:'100%'}}
+                    disabled={disabled} options={classificationLabels?.map(label=>({value:label,label}))}
+                    value={b.classification_labels||[]} onChange={classification_labels=>updateBranchCase(idx,{classification_labels})}/>}
                   <div>
                     <Typography.Text type="secondary" style={{ fontSize: 12 }}>裁剪图来源类别（逗号分隔，如 person, 人）</Typography.Text>
                     <Input
@@ -730,7 +751,8 @@ export default function WorkflowNodeDrawer({
                   ...step,
                   branch_config: {
                     first_match: step.branch_config?.first_match ?? true,
-                    branches: [...list, { key: `branch_${n}`, name: `分支 ${n}`, match_mode: 'all', crop_labels: ['object'] }],
+                    branches: [...list, { key: `branch_${n}`, name: `分支 ${n}`, match_mode: 'all',
+                      ...(classificationLabels?{classification_labels:classificationLabels.slice(0,1)}:{crop_labels:['object']}) }],
                   },
                 });
               }}

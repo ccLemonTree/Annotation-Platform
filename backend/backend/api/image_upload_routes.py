@@ -29,7 +29,8 @@ class UploadCreate(BaseModel):
     project_id:UUID|None=None
     image_kind:Literal['originals','crops']='originals'
     min_long_edge:int|None=Field(default=None,ge=0,le=32768,strict=True)
-    annotation_format:Literal['yolo']|None=None
+    annotation_format:Literal['yolo','classification']|None=None
+    classification_label:str|None=Field(default=None,min_length=1,max_length=255)
     trust_annotations:bool=False
     batch_id:UUID|None=None
     file_key:str|None=Field(default=None,pattern=r'^[0-9a-f]{64}$')
@@ -69,15 +70,28 @@ async def config(user:User=Depends(get_current_user)):
 
 @router.post('')
 async def create(request:UploadCreate,db:AsyncSession=Depends(get_db_session),user:User=Depends(get_current_user)):
+    project=None
     if request.project_id is not None:
-        await scoped_project(db,request.project_id,user.tenant_id)
+        project=await scoped_project(db,request.project_id,user.tenant_id)
     elif request.image_kind=='crops':
         raise HTTPException(422,'上传裁剪图需要指定项目')
-    if request.trust_annotations and (not request.annotation_format or user.role!='admin'):
+    image=request.filename.lower().endswith(uploads.IMAGES)
+    if request.classification_label is not None and (request.annotation_format!='classification' or not image):
+        raise HTTPException(422,'文件夹类别仅适用于直接上传的分类图片')
+    if request.annotation_format=='classification':
+        if not project or project.task_type!='classification':
+            raise HTTPException(422,'请选择图片分类项目')
+        if user.role!='admin':
+            raise HTTPException(403,'导入分类标注需要管理员权限')
+        if image:
+            if request.classification_label is None:
+                raise HTTPException(422,'请用「选择文件夹」上传分类图片，或选择 ZIP/TAR 压缩包')
+            uploads.validate_folder_label(project,request.classification_label)
+    if request.trust_annotations and (request.annotation_format!='yolo' or user.role!='admin'):
         raise HTTPException(403,'直接信任导入标注需要管理员明确确认YOLO导入')
-    if request.annotation_format and not request.filename.lower().endswith(uploads.ARCHIVES):
-        raise HTTPException(422,'YOLO标注导入请选择ZIP或TAR压缩包')
-    maximum=settings.MAX_UPLOAD_SIZE if request.filename.lower().endswith(uploads.IMAGES) else settings.MAX_IMAGE_ARCHIVE_UPLOAD_SIZE
+    if request.annotation_format=='yolo' and image:
+        raise HTTPException(422,'同时导入标注请选择ZIP或TAR压缩包')
+    maximum=settings.MAX_UPLOAD_SIZE if image else settings.MAX_IMAGE_ARCHIVE_UPLOAD_SIZE
     if request.size>maximum:raise HTTPException(413,'文件超过上传大小限制')
     if len(request.chunk_hashes)!=math.ceil(request.size/uploads.CHUNK_SIZE):raise HTTPException(422,'分片数量与文件大小不一致')
     entry=None
@@ -92,7 +106,7 @@ async def create(request:UploadCreate,db:AsyncSession=Depends(get_db_session),us
     policy,_=await get_config(db,user.tenant_id,group.id)
     minimum=request.min_long_edge if request.min_long_edge is not None else (0 if request.image_kind=='crops' else policy.min_long_edge)
     key,legacy_key=uploads.resume_keys(request.filename,request.size,request.chunk_hashes,group.id,minimum,
-        request.annotation_format,request.trust_annotations,request.project_id,request.image_kind)
+        request.annotation_format,request.trust_annotations,request.project_id,request.image_kind,request.classification_label)
     owner=select(ImageUpload).where(ImageUpload.tenant_id==user.tenant_id,ImageUpload.user_id==user.id)
     query=owner.where(ImageUpload.project_id==request.project_id,ImageUpload.resume_key==key).order_by(ImageUpload.created_at.desc()).limit(1)
     job=await db.scalar(query)
@@ -122,7 +136,8 @@ async def create(request:UploadCreate,db:AsyncSession=Depends(get_db_session),us
             async with db.begin_nested():
                 job=ImageUpload(tenant_id=user.tenant_id,user_id=user.id,collection_id=group.id,project_id=request.project_id,
                     filename=request.filename,size=request.size,chunk_hashes=request.chunk_hashes,resume_key=key,min_long_edge=minimum,
-                    annotation_format=request.annotation_format,trust_annotations=request.trust_annotations,image_kind=request.image_kind)
+                    annotation_format=request.annotation_format,trust_annotations=request.trust_annotations,image_kind=request.image_kind,
+                    classification_label=request.classification_label)
                 db.add(job);await db.flush()
         except IntegrityError:
             job=await db.scalar(query)
@@ -156,7 +171,7 @@ class UploadBatchCreate(BaseModel):
     collection_name:str=Field(min_length=1,max_length=200)
     image_kind:Literal['originals','crops']='originals'
     min_long_edge:int|None=Field(default=None,ge=0,le=32768,strict=True)
-    annotation_format:Literal['yolo']|None=None
+    annotation_format:Literal['yolo','classification']|None=None
     trust_annotations:bool=False
     file_keys:list[str]=Field(min_length=1,max_length=200000)
 

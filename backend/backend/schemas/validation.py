@@ -1,14 +1,14 @@
 from typing import Literal
 from uuid import UUID
 from pydantic import BaseModel, ConfigDict, Field, model_validator, field_validator
-from schemas.training_run import absolute_path, DETECTION_IMAGE, LIGHTLY_IMAGE, SWIFT_IMAGE
+from schemas.training_run import absolute_path, DETECTION_IMAGE, LIGHTLY_IMAGE, SWIFT_IMAGE, UNIFIED_TRAINING_IMAGE
 
 
 class CheckpointInput(BaseModel):
     model_config = ConfigDict(extra='forbid', str_strip_whitespace=True)
     server_id: str = Field(default='default', max_length=36)
     training_run_id: UUID | None = None
-    kind: Literal['yolo26', 'rfdetr_medium', 'rfdetr_2xlarge', 'dinov3_vits16_ltdetr', 'caption', 'embedding']
+    kind: Literal['yolo26', 'rfdetr_medium', 'rfdetr_large', 'rfdetr_2xlarge', 'dinov3_vits16_ltdetr', 'caption', 'embedding']
     weight_path: str = Field(min_length=2, max_length=500)
     image: str = Field(default='', max_length=500, pattern=r'^[A-Za-z0-9][A-Za-z0-9./_:@-]*$|^$')
     device: str = Field(default='cpu', pattern=r'^(cpu|GPU-[A-Za-z0-9-]{1,80})$')
@@ -27,7 +27,7 @@ class CheckpointInput(BaseModel):
     @model_validator(mode='after')
     def valid_checkpoint(self):
         multimodal=self.kind in ('caption','embedding')
-        self.image=self.image or (SWIFT_IMAGE if multimodal else LIGHTLY_IMAGE if self.kind=='dinov3_vits16_ltdetr' else DETECTION_IMAGE)
+        self.image=self.image or (SWIFT_IMAGE if multimodal else LIGHTLY_IMAGE if self.kind=='dinov3_vits16_ltdetr' else UNIFIED_TRAINING_IMAGE if self.kind=='rfdetr_large' else DETECTION_IMAGE)
         if not multimodal and (not self.weight_path.lower().endswith(('.pt','.pth','.ckpt')) or self.base_model_path or self.model_type):
             raise ValueError('检测任务需要检测权重文件，不支持基础模型目录参数')
         if self.base_model_path:

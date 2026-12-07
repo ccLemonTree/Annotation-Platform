@@ -17,6 +17,17 @@ from services.model_inference import supports_prompt
 from services.object_attributes import validate_choice_schema
 
 
+def classification_options(project, step, protocol):
+    if project.task_type != 'classification' or protocol != 'openai_chat':
+        raise HTTPException(400, '大模型图片分类需要图片分类项目和视觉对话模型')
+    schema = project.label_schema or {}
+    allowed = schema.get('labels') or []
+    labels = step.labels or allowed
+    if not labels or set(labels) - set(allowed):
+        raise HTTPException(400, '请先在项目中配置类别，分类节点只能选择项目已有类别')
+    return {'labels': labels, 'classification_mode': schema.get('classification_mode', 'single')}
+
+
 def batch_jobs(job):
     root = job.options.get('batch_root')
     if not root:
@@ -188,6 +199,8 @@ async def create(db, project, request, user_id):
                 )
         if step.operation == 'caption':
             job.options['save_description'] = project.task_type in ('caption', 'vector')
+        if step.operation == 'classify':
+            job.options.update(classification_options(project, step, protocol))
         if step.operation == 'quality':
             job.options['quality_scope'] = dict(
                 task_type=project.task_type,

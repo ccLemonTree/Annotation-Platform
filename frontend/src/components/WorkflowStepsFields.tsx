@@ -7,7 +7,7 @@ import PromptEditor from './PromptEditor';
 
 export const operations: Record<WorkflowOperation,string> = {
   crop:'检测切图', detect:'目标检测筛选', preannotate:'目标检测预标注', ai_review:'AI 审核', filter:'大模型筛选', quality:'大模型图片质量分析', caption:'大模型描述', attributes:'目标属性分析',
-  branch:'条件分流', img_filter:'图像基础规则过滤', box_clean:'检测框规则清洗', img_transform:'图像变换与脱敏', script:'Python 脚本处理',
+  classify:'大模型图片分类', branch:'条件分流', img_filter:'图像基础规则过滤', box_clean:'检测框规则清洗', img_transform:'图像变换与脱敏', script:'Python 脚本处理',
 };
 export type DraftStep=Omit<WorkflowStep,'labels'|'auto_approve_confidence'>&{labels?:string;auto_approve_confidence?:number|null};
 export const serializeSteps=(steps:DraftStep[])=>steps.map(step=>({...step,confidence:step.confidence??undefined,expansion:step.expansion??undefined,
@@ -59,17 +59,18 @@ export default function WorkflowStepsFields({form,models,attributeDefault,qualit
         const detection=operation==='crop'||operation==='detect'||operation==='preannotate';
         const review=operation==='ai_review';
         const quality=operation==='quality';
+        const classify=operation==='classify';
         const requiresPrompt=operation==='filter'||quality;
         const options=models.filter(model=>model.enabled!==false&&model.kind===(detection?'detection':'caption')&&
-          (requiresPrompt||review?model.protocol==='openai_chat':operation==='attributes'?
+          (requiresPrompt||review||classify?model.protocol==='openai_chat':operation==='attributes'?
             ['openai_chat','jev_decide'].includes(model.protocol):model.protocol!=='jev_decide'));
         const model=options.find(row=>row.id===steps?.[index]?.model_id);
         const selectedTemplates=steps?.[index]?.attribute_templates;
         const categoryMode=selectedTemplates!=null;
         const availableTemplates=new Map([...defaults,...(selectedTemplates||[])].map(template=>[template.id,template]));
         const jev=model?.protocol==='jev_decide';
-        const hasPrompt=requiresPrompt||operation==='caption'||model?.protocol==='openai_chat'||model?.endpoint==='/detect/grounding';
-        const promptTitle=review?'补充审核要求':quality?'图片质量要求':operation==='filter'?'筛选提示词':operation==='caption'?'描述提示词':operation==='attributes'?'属性补充提示词':'检测提示词';
+        const hasPrompt=requiresPrompt||classify||operation==='caption'||model?.protocol==='openai_chat'||model?.endpoint==='/detect/grounding';
+        const promptTitle=classify?'分类提示词':review?'补充审核要求':quality?'图片质量要求':operation==='filter'?'筛选提示词':operation==='caption'?'描述提示词':operation==='attributes'?'属性补充提示词':'检测提示词';
         return <Card key={field.key} title={`第 ${index+1} 步`} size="small" extra={<Space wrap>
           <Button size="small" disabled={!index} onClick={()=>move(index,index-1)}>上移</Button>
           <Button size="small" disabled={index===fields.length-1} onClick={()=>move(index,index+1)}>下移</Button>
@@ -87,6 +88,10 @@ export default function WorkflowStepsFields({form,models,attributeDefault,qualit
               }}
               options={options.map(row=>({value:row.id,label:row.name+(isModelOffline(row)?' · 离线':''),disabled:isModelOffline(row)}))}/></Form.Item>
             {(detection||review)&&<Form.Item name={[field.name,'labels']} label={review?'审核类别':'检测类别'}><Input placeholder={review?'留空检查全部项目类别':model?.labels?.length?`默认 ${model.labels.join('、')}`:'留空使用模型默认类别'}/></Form.Item>}
+            {classify&&<>
+              <Form.Item name={[field.name,'labels']} label="分类类别"><Input placeholder="逗号分隔，留空使用项目全部类别"/></Form.Item>
+              <Form.Item name={[field.name,'overwrite_classification']} valuePropName="checked"><Checkbox>覆盖已有标注并重新审核</Checkbox></Form.Item>
+            </>}
             {detection&&<>
               <Form.Item name={[field.name,'confidence']} label="置信度"><InputNumber min={0} max={1} step={.05} placeholder={String(DEFAULT_DETECTION_CONFIDENCE)}/></Form.Item></>}
             {review&&<Form.Item name={[field.name,'auto_approve_confidence']} label="模型框自动通过置信度"><InputNumber min={0} max={1} step={.05} placeholder="0.9"/></Form.Item>}
@@ -148,7 +153,8 @@ export default function WorkflowStepsFields({form,models,attributeDefault,qualit
               defaultValue={operation==='caption'?model?.chat_prompts?.caption:undefined}
               referencePrompt={quality?qualityDefault:review?model?.chat_prompts?.review:operation==='attributes'?steps?.[index]?.attribute_prompt||attributeDefault:detection?model?.labels?.join('；'):undefined}
               referenceLabel={quality?'系统质量判断提示词':review?'模型默认审核提示词':operation==='attributes'?'本步骤属性核心提示词':detection?'模型默认检测类别':undefined}
-              help={quality?'填写合格条件，例如主体完整、清晰，无严重遮挡或裁断。模型会输出是否合格和可见依据。':
+              help={classify?'可补充各类别的判定标准。系统会附上类别列表和分类输出格式。':
+                quality?'填写合格条件，例如主体完整、清晰，无严重遮挡或裁断。模型会输出是否合格和可见依据。':
                 operation==='filter'?'填写本次命中条件，例如只保留能清楚看见人物正在吸烟的图片。系统会追加结构化判断约束。':
                 review||operation==='attributes'?'输入的补充要求会追加到核心提示词之后。':
                 detection?'留空时按本步骤的检测类别执行，未指定类别时使用模型默认类别。':'留空使用所选模型的默认描述提示词。'}/>

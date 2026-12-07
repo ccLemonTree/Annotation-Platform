@@ -23,7 +23,7 @@ from services.annotations import IMAGE_FIELDS, save_annotation, record_event, re
 from services.image_library import iter_id_conditions
 from models.automation import AutomationItem
 from services.automation_review import audit_image, auto_pass
-from services.image_semantics import model_snapshot, validate_snapshots, caption, embedding, PREPROCESSING
+from services.image_semantics import model_snapshot, validate_snapshots, caption, classify_image, embedding, PREPROCESSING
 from services.annotation_scope import crops_only,eligible_assets,require_annotation_asset
 from services.model_inference import infer,supports_prompt
 from services.milvus import Milvus, space_key
@@ -789,6 +789,23 @@ async def finish(sessions,work,result,error):
             elif work['operation'] in ('preannotate','ai_review'):
                 if project.task_type=='detection':
                     result=await finish_detection_annotation(db,work,project,asset,result)
+            elif work['operation']=='classify':
+                require_annotation_asset(project,asset)
+                current_schema=project.label_schema or {}
+                options=work['options']
+                if (project.task_type != 'classification' or
+                        current_schema.get('classification_mode','single') != options['classification_mode'] or
+                        set(options['labels']) - set(current_schema.get('labels') or [])):
+                    raise HTTPException(409,'项目分类设置已变化，请新建工作流')
+                previous=await db.scalar(select(Annotation).where(Annotation.asset_id==asset.id,Annotation.is_latest.is_(True)))
+                if review_state(previous)!=work['review_state'] or (previous.version if previous else 0)!=work['base_version']:
+                    raise HTTPException(409,'图片标注或审核已变化，请重试分类')
+                if not result.get('kept_existing'):
+                    data={key:value for key,value in (previous.annotation_data if previous else {}).items()
+                        if key in (IMAGE_FIELDS | {'import_source'}) and key!='skipped'}
+                    data['labels']=result['labels']
+                    annotation=await save_annotation(db,asset,data,work['base_version'],work['user_id'],source='auto')
+                    result['annotation_id']=str(annotation.id)
             elif work['operation'] in ('caption','attributes') and project.task_type in ('caption','vector') and not result.get('attribute_skipped') and (not work['options'].get('workflow_id') or
                     write_image and (not crops_only(project) or asset.source_type=='model_crop')):
                 previous=await db.scalar(select(Annotation).where(Annotation.asset_id==asset.id,Annotation.is_latest.is_(True)))
@@ -1020,7 +1037,7 @@ async def process_one(sessions,client):
             content_hash=item.content_hash,base_version=item.base_version,user_id=job.user_id)
         work['review_state']=(item.result or {}).get('review_state',{})
         if (job.options.get('save_attributes') or job.options.get('save_description')
-                or job.operation in ('preannotate','ai_review','branch','box_clean','img_transform','script')):
+                or job.operation in ('preannotate','ai_review','classify','branch','box_clean','img_transform','script')):
             previous=await db.scalar(select(Annotation).where(Annotation.asset_id==item.asset_id,Annotation.is_latest.is_(True)))
             retry_annotation_id=(item.result or {}).get('attribute_retry_annotation_id')
             if retry_annotation_id and (not previous or str(previous.id)!=retry_annotation_id
@@ -1030,7 +1047,7 @@ async def process_one(sessions,client):
                 await db.commit()
                 return True
             work.update(base_version=previous.version if previous else 0,review_state=review_state(previous))
-            if job.operation in ('preannotate','ai_review','branch','box_clean','img_transform','script'):
+            if job.operation in ('preannotate','ai_review','classify','branch','box_clean','img_transform','script'):
                 work['annotation_data']=deepcopy(previous.annotation_data) if previous else {}
                 work['annotation_source']=((previous.review_by_kind or {}).get('detection_source') or previous.annotation_source) if previous else None
                 if previous and job.operation in ('preannotate','ai_review','box_clean','script'):
@@ -1065,6 +1082,10 @@ async def process_one(sessions,client):
                     project=await db.get(Project,work['project_id'])
                     require_annotation_asset(project,asset)
                     labels=(project.label_schema or {}).get('labels') or []
+                if work['operation']=='classify':
+                    require_annotation_asset(await db.get(Project,work['project_id']),asset)
+                    if work['base_version'] and not options.get('overwrite_classification'):
+                        result=dict(labels=work['annotation_data'].get('labels',[]),kept_existing=True,reason='保留已有标注')
                 if options.get('attribute_templates'):
                     label,attribute_template_id,schema=crop_attribute_template(asset,options['attribute_templates'])
                     if schema is None:
@@ -1108,7 +1129,8 @@ async def process_one(sessions,client):
                 desc = ann_data.get('description') or ''
                 if work['operation'] == 'branch':
                     result = builtins.execute_branch(width=width, height=height, crop_label=asset_meta['crop_label'],
-                                                     boxes=boxes, attributes=attrs, config=options['branch_config'])
+                                                     boxes=boxes, attributes=attrs, config=options['branch_config'],
+                                                     classification_labels=ann_data.get('labels') or [])
                 elif work['operation'] == 'img_filter':
                     result = await asyncio.to_thread(builtins.execute_img_filter, content, options['img_filter_config'], existing_phashes)
                 elif work['operation'] == 'box_clean':
@@ -1128,6 +1150,9 @@ async def process_one(sessions,client):
             config=ModelServiceConfig(**work['model']['config'])
             if work['operation']=='caption':
                 result={'description':await caption(config,content,options['prompt'],client)}
+            elif work['operation']=='classify':
+                labels=await classify_image(config,content,options['prompt'],options['labels'],options['classification_mode'],client)
+                result=dict(labels=labels,reason='分类：'+'、'.join(labels))
             elif work['operation'] in ('quality','filter'):
                 from services.image_quality import analyze as quality_analyze
                 result=await quality_analyze(config,content,options['prompt'],client)

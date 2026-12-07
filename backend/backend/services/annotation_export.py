@@ -5,6 +5,7 @@ import json
 import tempfile
 import zipfile
 import csv
+from collections import Counter, defaultdict
 from io import StringIO
 from types import SimpleNamespace
 from uuid import UUID
@@ -18,6 +19,7 @@ from services.image_library import iter_id_conditions
 from services.storage import get_storage
 from services.annotation_scope import eligible_assets
 from services.swift_export import ATTRIBUTE_SOURCES,dataset,sample_texts
+from services.dataset_splits import source_groups
 
 
 def _ann_status_for_image(review_status, review_by_kind):
@@ -28,6 +30,33 @@ def _compute_preview_token(payload) -> str:
     return hashlib.sha256(
         json.dumps(payload, separators=(',', ':'), ensure_ascii=False).encode()
     ).hexdigest()
+
+
+def classification_splits(rows):
+    per_image = {str(asset.id): ann.annotation_data['labels'][0] for asset, ann in rows}
+    training_counts = Counter(per_image.values())
+    if len(training_counts) < 2:
+        raise HTTPException(400, '分类训练至少需要两个有标注的类别')
+    groups, _, _ = source_groups(rows, ('parent_image_id',))
+    splits = dict.fromkeys(per_image, 'train')
+    candidates = defaultdict(list)
+    for group in sorted(groups, key=lambda keys: (len(keys), keys)):
+        counts = Counter(per_image[key] for key in group)
+        for label in counts:
+            candidates[label].append((group, counts))
+    targets = {label: max(1, round(count * .2)) for label, count in training_counts.items()}
+    for label in sorted(targets, key=lambda name: (len(candidates[name]), name)):
+        for group, counts in candidates[label]:
+            if targets[label] <= 0:
+                break
+            if splits[group[0]] == 'train' and all(training_counts[name] > count for name, count in counts.items()):
+                splits.update(dict.fromkeys(group, 'val'))
+                training_counts.subtract(counts)
+                for name, count in counts.items():
+                    targets[name] -= count
+        if targets[label] > 0 and all(splits[group[0]] == 'train' for group, _ in candidates[label]):
+            raise HTTPException(400, f'类别「{label}」无法划分独立训练和验证图片，请补充不同来源的样本')
+    return splits
 
 
 def exportable_match(hit,approved_only):
@@ -71,6 +100,9 @@ async def training_package(db,project,approved_only=True,dataset_format='portabl
     negatives={}
     negative_assets={}
     single=sample_source=='single_attribute'
+    classification=dataset_format=='classification'
+    if classification and (project.task_type!='classification' or (project.label_schema or {}).get('classification_mode','single')!='single'):
+        raise HTTPException(400,'YOLO 分类训练仅支持单选分类项目')
     if single and (dataset_format not in ('infonce','contrastive','online_contrastive','cosine_similarity') or project.task_type not in ('caption','vector') or single_attribute is None or explicit_negatives or automatic_negative_job_id):
         raise HTTPException(400,'单属性配对需要选择向量格式')
     if single:
@@ -97,7 +129,7 @@ async def training_package(db,project,approved_only=True,dataset_format='portabl
         scope=(*scope,Asset.id.in_(select(anchor).where(*negative_scope)))
     if dataset_format!='portable' and sample_source=='matches' and project.task_type!='vector':
         raise HTTPException(400,'检索匹配判定数据仅适用于向量项目')
-    lightweight_preview = preview and not with_negatives and attribute_filters is None and not single
+    lightweight_preview = preview and not classification and not with_negatives and attribute_filters is None and not single
     if attribute_filters is not None:
         from services.object_attributes import attribute_query
         rows=(await db.execute(attribute_query(project,**attribute_filters).where(Annotation.id.is_not(None),*scope))).all()
@@ -141,7 +173,14 @@ async def training_package(db,project,approved_only=True,dataset_format='portabl
                 rows.append((asset, ann))
     allowed=('approved',) if approved_only else ('approved','pending')
     rows=[(asset,ann) for asset,ann in rows if not ann.annotation_data.get('skipped') and ann.status_for('image') in allowed]
-    if dataset_format!='portable' and not single:
+    splits=None
+    if classification:
+        allowed_labels=(project.label_schema or {}).get('labels') or []
+        rows=[(asset,ann) for asset,ann in rows if ann.annotation_data.get('labels')]
+        if any(len(ann.annotation_data['labels'])!=1 or ann.annotation_data['labels'][0] not in allowed_labels for _,ann in rows):
+            raise HTTPException(400,'分类标注须恰好包含一个已配置类别，请先修正标注')
+        splits=await run_in_threadpool(classification_splits,rows)
+    elif dataset_format!='portable' and not single:
         rows=[(asset,ann) for asset,ann in rows if sample_texts(ann.annotation_data,dataset_format,sample_source)]
     include_queries=project.task_type=='vector' and attribute_filters is None and (dataset_format=='portable' or sample_source=='matches')
     if include_queries and preview:
@@ -187,6 +226,8 @@ async def training_package(db,project,approved_only=True,dataset_format='portabl
             str(automatic_negative_job_id) if automatic_negative_job_id else explicit_negatives,
             sorted(negatives.items()), single_attribute, pairs,
         ]
+        if classification:
+            token_payload.extend([splits, allowed_labels])
         token = await run_in_threadpool(_compute_preview_token, token_payload)
         if preview:return dict(preview_token=token,asset_count=len(assets),**(
             dict(sample_count=(len(pairs) if dataset_format=='infonce' else sum(1+len(candidates) for _,_,candidates in pairs)) if single else len(rows),
@@ -199,10 +240,10 @@ async def training_package(db,project,approved_only=True,dataset_format='portabl
         await db.commit()
     return await run_in_threadpool(lambda:asyncio.run(build_package(project,rows,assets,queries,approved_only,dataset_format,
         sample_source,instruction,attribute_filters,source,confirmed_negatives=negatives,automatic_negatives=automatic_negative_job_id is not None,
-        attribute_pairs=pairs,single_attribute=single_attribute if single else None,progress=progress)))
+        attribute_pairs=pairs,single_attribute=single_attribute if single else None,progress=progress,splits=splits)))
 
 
-async def build_package(project,rows,assets,queries,approved_only,dataset_format,sample_source,instruction,attribute_filters=None,source=None,*,confirmed_negatives=None,automatic_negatives=False,attribute_pairs=None,single_attribute=None,progress=None):
+async def build_package(project,rows,assets,queries,approved_only,dataset_format,sample_source,instruction,attribute_filters=None,source=None,*,confirmed_negatives=None,automatic_negatives=False,attribute_pairs=None,single_attribute=None,progress=None,splits=None):
     result=tempfile.SpooledTemporaryFile(max_size=8*1024*1024)
     manifest=dict(project_id=str(project.id),task_type=project.task_type,label_schema=project.label_schema,
         approved_only=approved_only,assets=[],queries=[],note='同一parent_image_id必须保留在同一训练/验证划分；本包未自动划分')
@@ -221,11 +262,18 @@ async def build_package(project,rows,assets,queries,approved_only,dataset_format
             progress(0, len(assets))
         with zipfile.ZipFile(result,'w',zipfile.ZIP_DEFLATED) as archive:
             labels=(project.label_schema or {}).get('labels',[])
+            if splits is not None:
+                used=set(ann.annotation_data['labels'][0] for _,ann in rows)
+                labels=[label for label in labels if label in used]
+                manifest.update(format='classification',labels=labels,
+                    note='每类约 20% 用于验证。同父图或同内容图片保持在同一划分。')
             for asset in sorted(assets.values(),key=lambda a:a.id):
                 ann=annotations.get(asset.id);data=ann.annotation_data if ann else {}
                 extension={'JPEG':'jpg','PNG':'png','WEBP':'webp','BMP':'bmp'}.get(asset.format,'img')
                 folder='images'
-                if project.task_type=='classification' and data.get('labels') and (project.label_schema or {}).get('classification_mode','single')=='single':
+                if splits is not None:
+                    folder=f'{splits[str(asset.id)]}/{labels.index(data["labels"][0]):03d}'
+                elif project.task_type=='classification' and data.get('labels') and (project.label_schema or {}).get('classification_mode','single')=='single':
                     folder=f'classes/{labels.index(data["labels"][0]):03d}'
                 path=f'{folder}/{asset.id}.{extension}';paths[str(asset.id)]=path
                 await add_file(archive,path,asset.blob_path,asset.content_hash)
@@ -236,6 +284,8 @@ async def build_package(project,rows,assets,queries,approved_only,dataset_format
                 if 'attributes' in data:
                     row.update(attributes=data['attributes'],attribute_schema=data['attribute_schema'],annotation_source=ann.annotation_source)
                 documents.append(row);manifest['assets'].append(row)
+                if splits is not None:
+                    row['split']=splits[str(asset.id)]
                 if progress:
                     progress(len(documents), len(assets))
             paired=[]
@@ -273,7 +323,9 @@ async def build_package(project,rows,assets,queries,approved_only,dataset_format
                         writer.writerow(["'"+cell if isinstance(cell,str) and cell.lstrip().startswith(('=','+','-','@')) else cell for cell in cells])
                 archive.writestr('attributes.csv',table.getvalue().encode('utf-8-sig'))
             if project.task_type=='vector':archive.writestr('queries.jsonl',''.join(json.dumps(row,ensure_ascii=False)+'\n' for row in paired))
-            if dataset_format!='portable':
+            if splits is not None:
+                archive.writestr('classes.json',json.dumps({f'{index:03d}':label for index,label in enumerate(labels)},ensure_ascii=False))
+            elif dataset_format!='portable':
                 explicit={anchor:[{'image':paths[asset_id]} for asset_id in ids]
                     for anchor,ids in (confirmed_negatives or {}).items()}
                 if attribute_pairs is None:

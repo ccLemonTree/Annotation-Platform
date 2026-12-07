@@ -3,7 +3,7 @@ import type { AttributeSchema, AttributeTemplate } from './objectAttributes';
 import type { Box } from '../components/detectionEditor';
 
 export type Operation = 'crop' | 'caption' | 'index' | 'detect_attributes' | 'attributes' | 'quality';
-export type ModelWorkflowOperation = 'crop' | 'detect' | 'preannotate' | 'ai_review' | 'filter' | 'quality' | 'caption' | 'attributes';
+export type ModelWorkflowOperation = 'crop' | 'detect' | 'preannotate' | 'ai_review' | 'filter' | 'quality' | 'caption' | 'classify' | 'attributes';
 export type BuiltinWorkflowOperation = 'branch' | 'img_filter' | 'box_clean' | 'img_transform' | 'script';
 export type WorkflowOperation = ModelWorkflowOperation | BuiltinWorkflowOperation;
 
@@ -13,6 +13,7 @@ export interface BranchCase {
   match_mode?: 'all' | 'any';
   crop_labels?: string[];
   box_labels?: string[];
+  classification_labels?: string[];
   min_boxes?: number | null;
   max_boxes?: number | null;
   attribute_key?: string;
@@ -91,6 +92,7 @@ export interface WorkflowStep {
   expansion?: number;
   min_crop_long_edge?: number;
   save_input_boxes?: boolean | null;
+  overwrite_classification?: boolean;
   auto_approve_confidence?: number;
   attribute_templates?: AttributeTemplate[] | null;
   branch_config?: BranchConfig | null;

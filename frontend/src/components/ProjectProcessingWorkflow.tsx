@@ -70,7 +70,7 @@ const resultCount = (job: WorkJob) =>
       ? job.passed_count
       : completedResults(job);
 const resultKind = (operation?: WorkJob['operation']) =>
-  operation === 'attributes' || operation === 'caption'
+  operation === 'attributes' || operation === 'caption' || operation === 'classify'
     ? 'image'
     : operation === 'preannotate' || operation === 'ai_review' || operation === 'box_clean'
       ? 'detection'
@@ -113,8 +113,9 @@ function HistoryConfig({ config }: { config: WorkflowHistoryConfig }) {
       {config.steps.map((step, index) => {
         const detection = ['crop', 'detect', 'preannotate'].includes(step.operation);
         const review = step.operation === 'ai_review';
+        const classify = step.operation === 'classify';
         const isModel = MODEL_OPERATIONS.has(step.operation);
-        const promptLabel = review
+        const promptLabel = classify ? '分类提示词' : review
           ? '补充审核要求'
           : step.operation === 'quality'
             ? '图片质量要求'
@@ -142,6 +143,10 @@ function HistoryConfig({ config }: { config: WorkflowHistoryConfig }) {
                     : step.model_name || operations[step.operation],
                 },
                 ...(detection || review ? [{ key: 'labels', label: review ? '审核类别' : '检测类别', children: step.labels?.join('、') || (review ? '全部项目类别' : '模型默认类别') }] : []),
+                ...(classify ? [
+                  {key:'labels',label:'分类类别',children:step.labels?.join('、')||'全部项目类别'},
+                  {key:'overwrite',label:'已有标注',children:step.overwrite_classification?'覆盖后重新审核':'保留'},
+                ] : []),
                 ...(detection ? [{ key: 'confidence', label: '置信度', children: step.confidence ?? '未记录' }] : []),
                 ...(review ? [{ key: 'review', label: '模型框自动通过置信度', children: step.auto_approve_confidence ?? '未记录' }] : []),
                 ...(step.operation === 'crop'
@@ -223,9 +228,9 @@ export default function ProjectProcessingWorkflow({
   const selectedSource = params.get('source_job_id');
 
   const initialGraph = useMemo(() => {
-    const first = createDefaultStep('crop', []);
+    const first = createDefaultStep(project.task_type==='classification'?'classify':'crop', []);
     return normalizeGraph([first], []);
-  }, []);
+  }, [project.task_type]);
 
   const [workflowName, setWorkflowName] = useState('批量处理');
   const [source, setSource] = useState<string>('originals');
@@ -289,6 +294,7 @@ export default function ProjectProcessingWorkflow({
         expansion: s.expansion,
         min_crop_long_edge: s.min_crop_long_edge,
         save_input_boxes: s.save_input_boxes,
+        overwrite_classification: s.overwrite_classification,
         auto_approve_confidence: s.auto_approve_confidence,
         attribute_templates: s.attribute_templates ? structuredClone(s.attribute_templates) : undefined,
         branch_config: s.branch_config ? structuredClone(s.branch_config) : undefined,
@@ -695,6 +701,7 @@ export default function ProjectProcessingWorkflow({
           )}
 
           <WorkflowGraphBuilder
+            classificationLabels={project.task_type==='classification'?(project.label_schema?.labels as string[]|undefined)??[]:undefined}
             projectId={projectId}
             workflowName={workflowName}
             steps={steps}

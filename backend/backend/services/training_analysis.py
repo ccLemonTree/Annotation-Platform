@@ -83,7 +83,7 @@ def compare_evidence(current,previous):
             warnings.append('训练器不同，评测实现、IoU阈值和预处理可能不同。')
         if not current.get('image_digest') or current.get('image_digest')!=old.get('image_digest'):
             warnings.append('训练镜像版本不同或未记录，需核对评测代码版本。')
-        detection={'yolo26','rfdetr_medium','rfdetr_2xlarge','dinov3_vits16_ltdetr'}
+        detection={'yolo26','rfdetr_medium','rfdetr_large','rfdetr_2xlarge','dinov3_vits16_ltdetr'}
         if (current['kind'] in detection or old['kind'] in detection
                 or any((row.get('trainer') or {}).get('dataset_format') in ('yolo','coco') for row in (current,old))):
             if not current.get('labels') or not old.get('labels'):warnings.append('缺少完整类别顺序，需核对训练类别与评测范围。')

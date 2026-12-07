@@ -174,9 +174,16 @@ def unpack_snapshot(archive,destination,kind):
             else:
                 path.parent.mkdir(parents=True,exist_ok=True)
                 with source.open(row) as inp,path.open('xb') as out:shutil.copyfileobj(inp,out,1024*1024)
-    manifest=json.loads((destination/'manifest.json').read_text())
+    manifest=json.loads((destination/'manifest.json').read_text(encoding='utf-8'))
     if kind is None:
-        kind = 'swift_sft' if 'training' in manifest else ('yolo26' if manifest['format'] == 'yolo' else 'rfdetr_medium')
+        kind = {'classification':'yolo_classify','yolo':'yolo26'}.get(manifest.get('format'),
+            'swift_sft' if 'training' in manifest else 'rfdetr_medium')
+    if kind=='yolo_classify':
+        if manifest.get('format')!='classification' or manifest.get('task_type')!='classification':
+            raise ValueError('冻结包不是分类训练格式')
+        for asset in manifest['assets']:
+            if file_hash(safe_child(destination,asset['image']))!=asset['content_hash']:raise ValueError('冻结包图片哈希不匹配')
+        return
     if kind in ('swift_sft','wemm'):
         training=manifest.get('training',{})
         if training.get('samples',0)<1 or training.get('format') not in ('swift_sft','infonce','contrastive','online_contrastive','cosine_similarity'):
@@ -342,7 +349,15 @@ def precheck(payload):
     if config['model_path'] and not (pending or pending_checkpoint or pending_merge or
             payload.get('pending_base') and config['kind'] in ('swift_sft','wemm')):
         weights=Path(config['model_path'])
-        if config['kind'] in ('custom','yolo11','damo_yolo'):
+        if config.get('image_model')==config['model_path']:
+            if image.returncode==0:
+                try:
+                    docker(['run','--rm','--pull=never','--network','none','--entrypoint','python3',digest,
+                        '-c','from pathlib import Path; import sys; assert Path(sys.argv[1]).is_file()',str(weights)],timeout=90)
+                    add('镜像内置权重',True,str(weights))
+                except (RuntimeError,subprocess.TimeoutExpired):
+                    add('镜像内置权重',False,'镜像缺少权重文件：'+str(weights))
+        elif config['kind'] in ('custom','yolo11','damo_yolo'):
             add('基础权重',(weights.is_file() or config['kind']=='custom' and weights.is_dir()) and weights.resolve()==weights,
                 '基础权重文件或模型目录须存在，且不能经过符号链接：'+config['model_path'])
         else:
@@ -815,6 +830,7 @@ def execute(payload,*,background_unpack=False):
         mounts={'/output':dict(source=str(path),target='/output',read_only=False)}
         for name in ('dataset_path','model_path','adapter_path'):
             value=config.get(name)
+            if name=='model_path' and value==config.get('image_model'):continue
             if value and (not config.get('snapshot_id') or name in ('model_path','adapter_path')):
                 source=Path(value)
                 if config['kind'] not in ('custom','yolo11','damo_yolo') and not source.is_dir():source=source.parent

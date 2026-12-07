@@ -17,7 +17,7 @@ def training_checkpoint(parent,path):
 async def configuration(db,user,parent,request,id):
     merge=request.format=='merge'
     k8s=parent.config.get('execution_backend')=='k8s'
-    supported=('swift_sft','wemm') if merge else ('yolo26','rfdetr_medium','rfdetr_2xlarge')
+    supported=('swift_sft','wemm') if merge else ('yolo26','rfdetr_medium','rfdetr_large','rfdetr_2xlarge')
     if parent.kind not in supported:raise HTTPException(422,'此训练器不支持所选导出/合并格式')
     if merge and k8s and parent.status!='completed':raise HTTPException(409,'请先完成来源训练再合并 LoRA')
     if merge and parent.config['parameters'].get('tuner_type')!='lora':
