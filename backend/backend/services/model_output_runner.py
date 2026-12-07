@@ -10,6 +10,7 @@ import sys
 
 
 TRTEXEC='/usr/src/tensorrt/bin/trtexec'
+YOLO_KINDS=('yolo26','yolo_classify')
 
 
 def sha(path):
@@ -84,7 +85,7 @@ def check(config):
             return identity
         import onnx
         if Path(config['model_path']).suffix.lower()!='.onnx':
-            if config['model_kind']=='yolo26':
+            if config['model_kind'] in YOLO_KINDS:
                 from ultralytics import YOLO
             else:
                 from rfdetr import RFDETR
@@ -159,7 +160,8 @@ def prepare_onnx(path,options,yolo=False):
 
 def export_onnx(config,output):
     options=config['output'];source=Path(config['model_path'])
-    yolo=config['model_kind']=='yolo26';batch=options['opt_batch'] if options['dynamic_batch'] else options['batch']
+    yolo=config['model_kind'] in YOLO_KINDS;batch=options['opt_batch'] if options['dynamic_batch'] else options['batch']
+    classify=config['model_kind']=='yolo_classify'
     if source.suffix.lower()=='.onnx':
         # Keep external tensors alongside the graph, without copying unrelated checkpoints.
         import onnx
@@ -172,9 +174,15 @@ def export_onnx(config,output):
         local=output/'source.pt';shutil.copyfile(source,local)
         try:
             model=YOLO(str(local))
+            if classify and model.task!='classify':
+                raise ValueError('请选择 YOLO 图片分类权重')
+            precision={} if classify else {'half':False}
             path=Path(model.export(format='onnx',imgsz=options['image_size'] or 640,
                 opset=options['opset'],simplify=options['simplify'],batch=batch,
-                dynamic=options['dynamic_batch'],half=False,device='cpu'))
+                dynamic=options['dynamic_batch'],device='cpu',**precision))
+            if classify:
+                (output/'classes.json').write_text(
+                    json.dumps(dict(task=model.task,names=model.names),ensure_ascii=False,indent=2),encoding='utf-8')
         finally:local.unlink(missing_ok=True)
     else:
         from rfdetr import RFDETR

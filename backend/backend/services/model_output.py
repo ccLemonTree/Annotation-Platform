@@ -4,6 +4,7 @@ from uuid import UUID,uuid4,uuid5
 from fastapi import HTTPException
 from models.training_run import TrainingRun
 from schemas.model_output import EXPORT_IMAGE
+from schemas.training_run import UNIFIED_TRAINING_IMAGE,YoloClassificationParameters
 from services import training_runs
 
 
@@ -16,8 +17,9 @@ def training_checkpoint(parent,path):
 
 async def configuration(db,user,parent,request,id):
     merge=request.format=='merge'
+    classify=parent.kind=='yolo_classify'
     k8s=parent.config.get('execution_backend')=='k8s'
-    supported=('swift_sft','wemm') if merge else ('yolo26','rfdetr_medium','rfdetr_large','rfdetr_2xlarge')
+    supported=('swift_sft','wemm') if merge else ('yolo26','yolo_classify','rfdetr_medium','rfdetr_large','rfdetr_2xlarge')
     if parent.kind not in supported:raise HTTPException(422,'此训练器不支持所选导出/合并格式')
     if merge and parent.config['parameters'].get('tuner_type')!='lora':
         raise HTTPException(422,'仅LoRA微调需要合并；全参数训练已是完整模型')
@@ -39,18 +41,22 @@ async def configuration(db,user,parent,request,id):
     options=request.model_dump(mode='json')
     if not merge:options['source_gpu_uuid']=''
     if request.format=='onnx':options['gpu_uuid']=''
+    if classify and request.image_size is None:
+        options['image_size']=parent.config['parameters'].get('imgsz') or YoloClassificationParameters().imgsz
+    default_image=parent.config['image'] if merge else UNIFIED_TRAINING_IMAGE if classify and request.format=='onnx' else EXPORT_IMAGE
     config=dict(kind=kind,output=options,model_kind=parent.kind,
         model_path=(request.base_model_path or parent.config['model_path']) if merge else request.source_path,
         adapter_path=request.source_path if merge else '',dataset_path='',parameters={},mounts=[],
         snapshot_id=None,gpu_uuids=[] if request.format=='onnx' else [request.gpu_uuid],output_root=request.output_root,output_subdir='result',
-        image=request.image or (parent.config['image'] if merge else EXPORT_IMAGE),
+        image=request.image or default_image,
         shm_size_gb=4,environment={'CUDA_VISIBLE_DEVICES':'0','HF_HUB_OFFLINE':'1','TRANSFORMERS_OFFLINE':'1'})
     if request.format=='onnx':config['environment'].update(CUDA_VISIBLE_DEVICES='',NVIDIA_VISIBLE_DEVICES='void')
     if request.format=='tensorrt':
         source_id=request.onnx_server_id or (server['id'] if k8s else parent.server['id'])
         if source_id!=server['id']:
             source_server=parent.server if source_id==parent.server['id'] and not k8s else await training_runs.server_snapshot(db,source_id,user.tenant_id)
-        source_config={**config,'gpu_uuids':[],'image':request.onnx_image or request.image or EXPORT_IMAGE,
+        onnx_image=request.onnx_image or (UNIFIED_TRAINING_IMAGE if classify else request.image or EXPORT_IMAGE)
+        source_config={**config,'gpu_uuids':[],'image':onnx_image,
             'environment':{**config['environment'],'CUDA_VISIBLE_DEVICES':'','NVIDIA_VISIBLE_DEVICES':'void'},
             'output':{**options,'format':'onnx','server_id':source_server['id'],'gpu_uuid':''}}
         received=request.output_root+'/'+str(id)+'/onnx/model.onnx'

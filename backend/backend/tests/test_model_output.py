@@ -405,6 +405,131 @@ def test_yolo_exports_copy_with_requested_batch_and_preserves_source(tmp_path,mo
     assert calls[0]['opset']==13 and calls[0]['simplify'] is True and calls[0]['half'] is False
 
 
+@pytest.mark.parametrize('format',['onnx','tensorrt'])
+def test_classify_output_keeps_class_names_in_verified_model_files(tmp_path,monkeypatch,format):
+    import subprocess
+    import sys
+    import onnx
+    from onnx import TensorProto,helper
+    from services import model_output_runner as runner,training_executor as executor
+    source=tmp_path/'best.pt';source.write_bytes(b'classifier')
+    names={0:'清晰',1:'模糊',2:'暗光'}
+    dynamic=format=='tensorrt'
+
+    class Model:
+        task='classify'
+
+        def __init__(self,path):
+            self.path=Path(path)
+            self.names=names
+            assert self.path!=source and self.path.read_bytes()==source.read_bytes()
+
+        def export(self,**options):
+            assert options==dict(format='onnx',imgsz=512,opset=13,simplify=True,batch=4,
+                dynamic=dynamic,device='cpu')
+            shape=['N',3,'H','W'] if dynamic else [4,3,512,512]
+            graph=helper.make_graph([
+                helper.make_node('ReduceMean',['images'],['logits'],axes=[2,3],keepdims=0),
+                helper.make_node('Softmax',['logits'],['output0'],axis=1),
+            ],'classify',[helper.make_tensor_value_info('images',TensorProto.FLOAT,shape)],
+                [helper.make_tensor_value_info('output0',TensorProto.FLOAT,[shape[0],3])])
+            model=helper.make_model(graph,opset_imports=[helper.make_opsetid('',13)])
+            helper.set_model_props(model,{'task':'classify','names':str(names)})
+            path=self.path.with_suffix('.onnx')
+            onnx.save(model,path)
+            return str(path)
+
+    monkeypatch.setitem(sys.modules,'ultralytics',SimpleNamespace(YOLO=Model))
+    monkeypatch.setattr(runner,'Path',lambda path:tmp_path if path=='/output' else Path(path))
+    options=request(format='onnx',image_size=512,batch=4,dynamic_batch=dynamic,opt_batch=4,
+        input_name='pixels',output_name='probabilities').model_dump()
+    config=dict(kind='model_export',model_kind='yolo_classify',model_path=str(source),
+        output_subdir='cpu',gpu_uuids=[],output=options)
+    runner.run(config)
+    output=tmp_path/'cpu'
+    onnx_path=next(output.glob('*.onnx'))
+    assert onnx.load(onnx_path).graph.output[0].name=='probabilities'
+    assert {item.key:item.value for item in onnx.load(onnx_path).metadata_props}['names']==str(names)
+    classes={'task':'classify','names':{str(i):name for i,name in names.items()}}
+    assert json.loads((output/'classes.json').read_text(encoding='utf-8'))==classes
+    assert {row['path'] for row in executor.repository_metadata(output,onnx_path.name)['files']}=={
+        onnx_path.name,'classes.json'}
+
+    if format=='tensorrt':
+        archive=tmp_path/'input.zip'
+        executor.pack_onnx(output,archive)
+        received=tmp_path/'received'
+        executor.unpack_onnx(archive,received)
+        executable=tmp_path/'trtexec';executable.touch()
+        monkeypatch.setattr(runner,'TRTEXEC',str(executable))
+        monkeypatch.setattr(runner,'tensorrt_version',lambda:'10.14.1')
+
+        def execute(args,**kwargs):
+            if args[0]==str(executable):
+                assert '--optShapes=pixels:4x3x512x512' in args
+                (tmp_path/'gpu/model.engine').write_bytes(b'engine')
+            return subprocess.CompletedProcess(args,0,stdout='T4')
+
+        monkeypatch.setattr(runner.subprocess,'run',execute)
+        runner.run(dict(config,model_path=str(received/'model.onnx'),received_onnx=True,
+            output_subdir='gpu',gpu_uuids=['GPU-target'],output=dict(options,format='tensorrt')))
+        output=tmp_path/'gpu'
+        assert json.loads((output/'classes.json').read_text(encoding='utf-8'))==classes
+        info=executor.repository_metadata(output,'model.engine')
+        assert {row['path'] for row in info['files']}=={'model.engine','classes.json'}
+        assert (info['gpu_model'],info['tensorrt_version'])==('T4','10.14.1')
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('format',['onnx','tensorrt'])
+@pytest.mark.parametrize('placement',['same_server','docker_cross_server','k8s'])
+async def test_classify_output_api_chooses_servers_and_checkpoint(client,auth_headers,test_db,monkeypatch,
+        platform_payload,format,placement):
+    from models.training_run import TrainingRun
+    from schemas.training_run import UNIFIED_TRAINING_IMAGE
+    from schemas.model_output import EXPORT_IMAGE
+    from services import training_runs,model_repository
+    initial=client.post('/api/training/runs',headers=auth_headers,json=dict(platform_payload)).json()
+    parent=await test_db.get(TrainingRun,UUID(initial['id']))
+    parent.kind='yolo_classify';parent.status='completed'
+    parent.config={**parent.config,'kind':parent.kind,'parameters':{'imgsz':512},
+        'execution_backend':'k8s' if placement=='k8s' else 'docker'}
+    if placement=='k8s':
+        parent.server=dict(training_runs.K8S_SERVER)
+    await test_db.commit()
+    cpu=parent.server['id'] if placement=='same_server' else str(uuid4())
+    gpu=cpu if placement=='same_server' else str(uuid4())
+
+    async def snapshot(db,id,tenant):
+        assert id in (cpu,gpu)
+        return dict(id=id,name='export',revision=1)
+
+    monkeypatch.setattr(training_runs,'server_snapshot',snapshot)
+    path=initial['output_dir']+'/'+initial['config']['output_subdir']+'/weights/best.pt'
+    response=client.post('/api/training/runs/'+initial['id']+'/outputs',headers=auth_headers,json=request(
+        format=format,server_id=cpu if format=='onnx' else gpu,onnx_server_id=cpu if format=='tensorrt' else '',
+        source_path=path).model_dump(mode='json'))
+    assert response.status_code==201,response.text
+    job=response.json()
+    config=job['config']
+    if format=='tensorrt':
+        assert job['server']['id']==gpu and config['image']==EXPORT_IMAGE
+        assert config['model_path']==job['output_dir']+'/onnx/model.onnx'
+        assert config['onnx_stage']['server']['id']==cpu
+        config=config['onnx_stage']['config']
+    assert config['model_kind']=='yolo_classify' and config['image']==UNIFIED_TRAINING_IMAGE
+    assert config['output']['image_size']==512 and job['source']['source_server_id']==cpu
+    assert config['gpu_uuids']==[]
+    if placement=='same_server':
+        assert 'checkpoint_artifact' not in job['source'] and config['model_path']==path
+    else:
+        assert job['source']['checkpoint_artifact']=='weights/best.pt'
+        assert config['model_path'].endswith('/checkpoint.pt')
+    assert (await model_repository.source_run(test_db,parent.id,parent.tenant_id)).kind=='yolo_classify'
+    sources=client.get('/api/model-repository/sources',headers=auth_headers).json()
+    assert any(row['id']==initial['id'] for row in sources['items'])
+
+
 def test_external_onnx_tensors_are_part_of_source_identity(tmp_path):
     onnx=pytest.importorskip('onnx')
     import numpy as np

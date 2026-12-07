@@ -24,6 +24,7 @@ _tasks={}
 _auto_tasks={}
 _slots=asyncio.Semaphore(1)
 CONFIG_LIMIT=1024**2
+SOURCE_KINDS=('yolo26','yolo_classify','rfdetr_medium','rfdetr_large','rfdetr_2xlarge','model_export','model_merge','swift_sft','wemm')
 
 
 def summary(row):return training_runs.summary(row)
@@ -202,7 +203,7 @@ async def upload(db,user,metadata,uploads):
 
 async def source_run(db,id,tenant):
     run=await training_runs.scoped(db,id,tenant)
-    if run.status!='completed' or run.kind not in ('yolo26','rfdetr_medium','rfdetr_large','rfdetr_2xlarge','model_export','model_merge','swift_sft','wemm'):
+    if run.status!='completed' or run.kind not in SOURCE_KINDS:
         raise HTTPException(409,'请选择已完成的小模型训练或标准导出任务')
     return run
 
@@ -266,8 +267,7 @@ def schedule_automatic(run,path,user_id=None):
         format='huggingface'
     key=(run.id,path)
     if key in _auto_tasks:return _auto_tasks[key]
-    if (not format or run.status!='completed'
-            or run.kind not in ('yolo26','rfdetr_medium','rfdetr_large','rfdetr_2xlarge','model_export','model_merge','swift_sft','wemm')):
+    if not format or run.status!='completed' or run.kind not in SOURCE_KINDS:
         return
     task=asyncio.create_task(automatic_import(run.id,run.tenant_id,user_id or run.user_id,path,format))
     _auto_tasks[key]=task

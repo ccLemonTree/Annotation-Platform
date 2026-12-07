@@ -54,7 +54,7 @@ async def groups(pagination:PaginationParams=Depends(),q:str=Query('',max_length
 
 @router.get('/sources')
 async def sources(pagination:PaginationParams=Depends(),db:AsyncSession=Depends(get_db_session),user:User=Depends(get_current_superuser)):
-    query=select(TrainingRun).where(TrainingRun.tenant_id==user.tenant_id,TrainingRun.status=='completed',TrainingRun.kind.in_(('yolo26','rfdetr_medium','rfdetr_large','rfdetr_2xlarge','model_export','model_merge','swift_sft','wemm')))
+    query=select(TrainingRun).where(TrainingRun.tenant_id==user.tenant_id,TrainingRun.status=='completed',TrainingRun.kind.in_(service.SOURCE_KINDS))
     total=await db.scalar(select(func.count()).select_from(query.subquery()))
     rows=(await db.scalars(query.order_by(TrainingRun.created_at.desc(),TrainingRun.id.desc()).offset(pagination.offset).limit(pagination.limit))).all()
     return dict(items=[{k:service.summary(row)[k] for k in ('id','name','kind','created_at')} for row in rows],total=total,page=pagination.page,page_size=pagination.page_size)

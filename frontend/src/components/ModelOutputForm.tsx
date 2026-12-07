@@ -4,6 +4,7 @@ import { createModelOutput,getTrainingArtifacts,updateModelOutput,type ModelOutp
 import { getGpuResources,type GpuResource,type GpuServer } from '../api/gpuResources';
 
 const exportImage='aisfh5.com:9091/triton-server/triton-server:25.11_py3_vllm';
+const classificationImage='aisfh5.com:9091/ai/jashan_train:yolo-rfdetr-cls';
 function errorText(error:unknown){
   const e=error as {response?:{data?:{detail?:string|{msg:string}[]}};message?:string};
   const detail=e.response?.data?.detail;
@@ -12,6 +13,8 @@ function errorText(error:unknown){
 
 export default function ModelOutputForm({run,job,servers,admin,initialSource,onCreated}:{run:TrainingRun;job?:TrainingRun;servers:GpuServer[];admin:boolean;initialSource?:string;onCreated:(job:TrainingRun)=>void}){
   const merge=['swift_sft','wemm'].includes(run.kind);
+  const classify=run.kind==='yolo_classify',yolo=classify||run.kind==='yolo26';
+  const trainingSize=run.config.parameters.imgsz;
   const k8s=run.config.execution_backend==='k8s';
   const serverOptions=servers.filter(s=>s.enabled&&(s.id==='default'||s.has_password)).map(s=>({value:s.id,label:s.name}));
   const defaultServer=k8s?undefined:run.server.id;
@@ -44,19 +47,28 @@ export default function ModelOutputForm({run,job,servers,admin,initialSource,onC
   },[run.id,run.output_dir,run.config.output_subdir,merge,form]);
   const save=async(values:ModelOutputInput)=>{if(writing.current)return;writing.current=true;setSaving(true);setError('');
     const input={...values,output_root:saved?.output_root||'/ai/chen/training/exports',onnx_server_id:values.format==='tensorrt'?values.onnx_server_id:undefined,gpu_uuid:values.format==='onnx'?'':values.gpu_uuid,source_gpu_uuid:undefined};
+    if(classify&&values.format==='onnx'){
+      input.image=values.onnx_image||classificationImage;
+      input.onnx_image=undefined;
+    }
     try{onCreated(await (job?updateModelOutput(job.id,input):createModelOutput(run.id,input)));}
     catch(cause){setError(errorText(cause));}finally{writing.current=false;setSaving(false);}
   };
   if(merge&&run.config.parameters.tuner_type!=='lora')return <Alert type="info" title="此任务为全参数训练，产物已经是完整模型，无需LoRA合并。"/>;
   return <Form form={form} layout="vertical" disabled={!admin||saving} onFinish={values=>{void save(values);}}
     onValuesChange={changed=>{if(changed.format==='tensorrt'&&!form.getFieldValue('onnx_server_id'))form.setFieldValue('onnx_server_id',form.getFieldValue('server_id')||defaultServer);
-      if(changed.onnx_image!==undefined)localStorage.setItem('model-output-onnx-image',changed.onnx_image);
-      if(changed.image!==undefined&&!merge)localStorage.setItem('model-output-image',changed.image);}}
+      if(changed.onnx_image!==undefined&&!classify)localStorage.setItem('model-output-onnx-image',changed.onnx_image);
+      if(changed.image!==undefined&&!merge&&!classify)localStorage.setItem('model-output-image',changed.image);}}
     initialValues={{format:merge?'merge':'onnx',server_id:defaultServer,gpu_uuid:merge?run.config.gpu_uuids[0]:undefined,onnx_image:localStorage.getItem('model-output-onnx-image')||exportImage,
       base_model_path:merge?run.config.model_path:'',output_root:merge&&k8s?'/adb-ssd-mount/ai/chen/training/exports':'/ai/chen/training/exports',
       image:merge?run.config.image:localStorage.getItem('model-output-image')||exportImage,batch:1,dynamic_batch:false,min_batch:1,opt_batch:1,max_batch:8,
       fp16:true,opset:13,simplify:true,input_name:'input',output_name:'output',trust_checkpoint:false,
       model_type:run.kind==='wemm'?'wemm_embedding':'',torch_dtype:'float16',...saved,
+      ...(classify?{
+        image_size:saved?.image_size??(typeof trainingSize==='number'?trainingSize:224),
+        image:(saved?.format==='tensorrt'&&job?.config.image)||exportImage,
+        onnx_image:(saved?.format==='onnx'?job?.config.image:job?.config.onnx_stage?.config.image)||classificationImage,
+      }:{}),
       onnx_server_id:saved?.onnx_server_id||job?.config.onnx_stage?.server.id||defaultServer,
       source_path:job?.source.source_path||initialSource||saved?.source_path}}>
     <Alert type="info" showIcon title={merge?'将LoRA adapter合并为独立模型':'导出训练权重为部署模型'}
@@ -79,16 +91,16 @@ export default function ModelOutputForm({run,job,servers,admin,initialSource,onC
       <Row gutter={16}><Col xs={24} md={12}><Form.Item name="dynamic_batch" label="动态batch" valuePropName="checked"><Switch/></Form.Item></Col>
         {!dynamic&&<Col xs={24} md={12}><Form.Item name="batch" label="固定batch" rules={[{required:true}]}><InputNumber min={1} max={1024}/></Form.Item></Col>}</Row>
       {dynamic&&<Row gutter={16}>{(['min_batch','opt_batch','max_batch'] as const).map((key,index)=><Col xs={24} md={8} key={key}><Form.Item name={key} label={['最小batch','最佳batch（ONNX导出batch）','最大batch'][index]} rules={[{required:true}]}><InputNumber min={1} max={1024}/></Form.Item></Col>)}</Row>}
-      <Form.Item name="image_size" label="输入分辨率（正方形边长）" extra="留空：YOLO使用640；RF-DETR从checkpoint读取（Medium通常576，2XLarge通常880），不按名称硬编码。已有ONNX沿用文件形状。"><InputNumber min={32} max={8192}/></Form.Item>
+      <Form.Item name="image_size" label="输入分辨率（正方形边长）" extra={classify?'留空时沿用训练分辨率。已有ONNX沿用文件形状。':'留空：YOLO使用640；RF-DETR从checkpoint读取（Medium通常576，2XLarge通常880），不按名称硬编码。已有ONNX沿用文件形状。'}><InputNumber min={32} max={8192}/></Form.Item>
       <Form.Item name="fp16" valuePropName="checked"><Checkbox>FP16（TensorRT构建；ONNX沿用导出器精度）</Checkbox></Form.Item>
       <Row gutter={16}><Col xs={24} md={12}><Form.Item name="input_name" label="ONNX输入名称" rules={[{required:true}]}><Input/></Form.Item></Col>
-        {run.kind==='yolo26'&&<Col xs={24} md={12}><Form.Item name="output_name" label="YOLO输出名称" rules={[{required:true}]}><Input/></Form.Item></Col>}</Row>
-      {run.kind==='yolo26'?<Row gutter={16}><Col xs={12}><Form.Item name="opset" label="YOLO ONNX opset"><InputNumber min={13} max={21}/></Form.Item></Col><Col xs={12}><Form.Item name="simplify" label="简化ONNX" valuePropName="checked"><Switch/></Form.Item></Col></Row>:
+        {yolo&&<Col xs={24} md={12}><Form.Item name="output_name" label="YOLO输出名称" rules={[{required:true}]}><Input/></Form.Item></Col>}</Row>
+      {yolo?<Row gutter={16}><Col xs={12}><Form.Item name="opset" label="YOLO ONNX opset"><InputNumber min={13} max={21}/></Form.Item></Col><Col xs={12}><Form.Item name="simplify" label="简化ONNX" valuePropName="checked"><Switch/></Form.Item></Col></Row>:
         <Form.Item name="trust_checkpoint" valuePropName="checked" extra="仅在确认权重来源可信且加载需要时启用；反序列化可执行权重中的代码。"><Checkbox>信任RF-DETR checkpoint（trust_checkpoint）</Checkbox></Form.Item>}
       {format==='tensorrt'&&<Alert type="warning" showIcon title="TensorRT engine与构建GPU、TensorRT版本相关" description="将使用所选GPU构建；动态batch按min/opt/max生成profile。保存环境及产物校验信息，不保证跨GPU/版本通用。" style={{marginBottom:16}}/>}
     </>}
-    {!merge&&format==='tensorrt'&&<Form.Item name="onnx_image" label="ONNX导出镜像" rules={[{required:true}]} extra="需在 ONNX 导出服务器上准备支持对应 YOLO 或 RF-DETR 的镜像。"><Input/></Form.Item>}
-    <Form.Item name="image" label={merge?'LoRA合并镜像':format==='tensorrt'?'目标服务器TensorRT构建镜像':'导出环境镜像'} rules={[{required:true}]} extra="服务器必须已有镜像；启动时不自动拉取或安装依赖。"><Input/></Form.Item>
+    {!merge&&(classify||format==='tensorrt')&&<Form.Item name="onnx_image" label="ONNX导出镜像" rules={[{required:true}]} extra="需在 ONNX 导出服务器上准备支持对应 YOLO 或 RF-DETR 的镜像。"><Input/></Form.Item>}
+    {(!classify||format==='tensorrt')&&<Form.Item name="image" label={merge?'LoRA合并镜像':format==='tensorrt'?'目标服务器TensorRT构建镜像':'导出环境镜像'} rules={[{required:true}]} extra="服务器必须已有镜像；启动时不自动拉取或安装依赖。"><Input/></Form.Item>}
     <Space wrap><Button htmlType="submit" type="primary" loading={saving}>{job?'保存任务配置':merge?'创建合并任务':'创建导出任务'}</Button><Typography.Text type="secondary">{job?'保存后须重新预检查，不会自动执行。':'创建后不会自动执行。'}</Typography.Text></Space>
   </Form>;
 }

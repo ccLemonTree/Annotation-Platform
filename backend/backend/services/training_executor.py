@@ -610,7 +610,8 @@ def repository_metadata(root,name,verify=True):
     if name not in {r['path'] for r in rows}:raise ValueError('主文件未列入模型导出清单')
     onnx=suffix=='.onnx'
     selected=[r for r in rows if r['path'].startswith('merged/')] if merged else (
-        [r for r in rows if PurePosixPath(r['path']).suffix.lower() not in ('.engine','.plan')] if onnx else [r for r in rows if r['path']==name])
+        [r for r in rows if PurePosixPath(r['path']).suffix.lower() not in ('.engine','.plan')] if onnx else
+        [r for r in rows if r['path'] in (name,'classes.json')])
     for row in selected:
         path=artifact_file(root,row['path'])
         if not isinstance(row['bytes'],int) or row['bytes']<0 or (row['bytes']==0 and (not merged or row['path']==name)) or path.stat().st_size!=row['bytes'] or verify and file_hash(path)!=row['sha256']:

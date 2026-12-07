@@ -48,7 +48,8 @@ function snapshotSummary(snapshot:TrainingSnapshot) {
   return {counts, problems, pending};
 }
 const outputKinds=['model_export','model_merge'];
-const exportSources=['yolo26','rfdetr_medium','rfdetr_large','rfdetr_2xlarge'];
+const validationSources=['yolo26','rfdetr_medium','rfdetr_large','rfdetr_2xlarge'];
+const exportSources=[...validationSources,'yolo_classify'];
 const mergeSources=['swift_sft','wemm'];
 const isJsonlTrainer = (trainer?: TrainingTrainer) => !!trainer && !['yolo', 'coco'].includes(trainer.dataset_format);
 const outputNames:Record<string,string>={model_export:'模型导出',model_merge:'LoRA合并'};
@@ -535,7 +536,7 @@ export default function TrainingPage({ embeddedProject }: { embeddedProject?: Pr
           {admin&&canReuseFullModel&&<Button disabled={!!busy} onClick={()=>void readOutput('artifacts')}>选择完整模型继续训练</Button>}
           {admin&&selected.status==='completed'&&['model_merge','swift_sft','wemm'].includes(selected.kind)&&<Link to={`/model-deployments?run_id=${selected.id}`}>归档完整目录与更新模型 →</Link>}
           {admin&&selected.status==='completed'&&<Link to={`/model-repository?run_id=${selected.id}`}>存入模型仓库 →</Link>}
-          {[...exportSources,'dinov3_vits16_ltdetr'].includes(selected.kind)&&<Link to={selected.source.project_id ? `/projects/${selected.source.project_id}/test?view=validation&training_run_id=${encodeURIComponent(selected.id)}` : `/validation?training_run_id=${encodeURIComponent(selected.id)}`}>验证模型权重 →</Link>}
+          {[...validationSources,'dinov3_vits16_ltdetr'].includes(selected.kind)&&<Link to={selected.source.project_id ? `/projects/${selected.source.project_id}/test?view=validation&training_run_id=${encodeURIComponent(selected.id)}` : `/validation?training_run_id=${encodeURIComponent(selected.id)}`}>验证模型权重 →</Link>}
           {admin&&selected.config.execution_backend !== 'k8s'&&<Link to={`/gpu-terminal?server_id=${encodeURIComponent(selected.server.id)}`}>调试此服务器</Link>}
         </Space>
         {busy && <Space><Spin size="small" /><Typography.Text>{busy === 'start' ? '正在预检查并准备输入，可能需要几分钟；请勿重复启动。' : busy==='download'?'正在校验并下载产物，较大权重需要一些时间，请保持窗口打开…':busy==='delete'?'正在删除平台任务记录…':'正在读取服务器状态…'}</Typography.Text></Space>}
