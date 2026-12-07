@@ -43,7 +43,7 @@ export default function ModelOutputForm({run,job,servers,admin,initialSource,onC
     return()=>{active=false;};
   },[run.id,run.output_dir,run.config.output_subdir,merge,form]);
   const save=async(values:ModelOutputInput)=>{if(writing.current)return;writing.current=true;setSaving(true);setError('');
-    const input={...values,output_root:saved?.output_root||'/ai/chen/training/exports',onnx_server_id:values.format==='tensorrt'?values.onnx_server_id:undefined,gpu_uuid:values.format==='onnx'?'':values.gpu_uuid,source_gpu_uuid:undefined,image:merge?run.config.image:values.image};
+    const input={...values,output_root:saved?.output_root||'/ai/chen/training/exports',onnx_server_id:values.format==='tensorrt'?values.onnx_server_id:undefined,gpu_uuid:values.format==='onnx'?'':values.gpu_uuid,source_gpu_uuid:undefined};
     try{onCreated(await (job?updateModelOutput(job.id,input):createModelOutput(run.id,input)));}
     catch(cause){setError(errorText(cause));}finally{writing.current=false;setSaving(false);}
   };
@@ -64,7 +64,7 @@ export default function ModelOutputForm({run,job,servers,admin,initialSource,onC
     {error&&<Alert type="error" showIcon title={error} style={{marginBottom:16}}/>}
     <Row gutter={16}>
       <Col xs={24} md={12}><Form.Item name="format" label="输出格式" rules={[{required:true}]}><Select options={merge?[{value:'merge',label:'Swift LoRA合并'}]:[{value:'onnx',label:'ONNX'},{value:'tensorrt',label:'TensorRT（先导出ONNX）'}]}/></Form.Item></Col>
-      <Col xs={24} md={12}><Form.Item name="server_id" label={format==='tensorrt'?'TensorRT目标GPU服务器':merge?'执行GPU服务器':'ONNX导出服务器（CPU）'} rules={[{required:true}]}><Select placeholder="选择服务器" onChange={()=>{form.setFieldValue('gpu_uuid',undefined);if(merge&&!k8s){form.setFieldValue('source_path',undefined);form.setFieldValue('base_model_path',undefined);}}} options={serverOptions}/></Form.Item></Col>
+      <Col xs={24} md={12}><Form.Item name="server_id" label={format==='tensorrt'?'TensorRT目标GPU服务器':merge?'执行GPU服务器':'ONNX导出服务器（CPU）'} rules={[{required:true}]}><Select placeholder="选择服务器" onChange={()=>form.setFieldValue('gpu_uuid',undefined)} options={serverOptions}/></Form.Item></Col>
     </Row>
     {format==='tensorrt'&&<Form.Item name="onnx_server_id" label="ONNX导出服务器（CPU）" rules={[{required:true}]}><Select placeholder="选择执行 ONNX 导出的服务器" options={serverOptions}/></Form.Item>}
     {(merge||format==='tensorrt')&&<>{gpuError&&<Alert type="error" title={gpuError}/>}
@@ -88,7 +88,7 @@ export default function ModelOutputForm({run,job,servers,admin,initialSource,onC
       {format==='tensorrt'&&<Alert type="warning" showIcon title="TensorRT engine与构建GPU、TensorRT版本相关" description="将使用所选GPU构建；动态batch按min/opt/max生成profile。保存环境及产物校验信息，不保证跨GPU/版本通用。" style={{marginBottom:16}}/>}
     </>}
     {!merge&&format==='tensorrt'&&<Form.Item name="onnx_image" label="ONNX导出镜像" rules={[{required:true}]} extra="需在 ONNX 导出服务器上准备支持对应 YOLO 或 RF-DETR 的镜像。"><Input/></Form.Item>}
-    <Form.Item name="image" label={merge?'合并镜像（沿用训练镜像）':format==='tensorrt'?'目标服务器TensorRT构建镜像':'导出环境镜像'} rules={[{required:true}]} extra="服务器必须已有镜像；启动时不自动拉取或安装依赖。"><Input disabled={merge}/></Form.Item>
+    <Form.Item name="image" label={merge?'LoRA合并镜像':format==='tensorrt'?'目标服务器TensorRT构建镜像':'导出环境镜像'} rules={[{required:true}]} extra="服务器必须已有镜像；启动时不自动拉取或安装依赖。"><Input/></Form.Item>
     <Space wrap><Button htmlType="submit" type="primary" loading={saving}>{job?'保存任务配置':merge?'创建合并任务':'创建导出任务'}</Button><Typography.Text type="secondary">{job?'保存后须重新预检查，不会自动执行。':'创建后不会自动执行。'}</Typography.Text></Space>
   </Form>;
 }

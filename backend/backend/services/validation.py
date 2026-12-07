@@ -390,10 +390,10 @@ async def retry_run(db, run):
     if run.status in ('pending', 'running'): raise HTTPException(409, '任务仍在运行，请等待或先取消')
     await validate_context(db, run)
     if run.model_snapshot.get('source')=='checkpoint':
-        from services.checkpoint_validation import remote
+        from services.checkpoint_validation import probe
         from services.gpu_reservations import assert_free
         if run.model_snapshot['execution']['active']:raise HTTPException(409,'先取消并确认旧验证容器已停止后再重试')
-        metadata=await remote(db,run,'probe')
+        metadata=await probe(db,run)
         if any(metadata[key]!=run.model_snapshot['checkpoint'][key] for key in ('weight_sha256','image_digest')):raise HTTPException(409,'权重或镜像已变化，请新建验证任务')
         await assert_free(db,[run.model_snapshot['checkpoint']['device']],run.id)
         run.model_snapshot={**run.model_snapshot,'execution':{'id':str(uuid4()),'active':True,'prepared':False}}
@@ -535,7 +535,7 @@ async def process_one(sessions):
         if multimodal.task_type(run)!='detection':failure='图片读取或描述/向量生成失败；请检查原图、模型用途、服务及容器日志后重试'
         if multimodal.task_type(run)!='detection' and isinstance(error,HTTPException) and isinstance(error.detail,str) and error.detail.startswith(('模型服务','无法连接模型服务','配置的模型鉴权')):
             failure=error.detail[:500]
-        if run.model_snapshot.get('source')=='checkpoint' and isinstance(error,HTTPException) and isinstance(error.detail,str) and error.detail.startswith('验证图片包上传失败'):
+        if run.model_snapshot.get('source')=='checkpoint' and isinstance(error,HTTPException) and isinstance(error.detail,str) and error.detail.startswith(('验证图片包上传失败','训练权重传输失败')):
             failure=error.detail
         if run.model_snapshot.get('preview'):
             failure=error.detail if isinstance(error,HTTPException) and isinstance(error.detail,str) else '图片读取或检测推理失败，请检查图片、模型接口或训练权重后重试'

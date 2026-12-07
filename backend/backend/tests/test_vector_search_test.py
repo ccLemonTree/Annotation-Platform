@@ -242,6 +242,48 @@ def test_only_completed_wemm_merges_can_be_deployed():
     assert not options(run)
 
 
+async def test_vector_test_can_stage_merge_from_another_server(tmp_path, monkeypatch):
+    from hashlib import sha256
+    from pathlib import Path
+    from types import SimpleNamespace
+    from services import training_runs, vector_test
+
+    # A K8s training run is the ancestor. Its merge result is produced on a Docker server.
+    merge = SimpleNamespace(kind='model_merge', status='completed', config={'model_kind': 'wemm'},
+        source={'run_id': 'k8s-training-task'}, server={'id': 'merge-server'})
+    assert vector_test.options(merge)
+    model = SimpleNamespace(id='test', server={'id': 'inference-server'},
+        source=dict(server=merge.server, root='/exports/result', artifact_path='merged', runtime='vllm'))
+    content = b'fixture bundle'
+    digest = sha256(content).hexdigest()
+    calls = []
+
+    async def not_stopped(*args):
+        return None
+
+    async def remote(db, row, action, *, from_source=False, transfer=None, **values):
+        assert row is model
+        calls.append((action, from_source))
+        if action == 'pack':
+            assert values['source']['artifact_path'] == 'merged'
+            return dict(bytes=len(content), path='/exports/bundle.zip', sha256=digest)
+        if action == 'prepare':
+            return dict(path='/inference/bundle.zip')
+        if action == 'receive':
+            assert values['sha256'] == digest
+            return dict(path='/inference/merged', fingerprint=digest)
+        if from_source:
+            Path(transfer['download']['localPath']).write_bytes(content)
+        else:
+            assert Path(transfer['upload']['localPath']).read_bytes() == content
+
+    monkeypatch.setattr(training_runs, 'ROOT', tmp_path)
+    monkeypatch.setattr(vector_test, '_ensure_not_stopped', not_stopped)
+    monkeypatch.setattr(vector_test, 'remote', remote)
+    assert await vector_test.stage_model(None, model) == dict(model_path='/inference/merged', fingerprint=digest)
+    assert calls == [('pack', True), ('transfer', True), ('prepare', False), ('transfer', False), ('receive', False)]
+
+
 def test_vector_ids_separate_asset_content_model_and_dataset():
     from types import SimpleNamespace
 

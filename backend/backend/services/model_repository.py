@@ -103,7 +103,7 @@ def check_space(path,size):
     if shutil.disk_usage(path).free<size+64*1024**2:raise HTTPException(409,'模型仓库磁盘空间不足')
 
 
-def validate_files(rows,entry,allow_empty=False):
+def validate_files(rows,entry,allow_empty=False,*,enforce_upload_limit=True):
     if not rows or len(rows)>500:raise HTTPException(422,'请选择1至500个模型文件')
     names=[];total=0
     for row in rows:
@@ -115,7 +115,7 @@ def validate_files(rows,entry,allow_empty=False):
         names.append(key);total+=row['bytes']
         if not re.fullmatch('[a-f0-9]{64}',row.get('sha256','')):raise HTTPException(422,'模型文件SHA256无效')
     if entry not in {row['path'] for row in rows}:raise HTTPException(422,'主文件未包含在上传或导出清单中')
-    if total>settings.MAX_ARCHIVE_UPLOAD_SIZE:raise HTTPException(413,'模型文件总大小超过仓库上传限制')
+    if enforce_upload_limit and total>settings.MAX_ARCHIVE_UPLOAD_SIZE:raise HTTPException(413,'模型文件总大小超过仓库上传限制')
     return total
 
 

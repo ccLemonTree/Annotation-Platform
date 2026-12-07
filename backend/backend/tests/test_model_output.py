@@ -43,10 +43,11 @@ async def test_cross_server_merge_uses_training_artifacts_without_target_paths(m
     monkeypatch.setattr(training_runs,'server_snapshot',server)
     id=uuid4()
     config,source,_=await model_output.configuration(None,SimpleNamespace(tenant_id=1),parent,
-        request(format='merge',source_path='/pv/runs/old/train/checkpoint-40'),id)
+        request(format='merge',source_path='/pv/runs/old/train/checkpoint-40',image='target-swift-image'),id)
     assert source['merge_inputs']=={'base':'base/config.json','adapter':'checkpoint-40/adapter_config.json'}
     assert config['model_path']==f'/data/exports/{id}/base'
     assert config['adapter_path']==f'/data/exports/{id}/adapter'
+    assert config['image']=='target-swift-image'
 
 
 def test_onnx_precheck_waits_for_training_checkpoint_transfer(monkeypatch,tmp_path):

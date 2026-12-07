@@ -100,7 +100,7 @@ export function CreateValidationRun({ dataset, projectId, initialTrainingRunId, 
     let active = true;
     Promise.all([getTrainingRun(effectiveRunId), getTrainingArtifacts(effectiveRunId).catch(() => ({ files: [], truncated: false }))])
       .then(([run, art]) => {
-        if (!active || run.config.execution_backend === 'k8s') return;
+        if (!active) return;
         let names = run.config.selected_labels || run.source.labels || [];
         if (!names.length) {
           try {
@@ -117,7 +117,7 @@ export function CreateValidationRun({ dataset, projectId, initialTrainingRunId, 
           ...(form.getFieldValue('name') ? {} : { name: `${run.name} 验证` }),
           checkpoint: {
             training_run_id: run.id,
-            server_id: run.server.id,
+            server_id: run.config.execution_backend === 'k8s' ? undefined : run.server.id,
             kind: run.kind,
             image: run.config.image,
             weight_path: weightPath,

@@ -19,7 +19,6 @@ async def configuration(db,user,parent,request,id):
     k8s=parent.config.get('execution_backend')=='k8s'
     supported=('swift_sft','wemm') if merge else ('yolo26','rfdetr_medium','rfdetr_large','rfdetr_2xlarge')
     if parent.kind not in supported:raise HTTPException(422,'此训练器不支持所选导出/合并格式')
-    if merge and k8s and parent.status!='completed':raise HTTPException(409,'请先完成来源训练再合并 LoRA')
     if merge and parent.config['parameters'].get('tuner_type')!='lora':
         raise HTTPException(422,'仅LoRA微调需要合并；全参数训练已是完整模型')
     if not merge and PurePosixPath(request.source_path).suffix.lower() not in ('.pt','.pth','.onnx'):
@@ -28,11 +27,12 @@ async def configuration(db,user,parent,request,id):
         raise HTTPException(422,'已有ONNX请选择TensorRT构建')
     artifact_root=PurePosixPath(parent.output_dir)/parent.config['output_subdir'] if merge else None
     adapter=PurePosixPath(request.source_path)
-    managed=merge and parent.status=='completed' and adapter.is_relative_to(artifact_root)
+    training_adapter=merge and adapter.is_relative_to(artifact_root)
+    if training_adapter and (k8s or request.server_id!=parent.server['id']) and parent.status!='completed':
+        raise HTTPException(409,'请先完成来源训练，再将 LoRA 产物传至执行服务器')
+    managed=training_adapter and parent.status=='completed'
     if merge and not managed and request.server_id!=parent.server['id'] and not request.base_model_path:
         raise HTTPException(422,'切换服务器后须填写目标服务器上的基础模型目录；平台不自动传输权重')
-    if merge and request.image and request.image!=parent.config['image']:
-        raise HTTPException(422,'LoRA合并必须沿用此任务的训练镜像')
     server=await training_runs.server_snapshot(db,request.server_id,user.tenant_id)
     source_server=server
     kind='model_merge' if merge else 'model_export'
@@ -43,7 +43,7 @@ async def configuration(db,user,parent,request,id):
         model_path=(request.base_model_path or parent.config['model_path']) if merge else request.source_path,
         adapter_path=request.source_path if merge else '',dataset_path='',parameters={},mounts=[],
         snapshot_id=None,gpu_uuids=[] if request.format=='onnx' else [request.gpu_uuid],output_root=request.output_root,output_subdir='result',
-        image=parent.config['image'] if merge else request.image or EXPORT_IMAGE,
+        image=request.image or (parent.config['image'] if merge else EXPORT_IMAGE),
         shm_size_gb=4,environment={'CUDA_VISIBLE_DEVICES':'0','HF_HUB_OFFLINE':'1','TRANSFORMERS_OFFLINE':'1'})
     if request.format=='onnx':config['environment'].update(CUDA_VISIBLE_DEVICES='',NVIDIA_VISIBLE_DEVICES='void')
     if request.format=='tensorrt':

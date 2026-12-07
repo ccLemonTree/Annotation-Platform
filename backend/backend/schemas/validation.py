@@ -27,7 +27,8 @@ class CheckpointInput(BaseModel):
     @model_validator(mode='after')
     def valid_checkpoint(self):
         multimodal=self.kind in ('caption','embedding')
-        self.image=self.image or (SWIFT_IMAGE if multimodal else LIGHTLY_IMAGE if self.kind=='dinov3_vits16_ltdetr' else UNIFIED_TRAINING_IMAGE if self.kind=='rfdetr_large' else DETECTION_IMAGE)
+        if not self.training_run_id:
+            self.image=self.image or (SWIFT_IMAGE if multimodal else LIGHTLY_IMAGE if self.kind=='dinov3_vits16_ltdetr' else UNIFIED_TRAINING_IMAGE if self.kind=='rfdetr_large' else DETECTION_IMAGE)
         if not multimodal and (not self.weight_path.lower().endswith(('.pt','.pth','.ckpt')) or self.base_model_path or self.model_type):
             raise ValueError('检测任务需要检测权重文件，不支持基础模型目录参数')
         if self.base_model_path:

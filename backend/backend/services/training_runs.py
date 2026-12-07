@@ -100,7 +100,7 @@ async def _release_clean_db(db):
         await db.commit()
 
 
-async def remote_direct(db,run,action,**values):
+async def remote_direct(db,run,action,*,retain_transaction=False,**values):
     if run.config.get('execution_backend')=='k8s':
         from services.k8s_training_recipes import build_assets
         payload=dict(action=action,run_id=str(run.id),config=run.config,**values)
@@ -110,7 +110,7 @@ async def remote_direct(db,run,action,**values):
         if action=='start':
             payload['assets']=build_assets(run.config)
             if run.config.get('snapshot_id'):payload['snapshot_hash']=run.source['sha256']
-        await _release_clean_db(db)
+        if not retain_transaction:await _release_clean_db(db)
         return await asyncio.to_thread(bridge,K8S_SERVER['name'],dict(executor='k8s_training',payload=payload))
     conn=await connection(db,run)
     server_name='platform_training' if conn else run.server['name']
@@ -123,7 +123,7 @@ async def remote_direct(db,run,action,**values):
         if action in ('precheck','start'):payload['bundled_module']=BUNDLED_DETECTION[run.config['kind']]['module']
     elif action in ('dataset','precheck','start') and run.config.get('kind') not in ('swift_sft','wemm','custom'):
         payload['dataset_code']=(ROOT/'services/training_dataset.py').read_text(encoding='utf-8')
-    await _release_clean_db(db)
+    if not retain_transaction:await _release_clean_db(db)
     return await asyncio.to_thread(bridge,server_name,dict(connection=conn,payload=payload))
 
 
@@ -275,9 +275,9 @@ def validate_artifact_path(path: str) -> str:
     return path
 
 
-async def artifact_metadata(db,run,path):
+async def artifact_metadata(db,run,path,**remote_options):
     validate_artifact_path(path)
-    metadata=await remote(db,run,'artifact',path=path)
+    metadata=await remote(db,run,'artifact',path=path,**remote_options)
     expected=str(PurePosixPath(run.output_dir)/run.config['output_subdir']/path)
     logical=metadata.get('logical_path') if run.config.get('execution_backend')=='k8s' else metadata.get('path')
     if logical!=expected or metadata.get('bytes',-1)<0 or len(metadata.get('sha256',''))!=64:

@@ -12,8 +12,8 @@ import zipfile
 from fastapi import HTTPException
 from sqlalchemy import select
 from models.validation import ValidationRun, ValidationItem, ValidationSet
-from models.training_run import TrainingRun
 from services import training_runs, gpu_servers
+from services.checkpoint_executor import manifest_sha256
 from services.gpu_reservations import assert_free
 
 ROOT=Path(__file__).resolve().parents[1]
@@ -44,6 +44,38 @@ async def remote(db,run,action,**values):
         dict(connection=connection,executor='validation',payload=payload))
 
 
+async def source_receipt(db, training, config, **remote_options):
+    relative = PurePosixPath(config['weight_path']).relative_to(
+        PurePosixPath(training.output_dir)/training.config['output_subdir'])
+    if config['kind'] not in ('caption', 'embedding'):
+        receipt = await training_runs.artifact_metadata(db, training, str(relative), **remote_options)
+        return receipt, receipt['sha256']
+    from services.model_repository import validate_files
+    directory = '' if relative == PurePosixPath('.') else training_runs.validate_artifact_path(str(relative))
+    entry = 'adapter_config.json' if config.get('base_model_path') else 'config.json'
+    try:
+        listing = await training_runs.remote(db, training, 'model_directory',
+            input_kind='adapter', path=directory, entry=entry, **remote_options)
+    except HTTPException as error:
+        hint = '如为 LoRA，请填写验证服务器上的基础模型目录。' if not config.get('base_model_path') else ''
+        raise HTTPException(error.status_code, f'无法读取训练模型目录中的 {entry}。{hint} {error.detail}') from error
+    files = listing['files']
+    size = validate_files(files, entry, allow_empty=True, enforce_upload_limit=False)
+    if entry == 'config.json' and any(row['path'] == 'adapter_config.json' for row in files):
+        raise HTTPException(422, '此权重是 LoRA，请填写验证服务器上的基础模型目录')
+    return dict(directory=relative, files=files, bytes=size), manifest_sha256(files)
+
+
+async def probe(db, run):
+    config = run.model_snapshot['checkpoint']
+    if not config.get('transfer_weight'):
+        return await remote(db, run, 'probe')
+    training = await training_runs.scoped(db, UUID(config['training_run_id']), run.tenant_id)
+    receipt, digest = await source_receipt(db, training, config, retain_transaction=True)
+    metadata = await remote(db, run, 'probe', source_sha256=digest)
+    return {**metadata, 'source_sha256': digest, 'source_bytes': receipt['bytes']}
+
+
 async def snapshot(db,user,request,*,preview=False):
     config=request.model_dump(mode='json')
     if request.training_run_id:
@@ -52,13 +84,17 @@ async def snapshot(db,user,request,*,preview=False):
         root=PurePosixPath(training.output_dir)/training.config['output_subdir']
         if not PurePosixPath(request.weight_path).is_relative_to(root):raise HTTPException(400,'权重不属于所选训练任务输出目录')
         expected=('embedding' if training.config.get('parameters',{}).get('task_type')=='embedding' or training.kind=='wemm' else 'caption') if training.kind in ('swift_sft','wemm') else training.kind
-        if request.kind!=expected or request.server_id!=training.server['id']:raise HTTPException(400,'训练任务、服务器或模型类型不匹配')
-        config['image']=training.config['image']
+        if request.kind!=expected:raise HTTPException(400,'模型类型与训练任务不匹配')
+        config['image']=config['image'] or training.config['image']
+        if training.config.get('execution_backend')=='k8s' or request.server_id!=training.server['id']:
+            config['transfer_weight']=True
+        else:
+            await training_runs.connection(db,training)
     server=await training_runs.server_snapshot(db,request.server_id,user.tenant_id)
     if server['id']!='default':await gpu_servers.scoped_server(db,UUID(server['id']),user.tenant_id,lock=True)
     config['server']=server
     proxy=SimpleNamespace(id=uuid4(),tenant_id=user.tenant_id,config={},model_snapshot={'checkpoint':config,'execution':{'id':str(uuid4())}})
-    metadata=await remote(db,proxy,'probe')
+    metadata=await probe(db,proxy)
     if len(metadata.get('weight_sha256',''))!=64 or not metadata.get('image_digest','').startswith('sha256:'):raise HTTPException(502,'权重或镜像校验信息无效')
     await assert_free(db,[config['device']])
     return dict(source='checkpoint',id=metadata['weight_sha256'],revision=1,name=PurePosixPath(config['weight_path']).name,
@@ -81,6 +117,41 @@ async def stop(db,run):
     run.model_snapshot={**run.model_snapshot,'execution':{**run.model_snapshot['execution'],'active':False}}
     directory=result_directory(run)
     if directory.exists():await asyncio.to_thread(shutil.rmtree,directory)
+
+
+async def copy_weight(sessions, run, temp, target, connection):
+    config = run.model_snapshot['checkpoint']
+    async with sessions() as db:
+        await active(db, run)
+        training = await training_runs.scoped(db, UUID(config['training_run_id']), run.tenant_id)
+        receipt, digest = await source_receipt(db, training, config)
+        if digest != config['source_sha256'] or receipt['bytes'] != config['source_bytes']:
+            raise HTTPException(409, '训练权重已变化，请重新选择权重并创建验证任务')
+        files = receipt.get('files')
+        required = receipt['bytes']+(max(row['bytes'] for row in files) if files else 0)
+        if shutil.disk_usage(temp).free < required+64*1024**2:
+            raise HTTPException(409, '平台中转磁盘空间不足，无法传输训练权重')
+        package = temp/'checkpoint';local = temp/'checkpoint-file'
+        if files:
+            with zipfile.ZipFile(package, 'w', zipfile.ZIP_STORED) as archive:
+                for row in files:
+                    await active(db, run)
+                    source = await training_runs.artifact_metadata(db, training, str(receipt['directory']/row['path']))
+                    if any(source[key] != row[key] for key in ('bytes', 'sha256')):
+                        raise HTTPException(409, '训练模型目录已变化，请重新创建验证任务')
+                    await training_runs.fetch_artifact(db, training, source, local)
+                    await asyncio.to_thread(archive.write, local, row['path'])
+                    local.unlink()
+        else:
+            await training_runs.fetch_artifact(db, training, receipt, package)
+        await active(db, run)
+    server = config['server']['name']
+    upload = asyncio.create_task(asyncio.to_thread(training_runs.bridge, 'platform_training' if connection else server,
+        dict(connection=connection, upload=dict(localPath=str(package), remotePath=target+'/checkpoint.part'))))
+    try:await asyncio.shield(upload)
+    except asyncio.CancelledError:
+        await upload
+        raise
 
 
 async def prepare(sessions,run):
@@ -111,18 +182,35 @@ async def prepare(sessions,run):
             current=await active(db,run);staged=await remote(db,current,'stage')
             connection=await training_runs.connection(db,SimpleNamespace(server=current.model_snapshot['checkpoint']['server'],tenant_id=current.tenant_id))
             server=current.model_snapshot['checkpoint']['server']['name']
+        transfer=run.model_snapshot['checkpoint'].get('transfer_weight')
         try:
-            await asyncio.to_thread(training_runs.bridge,'platform_training' if connection else server,
-                dict(connection=connection,upload=dict(localPath=str(archive),remotePath=staged['directory']+'/input.zip')))
-        except HTTPException as error:
-            raise HTTPException(error.status_code,'验证图片包上传失败，尚未启动推理：'+str(error.detail)) from error
-        async with sessions() as db:
-            current=await active(db,run)
-            script='multimodal_predict.py' if run.model_snapshot['checkpoint']['kind'] in ('caption','embedding') else 'checkpoint_predict.py'
-            await remote(db,current,'start',archive_sha256=digest,script=(ROOT/'services'/script).read_text('utf-8'))
-            current=await active(db,run)
-            current.model_snapshot={**current.model_snapshot,'execution':{**current.model_snapshot['execution'],'prepared':True}}
-            await db.commit();run.model_snapshot=current.model_snapshot
+            if transfer:
+                expected='/ai/chen/validation/runs/'+str(UUID(run.model_snapshot['execution']['id']))
+                if staged.get('directory')!=expected:raise HTTPException(502,'训练权重暂存目录与验证任务不符')
+                try:
+                    await copy_weight(sessions,run,Path(temp),expected,connection)
+                except HTTPException as error:
+                    raise HTTPException(error.status_code,'训练权重传输失败：'+str(error.detail)) from error
+            try:
+                await asyncio.to_thread(training_runs.bridge,'platform_training' if connection else server,
+                    dict(connection=connection,upload=dict(localPath=str(archive),remotePath=staged['directory']+'/input.zip')))
+            except HTTPException as error:
+                raise HTTPException(error.status_code,'验证图片包上传失败，尚未启动推理：'+str(error.detail)) from error
+            async with sessions() as db:
+                current=await active(db,run)
+                script='multimodal_predict.py' if run.model_snapshot['checkpoint']['kind'] in ('caption','embedding') else 'checkpoint_predict.py'
+                await remote(db,current,'start',archive_sha256=digest,script=(ROOT/'services'/script).read_text('utf-8'))
+                current=await active(db,run)
+                current.model_snapshot={**current.model_snapshot,'execution':{**current.model_snapshot['execution'],'prepared':True}}
+                await db.commit();run.model_snapshot=current.model_snapshot
+        except HTTPException:
+            if transfer:
+                async with sessions() as db:
+                    current=await db.get(ValidationRun,run.id)
+                    # A successful stop may have preceded the end of the upload.
+                    if not current or current.status=='canceled' or current.model_snapshot['execution']['id']!=run.model_snapshot['execution']['id']:
+                        await remote(db,run,'stop')
+            raise
 
 
 async def collect_results(sessions,run):

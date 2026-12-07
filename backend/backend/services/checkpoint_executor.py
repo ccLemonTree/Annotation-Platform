@@ -3,7 +3,8 @@ import base64
 import hashlib
 import json
 import os
-from pathlib import Path
+from pathlib import Path, PurePosixPath
+import shutil
 import stat
 import subprocess
 import sys
@@ -43,6 +44,52 @@ def weight_identity(config):
     return digest.hexdigest()
 
 
+def manifest_sha256(files):
+    digest=hashlib.sha256()
+    for row in sorted(files,key=lambda item:item['path']):
+        digest.update((row['path']+'\0'+row['sha256']+'\n').encode())
+    return digest.hexdigest()
+
+
+def transferred_identity(config,source_sha256):
+    if config['kind'] not in ('caption','embedding'):
+        return source_sha256
+    base=weight_identity({**config,'weight_path':None})
+    return hashlib.sha256((source_sha256+base).encode()).hexdigest()
+
+
+def receive_weight(root,config):
+    package=root/'checkpoint.part'
+    if package.is_symlink() or not package.is_file():raise ValueError('暂存权重不存在或包含符号链接')
+    directory=root/'weights';directory.mkdir()
+    if config['kind'] not in ('caption','embedding'):
+        if package.stat().st_size!=config['source_bytes'] or sha(package)!=config['source_sha256']:
+            raise ValueError('暂存权重SHA256不一致')
+        weight=directory/('model'+Path(config['weight_path']).suffix)
+        package.rename(weight)
+        return weight,config['source_sha256']
+    weight=directory/'model';weight.mkdir()
+    with zipfile.ZipFile(package) as archive:
+        rows=archive.infolist()
+        if not 1<=len(rows)<=500 or sum(row.file_size for row in rows)!=config['source_bytes']:
+            raise ValueError('模型目录传输清单大小不一致')
+        files=[]
+        for row in rows:
+            name=row.filename
+            if any(part in ('','.','..') for part in name.split('/')) or '\\' in name or ':' in name or (
+                    stat.S_ISLNK(row.external_attr>>16) or row.compress_type!=zipfile.ZIP_STORED):
+                raise ValueError('模型目录传输路径非法')
+            destination=weight.joinpath(*PurePosixPath(name).parts)
+            destination.parent.mkdir(parents=True,exist_ok=True)
+            with archive.open(row) as source,destination.open('xb') as target:
+                shutil.copyfileobj(source,target)
+            files.append(dict(path=name,sha256=sha(destination)))
+        digest=manifest_sha256(files)
+        if digest!=config['source_sha256']:raise ValueError('暂存模型目录SHA256不一致')
+    package.unlink()
+    return weight,digest
+
+
 def state(name,run_id,execution):
     if not docker(['ps','-a','--filter','name=^/'+name+'$','--format','{{.ID}}']).stdout.strip():return None
     value=json.loads(docker(['inspect',name]).stdout)[0]
@@ -56,9 +103,13 @@ def execute(payload):
     action=payload['action'];config=payload['config']
     weight=Path(config['weight_path'])
     if action=='probe':
-        if not weight.exists() or weight.is_symlink():raise ValueError('权重不存在或是符号链接')
+        if config.get('transfer_weight'):
+            identity=transferred_identity(config,payload['source_sha256'])
+        else:
+            if not weight.exists() or weight.resolve()!=weight:raise ValueError('权重不存在或路径包含符号链接')
+            identity=weight_identity(config)
         image=json.loads(docker(['image','inspect',config['image']]).stdout)[0]['Id']
-        return dict(weight_sha256=weight_identity(config),image_digest=image)
+        return dict(weight_sha256=identity,image_digest=image)
     run_id=str(UUID(payload['run_id']));execution=str(UUID(payload['execution']))
     root=Path('/ai/chen/validation/runs')/execution
     if root.resolve()!=root:raise ValueError('验证目录不能包含符号链接')
@@ -79,12 +130,11 @@ def execute(payload):
             if found and found['State']['Running']:docker(['stop','--time','10',name],timeout=25)
             found=state(name,run_id,execution)
             if found and found['State']['Running']:raise ValueError('尚未确认验证容器停止')
-            import shutil
-            inputs=root/'input'
-            if inputs.exists():
-                if inputs.is_symlink() or inputs.resolve().parent!=root:raise ValueError('临时验证图片目录越界，拒绝清理')
-                shutil.rmtree(inputs)
+            for temporary in (root/'input',root/'weights'):
+                if temporary.is_symlink():raise ValueError('验证临时目录包含符号链接，拒绝清理')
+                if temporary.exists():shutil.rmtree(temporary)
             (root/'input.zip').unlink(missing_ok=True)
+            (root/'checkpoint.part').unlink(missing_ok=True)
         return dict(stopped=True)
     if action=='start':
         import fcntl
@@ -93,7 +143,13 @@ def execute(payload):
             if (root/'.canceled').exists():raise ValueError('此轮验证已取消')
             found=state(name,run_id,execution)
             if found:return dict(started=True)
-            if weight_identity(config)!=config['weight_sha256']:raise ValueError('权重已变化，请新建任务')
+            if config.get('transfer_weight'):
+                weight,digest=receive_weight(root,config)
+                identity=transferred_identity(config,digest)
+            else:
+                if weight.resolve()!=weight:raise ValueError('权重路径包含符号链接')
+                identity=weight_identity(config)
+            if identity!=config['weight_sha256']:raise ValueError('权重已变化，请新建任务')
             if sha(root/'input.zip')!=payload['archive_sha256']:raise ValueError('验证图片包哈希不一致')
             with zipfile.ZipFile(root/'input.zip') as archive:
                 members=archive.infolist()
@@ -122,6 +178,8 @@ def execute(payload):
                 '--mount','type=bind,src='+str(weight)+',dst=/weights/model'+('' if multimodal else weight.suffix)+',readonly',
                 '--env','HF_HUB_OFFLINE=1','--env','TRANSFORMERS_OFFLINE=1','--env','OMP_NUM_THREADS=4',
                 '--workdir','/job','--entrypoint','python3']
+            if config.get('transfer_weight'):
+                args+=['--mount','type=bind,src='+str(root/'weights')+',dst=/job/weights,readonly']
             if config['device']!='cpu':args+=['--gpus','device='+config['device']]
             if config.get('base_model_path'):args+=['--mount','type=bind,src='+config['base_model_path']+',dst=/weights/base,readonly']
             args+=[config['image_digest'],'-u','/job/predict.py']
