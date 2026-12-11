@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from 'react';
-import { Alert, App, Button, Checkbox, Input, InputNumber, Modal, Select, Space, Spin, Table } from 'antd';
+import { Alert, App, Button, Checkbox, Input, InputNumber, Modal, Select, Space, Spin, Table, Typography } from 'antd';
 import { isAxiosError } from 'axios';
 import apiClient from '../api/client';
 
@@ -10,6 +10,45 @@ type Summary = { labels: string[]; all: { images: number; images_by_label: Recor
 export type ExportScope = {work_job_id?:string;image_kind:'all'|'originals'|'crops'};
 
 const readable = (data: Record<string, unknown>) => Object.entries(data || {}).map(([key, value]) => `${key}: ${value}`).join(' · ');
+const yoloValidationFiles = 'images/val/example.jpg\nlabels/val/example.txt\ndata.yaml';
+const validationFormatHelp = {
+  yolo: {
+    summary: 'YOLO 检测：images 与 labels 目录下的图片和 TXT 按相对路径及文件名配对，检测框坐标归一化。',
+    example: `${yoloValidationFiles}
+
+data.yaml
+names: [smoke]
+
+labels/val/example.txt
+0 0.50 0.50 0.40 0.30`,
+  },
+  yolo_pose: {
+    summary: 'YOLO Pose：图片与 TXT 同名，每行在检测框之后填写归一化关键点坐标，关键点数量和名称需与项目一致。',
+    example: `${yoloValidationFiles}
+
+data.yaml
+names: [smoke]
+kpt_shape: [1, 3]
+kpt_names: {0: [烟雾根部]}
+
+labels/val/example.txt
+0 0.50 0.50 0.40 0.30 0.35 0.60 2
+
+最后三列为 x、y、可见性（0 未标注，1 遮挡，2 可见）。`,
+  },
+  coco: {
+    summary: 'COCO：标注 JSON 须列出压缩包内的全部图片，文件路径和尺寸需匹配，检测框使用像素坐标。',
+    example: `images/example.jpg
+annotations/instances_val.json
+
+annotations/instances_val.json
+{
+  "images": [{"id": 1, "file_name": "images/example.jpg", "width": 640, "height": 480}],
+  "categories": [{"id": 1, "name": "smoke"}],
+  "annotations": [{"id": 1, "image_id": 1, "category_id": 1, "bbox": [160, 120, 240, 180]}]
+}`,
+  },
+};
 
 async function failureReason(failure: unknown, fallback: string) {
   if (!isAxiosError(failure)) return fallback;
@@ -42,6 +81,7 @@ export default function ProjectExport({ projectId, scope, hasKeypoints, onFrozen
   const checkingSimilarImages=selection.group_similar||selection.check_duplicates;
   const packageTimeout = splitEnabled&&selection.group_similar ? 1800000 : 600000;
   const splitModeId=`export-split-mode-${projectId}`;
+  const validationHelpId=`export-validation-format-${projectId}`;
   const counts=report?.images_by_split as Partial<Record<Split,number>>|undefined;
   const missingTrainingSplits=(['train','val'] as const).filter(split=>!counts?.[split]);
   const pending=(report?.review_counts as {pending?:number}|undefined)?.pending || 0;
@@ -178,7 +218,15 @@ export default function ProjectExport({ projectId, scope, hasKeypoints, onFrozen
         {customVal&&<label>项目图片测试集 % <InputNumber aria-label="项目图片测试集比例（%）" min={0} max={99} precision={0} disabled={busy} value={testPercent} onChange={value=>setTestPercent(value??0)}/></label>}
       </Space>
       {customVal&&<Space orientation="vertical" style={{ display:'flex', marginTop:12 }}>
-        <label>上传外部验证集 <Input type="file" accept=".zip,.tar,.tar.gz" disabled={busy} onChange={event=>{const file=event.target.files?.[0];event.target.value='';if(file)void uploadValidation(file);}} /></label>
+        <label>上传外部验证集 <Input type="file" accept=".zip,.tar,.tar.gz" aria-describedby={validationHelpId} disabled={busy} onChange={event=>{const file=event.target.files?.[0];event.target.value='';if(file)void uploadValidation(file);}} /></label>
+        <div id={validationHelpId}>
+          <Typography.Text type="secondary">支持 ZIP、TAR、TAR.GZ，标注中的类别名称须与项目一致。</Typography.Text>
+          <div>{validationFormatHelp[format].summary}</div>
+        </div>
+        <details>
+          <summary>目录和标注示例</summary>
+          <pre style={{ whiteSpace: 'pre-wrap', overflowWrap: 'anywhere' }}>{validationFormatHelp[format].example}</pre>
+        </details>
         {upload&&<Alert type="success" showIcon title={`外部验证集 ${upload.image_count} 张`}
           description={<><div>各类图片数 {readable(upload.images_by_label)}</div><div>类别映射 {readable(upload.label_mapping)}</div>{upload.kpt_shape&&<div>每框 {upload.kpt_shape[0]} 个关键点</div>}</>}
           action={<Button disabled={busy} onClick={()=>setUpload(null)}>清除</Button>}/>}

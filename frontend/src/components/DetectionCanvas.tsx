@@ -60,9 +60,12 @@ export default function DetectionCanvas({ image, width, height, boxes, selected,
         onSelect(hits[(hits.indexOf(selected) + 1) % hits.length]); return;
       }
       if (tool === 'keypoint') {
-        if (!boxes[selected] || raw.x < 0 || raw.y < 0 || raw.x > width || raw.y > height) return;
+        if (raw.x < 0 || raw.y < 0 || raw.x > width || raw.y > height) return;
+        if (!boxes[index]) index = hits[0] ?? (boxes.length === 1 ? 0 : -1);
+        if (!boxes[index]) return;
         pointName = (event.target as Element).getAttribute('data-keypoint') || keypoint;
         if (!pointName) return;
+        if (index !== selected) onSelect(index);
         mode = 'keypoint';
       } else if (handle && !event.shiftKey) mode = 'resize';
       else if (event.shiftKey || (tool === 'draw' && !hits.length)) {
