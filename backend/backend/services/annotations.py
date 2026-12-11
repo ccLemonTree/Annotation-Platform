@@ -36,9 +36,36 @@ async def register_detection_labels(db, project, boxes):
         # Production sessions disable autoflush; save_annotation reloads the locked project.
         await db.flush()
 
-def detection_boxes(data, width, height, labels=None, *, allow_unassigned=False):
+def validate_keypoints(points, width, height, allowed=None, *, previous=()):
+    if not isinstance(points, list) or len(points) > 50:
+        raise HTTPException(400, '每个框的关键点必须为最多50项的列表')
+    names = set()
+    for point in points:
+        if not isinstance(point, dict):
+            raise HTTPException(400, '关键点必须是对象')
+        name, visibility = point.get('name'), point.get('visibility')
+        if not isinstance(name, str) or name != name.strip() or not 1 <= len(name) <= 100 or name in names:
+            raise HTTPException(400, '关键点名称必须非空且不重复')
+        if allowed is not None and name not in allowed and point not in previous:
+            raise HTTPException(400, '关键点名称不在项目配置中')
+        if type(visibility) is not int or visibility not in (0, 1, 2):
+            raise HTTPException(400, '关键点可见性必须为0、1或2')
+        for value, limit in ((point.get('x'), width), (point.get('y'), height)):
+            if type(value) not in (int, float) or not -math.inf < value < math.inf or (
+                visibility and not 0 <= value <= limit
+            ):
+                raise HTTPException(400, '关键点坐标必须为有限数字，已标点必须位于图片内')
+        names.add(name)
+
+
+def detection_boxes(data, width, height, labels=None, *, allow_unassigned=False, keypoint_names=None,
+                    previous_boxes=()):
     if not width or not height or not isinstance(data, dict) or not isinstance(data.get('boxes'), list):
         raise HTTPException(400, '检测标注需要图片尺寸和boxes列表')
+    retired = [
+        point for box in previous_boxes if isinstance(box.get('keypoints'), list)
+        for point in box['keypoints'] if isinstance(point, dict) and point.get('name') not in keypoint_names
+    ] if keypoint_names is not None else []
     for box in data['boxes']:
         if not isinstance(box, dict) or not isinstance(box.get('label'), str) or not box['label'].strip():
             raise HTTPException(400, '每个框必须有类别名称')
@@ -52,6 +79,8 @@ def detection_boxes(data, width, height, labels=None, *, allow_unassigned=False)
         x, y, w, h = values
         if x < 0 or y < 0 or w <= 0 or h <= 0 or x + w > width or y + h > height:
             raise HTTPException(400, '框必须位于图片内且宽高大于零')
+        if 'keypoints' in box:
+            validate_keypoints(box['keypoints'], width, height, keypoint_names, previous=retired)
     return data['boxes']
 
 async def locked_annotation(db, annotation_id, tenant_id):
@@ -87,7 +116,7 @@ async def sync_state(db, asset):
             annotated_count=Project.annotated_count + delta, reviewed_count=Project.reviewed_count + reviewed_delta))
 
 async def save_annotation(db, asset, data, base_version, user_id, source='manual', workflow_attribute_schema=None, kind=None,
-                          allow_crop_source=False):
+                          allow_crop_source=False, reset_review_kind=None):
     project = await db.scalar(_lock_project_shared(
         select(Project).where(Project.id == asset.project_id, project_condition(db)), db
     ).execution_options(populate_existing=True))
@@ -136,7 +165,8 @@ async def save_annotation(db, asset, data, base_version, user_id, source='manual
         imported_boxes = (previous.annotation_data.get('boxes', []) if previous else [])
         unresolved = {(box['label'], box['yolo_class_id']) for box in imported_boxes if 'yolo_class_id' in box}
         detection_boxes(data, asset.width, asset.height, labels if isinstance(labels, list) else None,
-                        allow_unassigned=source=='import_yolo' or bool(unresolved))
+                        allow_unassigned=source=='import_yolo' or bool(unresolved),
+                        keypoint_names=(project.label_schema or {}).get('keypoints'), previous_boxes=imported_boxes)
         if unresolved and any('yolo_class_id' in box for box in data['boxes']) and 'import_source' in previous.annotation_data:
             data={**data,'import_source':previous.annotation_data['import_source']}
         if source!='import_yolo' and any(
@@ -168,7 +198,7 @@ async def save_annotation(db, asset, data, base_version, user_id, source='manual
         original=previous.annotation_data if previous else {}
         for item,fields in KIND_FIELDS.items():
             unchanged=all(data.get(key)==original.get(key) for key in fields)
-            preserved=previous is not None and item!=kind and unchanged
+            preserved=previous is not None and item not in (kind, reset_review_kind) and unchanged
             statuses[item]=(previous.status_for(item) or 'pending') if preserved else 'pending'
             if item=='detection':
                 statuses['detection_source']=((previous.review_by_kind or {}).get('detection_source') or previous.annotation_source) if preserved else source

@@ -166,8 +166,12 @@ async def configuration(db,user,request,saved_trainer=None,previous=None):
             request=TrainingCreate.model_validate(request.model_dump(),context={'parameters':parameters})
         except ValidationError as error:
             raise HTTPException(422,error.errors(include_url=False,include_context=False,include_input=False)) from None
-    if not request.snapshot_id:raise HTTPException(422,'新建或修改训练配置仅支持平台冻结导出，请选择项目冻结版本')
     config=effective_config(request)
+    if not request.snapshot_id:
+        if request.kind!='yolo_pose':
+            raise HTTPException(422,'新建或修改训练配置仅支持平台冻结导出，请选择项目冻结版本')
+        server=dict(K8S_SERVER) if request.execution_backend=='k8s' else await server_snapshot(db,request.server_id,user.tenant_id,require_training=True)
+        return config,dict(kind='server',path=request.dataset_path,format='yolo_pose'),server
     snapshot=await db.scalar(select(ExportSnapshot).join(Project).where(ExportSnapshot.id==request.snapshot_id,Project.tenant_id==user.tenant_id).with_for_update(of=ExportSnapshot))
     if snapshot is None:raise HTTPException(404,'冻结导出不存在或不属于当前租户')
     manifest=await read_manifest(snapshot.manifest_path,snapshot.manifest)
@@ -196,6 +200,8 @@ async def configuration(db,user,request,saved_trainer=None,previous=None):
         raise HTTPException(400,'所选训练标签不在冻结数据集中')
     source=dict(kind='snapshot',id=str(snapshot.id),blob_path=snapshot.blob_path,sha256=snapshot.content_hash,
         format=snapshot.export_format,project_id=str(snapshot.project_id),labels=manifest.get('labels',[]))
+    if request.kind=='yolo_pose':
+        source.update(kpt_shape=manifest['kpt_shape'],keypoints=manifest['keypoints'])
     config.pop('repository_model_id',None)
     if request.repository_model_id:
         from services import model_repository
@@ -210,9 +216,9 @@ async def configuration(db,user,request,saved_trainer=None,previous=None):
     elif request.kind!='custom':
         config['runtime_dataset']=('/output/dataset/train.jsonl' if request.kind in ('swift_sft','wemm') else
             '/output/dataset' if request.kind=='yolo_classify' else
-            '/output/dataset/data.yaml' if request.kind=='yolo26' else '/output/dataset/rfdetr')
+            '/output/dataset/data.yaml' if request.kind in ('yolo26','yolo_pose') else '/output/dataset/rfdetr')
     if request.execution_backend=='k8s' and request.kind!='wemm':
-        config['runtime_dataset']='/output/prepared-dataset/data.yaml' if request.kind=='yolo26' else '/output/prepared-dataset'
+        config['runtime_dataset']='/output/prepared-dataset/data.yaml' if request.kind in ('yolo26','yolo_pose') else '/output/prepared-dataset'
     server=dict(K8S_SERVER) if request.execution_backend=='k8s' else await server_snapshot(db,request.server_id,user.tenant_id,require_training=True)
     return config,source,server
 

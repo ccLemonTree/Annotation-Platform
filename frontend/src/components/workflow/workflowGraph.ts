@@ -6,6 +6,7 @@ export const WORKFLOW_OPERATIONS: Record<WorkflowOperation, string> = {
   crop: '检测切图',
   detect: '目标检测筛选',
   preannotate: '目标检测预标注',
+  preannotate_keypoints: '大模型关键点预标注',
   ai_review: 'AI 审核',
   filter: '大模型筛选',
   quality: '大模型图片质量分析',
@@ -22,7 +23,7 @@ export const WORKFLOW_OPERATIONS: Record<WorkflowOperation, string> = {
 export type NodeCategory = 'model' | 'builtin' | 'branch' | 'script';
 
 export const MODEL_OPERATIONS: Set<WorkflowOperation> = new Set([
-  'crop', 'detect', 'preannotate', 'ai_review', 'filter', 'quality', 'caption', 'classify', 'attributes',
+  'crop', 'detect', 'preannotate', 'preannotate_keypoints', 'ai_review', 'filter', 'quality', 'caption', 'classify', 'attributes',
 ]);
 
 export function getNodeCategory(op: WorkflowOperation): NodeCategory {
@@ -60,6 +61,7 @@ export const NODE_MENU_GROUPS: { group: string; items: { operation: WorkflowOper
     items: [
       { operation: 'crop', label: '检测切图', hint: '检出目标并裁剪为独立子图传递给下游' },
       { operation: 'preannotate', label: '目标检测预标注', hint: '检测目标并将框写入待审核标注' },
+      { operation: 'preannotate_keypoints', label: '大模型关键点预标注', hint: '为检测框补标关键点，写入待审核标注' },
       { operation: 'detect', label: '目标检测筛选', hint: '仅保留检出目标的图片进入下一步' },
       { operation: 'ai_review', label: 'AI 审核', hint: '视觉大模型核验待审核正样本框' },
       { operation: 'attributes', label: '目标属性分析', hint: '按统一或分目标模板提取结构化属性' },
@@ -225,10 +227,11 @@ export function createDefaultStep(operation: WorkflowOperation, existing: Workfl
   }
 
   const isDet = operation === 'crop' || operation === 'detect' || operation === 'preannotate';
-  const needOpenai = operation === 'filter' || operation === 'quality' || operation === 'ai_review' || operation === 'classify';
+  const keypoints = operation === 'preannotate_keypoints';
+  const needOpenai = keypoints || operation === 'filter' || operation === 'quality' || operation === 'ai_review' || operation === 'classify';
   const candidate = models.find(m =>
     m.enabled !== false &&
-    m.kind === (isDet ? 'detection' : 'caption') &&
+    (m.kind === (isDet ? 'detection' : 'caption') || keypoints && m.kind === 'llm') &&
     (needOpenai ? m.protocol === 'openai_chat' : operation === 'attributes' ? ['openai_chat', 'jev_decide'].includes(m.protocol) : m.protocol !== 'jev_decide'),
   );
   return {

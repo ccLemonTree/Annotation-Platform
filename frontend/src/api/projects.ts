@@ -4,13 +4,15 @@ import apiClient from './client';
 export type TaskType = 'detection' | 'classification' | 'segmentation' | 'caption' | 'vector';
 export type ProjectStatus = 'draft' | 'active' | 'completed' | 'archived';
 
+export type ProjectLabelSchema = Record<string, unknown> & { keypoints?: string[] };
+
 export interface Project {
   id: string;
   tenant_id: number;
   project_name: string;
   task_type: TaskType;
   description: string | null;
-  label_schema: Record<string, unknown> | null;
+  label_schema: ProjectLabelSchema | null;
   status: ProjectStatus;
   total_assets: number;
   annotated_count: number;
@@ -22,16 +24,16 @@ export interface ProjectCreate {
   project_name: string;
   task_type?: TaskType;
   description?: string;
-  label_schema?: Record<string, unknown>;
+  label_schema?: ProjectLabelSchema;
 }
 export interface ProjectUpdate {
   project_name?: string;
   task_type?: TaskType;
   description?: string;
-  label_schema?: Record<string, unknown> | null;
+  label_schema?: ProjectLabelSchema | null;
   status?: ProjectStatus;
   label_renames?: Record<string, string>;
-  base_label_schema?: Record<string, unknown> | null;
+  base_label_schema?: ProjectLabelSchema | null;
 }
 export interface PaginatedResponse<T> {
   items: T[];

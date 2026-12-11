@@ -1,16 +1,17 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import type { PointerEvent as ReactPointerEvent,ReactNode } from 'react';
 import { Button, Space, Tag } from 'antd';
-import { hitBoxes, zoomView, labelColor } from './detectionEditor';
-import type { Box, View } from './detectionEditor';
+import { DetectionKeypoint } from './DetectionBoxOverlay';
+import { hitBoxes, zoomView, labelColor, translateKeypoints } from './detectionEditor';
+import type { Box, View, DetectionTool } from './detectionEditor';
 
 type Props = {
   image: string; width: number; height: number; boxes: Box[]; selected: number; label: string;
-  tool: 'draw' | 'select'; disabled: boolean; labels?: string[]; ariaLabel?:string; toolbarExtra?:ReactNode; onZoomIn?:()=>void;
+  tool: DetectionTool; keypoint?: string; keypointNames?: string[]; onFocusKeypoints?: () => void; disabled: boolean; labels?: string[]; ariaLabel?:string; toolbarExtra?:ReactNode; onZoomIn?:()=>void;
   onSelect: (index: number) => void; onChange: (boxes: Box[]) => void; onDragging: (value: boolean) => void;
 };
-type Drag = { pointerId: number; mode: 'pan' | 'draw' | 'move' | 'resize'; handle: string | null; start: { x: number; y: number }; view: View; inverse: DOMMatrix; index: number; before: Box[] };
-export default function DetectionCanvas({ image, width, height, boxes, selected, label, tool, disabled, labels, ariaLabel='检测画框区域', toolbarExtra, onZoomIn, onSelect, onChange, onDragging }: Props) {
+type Drag = { pointerId: number; mode: 'pan' | 'draw' | 'move' | 'resize' | 'keypoint'; handle: string | null; start: { x: number; y: number }; view: View; pointName?: string; inverse: DOMMatrix; index: number; before: Box[] };
+export default function DetectionCanvas({ image, width, height, boxes, selected, label, tool, keypoint, keypointNames, onFocusKeypoints, disabled, labels, ariaLabel='检测画框区域', toolbarExtra, onZoomIn, onSelect, onChange, onDragging }: Props) {
   const svg = useRef<SVGSVGElement>(null);
   const drag = useRef<Drag | null>(null);
   const preview = useRef<Box[] | null>(null);
@@ -50,6 +51,7 @@ export default function DetectionCanvas({ image, width, height, boxes, selected,
     const before = boxes.map(b => ({ ...b }));
     const handle = (event.target as Element).getAttribute('data-resize');
     let mode: Drag['mode'], index = selected;
+    let pointName: string | undefined;
     if (event.ctrlKey || event.metaKey || space.current || event.button === 1 || (disabled && event.pointerType === 'touch')) mode = 'pan';
     else {
       if (disabled) return;
@@ -57,7 +59,12 @@ export default function DetectionCanvas({ image, width, height, boxes, selected,
       if (event.altKey && hits.length) {
         onSelect(hits[(hits.indexOf(selected) + 1) % hits.length]); return;
       }
-      if (handle && !event.shiftKey) mode = 'resize';
+      if (tool === 'keypoint') {
+        if (!boxes[selected] || raw.x < 0 || raw.y < 0 || raw.x > width || raw.y > height) return;
+        pointName = (event.target as Element).getAttribute('data-keypoint') || keypoint;
+        if (!pointName) return;
+        mode = 'keypoint';
+      } else if (handle && !event.shiftKey) mode = 'resize';
       else if (event.shiftKey || (tool === 'draw' && !hits.length)) {
         if (!label || raw.x < 0 || raw.y < 0 || raw.x > width || raw.y > height) return;
         mode = 'draw'; index = boxes.length;
@@ -65,8 +72,9 @@ export default function DetectionCanvas({ image, width, height, boxes, selected,
       } else if (hits.length) { mode = 'move'; index = hits[0]; onSelect(index); }
       else { onSelect(-1); return; }
     }
-    drag.current = { pointerId: event.pointerId, mode, handle, index, start: mode === 'pan' || mode === 'resize' ? raw : p, view, inverse: svg.current!.getScreenCTM()!.inverse(), before };
+    drag.current = { pointerId: event.pointerId, mode, handle, index, pointName, start: mode === 'pan' || mode === 'resize' ? raw : p, view, inverse: svg.current!.getScreenCTM()!.inverse(), before };
     svg.current!.setPointerCapture(event.pointerId); onDragging(true);
+    if (mode === 'keypoint') move(event);
   };
   const move = (event: ReactPointerEvent<SVGSVGElement>) => {
     const d = drag.current; if (!d || d.pointerId !== event.pointerId) return;
@@ -76,13 +84,19 @@ export default function DetectionCanvas({ image, width, height, boxes, selected,
       const local = fixed.matrixTransform(d.inverse);
       setView({ ...d.view, x: d.view.x + d.start.x - local.x, y: d.view.y + d.start.y - local.y }); return;
     }
-    const p = clamp(raw), b = { ...d.before[d.index] };
+    const p = clamp(raw);
+    let b = { ...d.before[d.index] };
     if (d.mode === 'draw') {
       b.x = Math.min(p.x, d.start.x); b.y = Math.min(p.y, d.start.y);
       b.width = Math.abs(p.x - d.start.x); b.height = Math.abs(p.y - d.start.y);
     } else if (d.mode === 'move') {
-      b.x = Math.max(0, Math.min(width - b.width, b.x + p.x - d.start.x));
-      b.y = Math.max(0, Math.min(height - b.height, b.y + p.y - d.start.y));
+      const x = Math.max(0, Math.min(width - b.width, b.x + p.x - d.start.x));
+      const y = Math.max(0, Math.min(height - b.height, b.y + p.y - d.start.y));
+      b = translateKeypoints(b, x, y, width, height, keypointNames);
+    } else if (d.mode === 'keypoint' && d.pointName) {
+      const existing = b.keypoints?.find(point => point.name === d.pointName);
+      const marked = { ...p, name: d.pointName, visibility: existing?.visibility || (2 as const) };
+      b.keypoints = existing ? b.keypoints!.map(point => point === existing ? marked : point) : [...(b.keypoints ?? []), marked];
     } else {
       const dx = raw.x - d.start.x, dy = raw.y - d.start.y;
       const right = b.x + b.width, bottom = b.y + b.height;
@@ -96,7 +110,8 @@ export default function DetectionCanvas({ image, width, height, boxes, selected,
   const finish = (event: ReactPointerEvent<SVGSVGElement>) => {
     const d = drag.current; if (!d || d.pointerId !== event.pointerId) return;
     if (d.mode !== 'pan' && preview.current) {
-      const next = preview.current.filter(b => b.width >= 1 && b.height >= 1);
+      const next = d.mode === 'draw' && (preview.current[d.index].width < 1 || preview.current[d.index].height < 1)
+        ? preview.current.slice(0, -1) : preview.current;
       onChange(next); if (d.index >= next.length) onSelect(-1);
     }
     drag.current = null; preview.current = null; setPreviewBoxes(null); onDragging(false);
@@ -111,11 +126,19 @@ export default function DetectionCanvas({ image, width, height, boxes, selected,
       <Tag aria-label="图片缩放比例" title="相对完整适应标注区的缩放比例">{view.x===0&&view.y===0&&view.width===width&&view.height===height?'适应 · ':''}{Math.round(width / view.width * 100)}%</Tag>
       <Button aria-label="放大图片" onClick={() => {onZoomIn?.();setView(v => zoomView(v, { x: v.x + v.width / 2, y: v.y + v.height / 2 }, 1.2, width, height));}}>+</Button>
       <Button onClick={() => setView({ x: 0, y: 0, width, height })}>适应图片</Button>
+      {onFocusKeypoints && <Button disabled={!active || disabled || !!drag.current} onClick={() => {
+        if (!active) return;
+        const x = Math.max(0, active.x - active.width * .18), y = Math.max(0, active.y - active.height * .18);
+        setView({ x, y, width: Math.min(width, active.x + active.width * 1.18) - x,
+          height: Math.min(height, active.y + active.height * 1.18) - y });
+        onZoomIn?.();
+        onFocusKeypoints();
+      }}>聚焦此框标注关键点</Button>}
       {toolbarExtra}
     </Space>
     <svg ref={svg} className="workspace-canvas" aria-label={ariaLabel} role="img" tabIndex={0}
       viewBox={`${view.x} ${view.y} ${view.width} ${view.height}`}
-      style={{ width: '100%', aspectRatio: `${width} / ${height}`, maxHeight: '70dvh', display: 'block', marginInline: 'auto', background: '#111', touchAction: 'none', cursor: tool === 'draw' ? 'crosshair' : 'default' }}
+      style={{ width: '100%', aspectRatio: `${width} / ${height}`, maxHeight: '70dvh', display: 'block', marginInline: 'auto', background: '#111', touchAction: 'none', cursor: tool !== 'select' ? 'crosshair' : 'default' }}
       onPointerDown={begin} onPointerMove={move} onPointerUp={finish} onPointerCancel={event=>{if(drag.current?.pointerId===event.pointerId)cancel();}} onLostPointerCapture={event=>{if(drag.current?.pointerId===event.pointerId)cancel();}}
       onKeyDown={event => {
         if (event.code === 'Space') { event.preventDefault(); space.current = true; }
@@ -133,7 +156,9 @@ export default function DetectionCanvas({ image, width, height, boxes, selected,
         <rect x={b.x} y={b.y} width={b.width} height={b.height} fill="rgba(22,119,255,.08)" stroke={labelColor(b.label, labels)} strokeWidth={i === selected ? stroke * 2 : stroke} />
         <text x={b.x + stroke * 2} y={Math.max(stroke * 10, b.y - stroke * 3)} fill="#fff" stroke="#000" strokeWidth={stroke * 1.6} paintOrder="stroke" strokeLinejoin="round" fontSize={stroke * 8} pointerEvents="none">{i + 1} · {b.label}</text>
       </g>)}
-      {active && !disabled && ([['nw',0,0],['n',.5,0],['ne',1,0],['e',1,.5],['se',1,1],['s',.5,1],['sw',0,1],['w',0,.5]] as const).map(([direction,x,y]) =>
+      {displayed.map((box, i) => box.keypoints?.map(point => <DetectionKeypoint key={i + ':' + point.name}
+        point={point} radius={stroke * (i === selected ? 4 : 3)} interactive={i === selected && tool === 'keypoint' && !disabled && (!keypointNames || keypointNames.includes(point.name))} />))}
+      {active && !disabled && tool !== 'keypoint' && ([['nw',0,0],['n',.5,0],['ne',1,0],['e',1,.5],['se',1,1],['s',.5,1],['sw',0,1],['w',0,.5]] as const).map(([direction,x,y]) =>
         <rect key={direction} data-resize={direction} aria-label={`调整框 ${direction}`} x={active.x + active.width * x - handle / 2} y={active.y + active.height * y - handle / 2}
           width={handle} height={handle} fill="#ffff00" style={{cursor:`${direction}-resize`}} />)}
     </svg>

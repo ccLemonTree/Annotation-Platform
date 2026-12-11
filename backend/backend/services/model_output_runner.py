@@ -10,7 +10,7 @@ import sys
 
 
 TRTEXEC='/usr/src/tensorrt/bin/trtexec'
-YOLO_KINDS=('yolo26','yolo_classify')
+YOLO_KINDS=('yolo26','yolo_classify','yolo_pose')
 
 
 def sha(path):
@@ -127,7 +127,7 @@ def rename_io(model,mapping):
     graph(model.graph)
 
 
-def prepare_onnx(path,options,yolo=False):
+def prepare_onnx(path,options,yolo=False,pose_metadata=None):
     import onnx
     model=onnx.load(str(path))
     if len(model.graph.input)!=1:raise ValueError('当前导出仅支持一个图像输入，不能猜测多输入模型的TensorRT形状')
@@ -151,6 +151,10 @@ def prepare_onnx(path,options,yolo=False):
         if dims[0].HasField('dim_value'):raise ValueError('来源ONNX是固定batch，不能创建动态TensorRT profile；请重新导出动态ONNX')
     elif dims[0].dim_value!=options['batch']:
         raise ValueError('来源ONNX的batch与指定固定batch不一致')
+    if pose_metadata:
+        properties={item.key:item.value for item in model.metadata_props}
+        properties.update({key:json.dumps(value,ensure_ascii=False) for key,value in pose_metadata.items()})
+        onnx.helper.set_model_props(model,properties)
     onnx.checker.check_model(model)
     onnx.save_model(model,str(path))
     onnx.checker.check_model(str(path))
@@ -162,10 +166,25 @@ def export_onnx(config,output):
     options=config['output'];source=Path(config['model_path'])
     yolo=config['model_kind'] in YOLO_KINDS;batch=options['opt_batch'] if options['dynamic_batch'] else options['batch']
     classify=config['model_kind']=='yolo_classify'
+    pose=config['model_kind']=='yolo_pose'
+    pose_metadata=dict(config.get('pose_metadata',{}))
     if source.suffix.lower()=='.onnx':
         # Keep external tensors alongside the graph, without copying unrelated checkpoints.
         import onnx
         graph=onnx.load(str(source),load_external_data=True)
+        if pose:
+            from ast import literal_eval
+            properties={item.key:item.value for item in graph.metadata_props}
+            if properties.get('task','pose')!='pose':raise ValueError('请选择 YOLO Pose ONNX')
+            for key in ('kpt_shape','keypoints','kpt_names'):
+                if key in properties:
+                    value=literal_eval(properties[key])
+                    if key in pose_metadata and list(value)!=pose_metadata[key]:
+                        raise ValueError('Pose ONNX 的关键点元数据与训练数据不一致')
+                    pose_metadata[key]=list(value) if key=='kpt_shape' else value
+            shape=pose_metadata.get('kpt_shape')
+            if not isinstance(shape,list) or len(shape)!=2 or type(shape[0]) is not int or shape[0]<1 or shape[1] not in (2,3):
+                raise ValueError('Pose ONNX 缺少有效的 kpt_shape 元数据')
         onnx.save_model(graph,str(output/'model.onnx'),save_as_external_data=True,
             all_tensors_to_one_file=True,location='model.data',size_threshold=1024)
         path=output/'model.onnx'
@@ -174,15 +193,21 @@ def export_onnx(config,output):
         local=output/'source.pt';shutil.copyfile(source,local)
         try:
             model=YOLO(str(local))
-            if classify and model.task!='classify':
-                raise ValueError('请选择 YOLO 图片分类权重')
-            precision={} if classify else {'half':False}
+            if (classify or pose) and model.task!=('pose' if pose else 'classify'):
+                raise ValueError('请选择 YOLO Pose 权重' if pose else '请选择 YOLO 图片分类权重')
+            if pose:
+                shape=list(getattr(model.model,'kpt_shape',None) or model.model.yaml['kpt_shape'])
+                if shape!=pose_metadata.get('kpt_shape',shape):raise ValueError('权重关键点维度与训练数据不一致')
+                pose_metadata['kpt_shape']=shape
+                if names:=getattr(model.model,'kpt_names',None):
+                    pose_metadata['kpt_names']=names
+            precision={} if classify or pose else {'half':False}
             path=Path(model.export(format='onnx',imgsz=options['image_size'] or 640,
                 opset=options['opset'],simplify=options['simplify'],batch=batch,
                 dynamic=options['dynamic_batch'],device='cpu',**precision))
-            if classify:
+            if classify or pose:
                 (output/'classes.json').write_text(
-                    json.dumps(dict(task=model.task,names=model.names),ensure_ascii=False,indent=2),encoding='utf-8')
+                    json.dumps(dict(task=model.task,names=model.names,**pose_metadata),ensure_ascii=False,indent=2),encoding='utf-8')
         finally:local.unlink(missing_ok=True)
     else:
         from rfdetr import RFDETR
@@ -194,7 +219,11 @@ def export_onnx(config,output):
         files=list(output.glob('*.onnx'))
         if len(files)!=1:raise ValueError('RF-DETR未生成唯一ONNX文件，请查看导出日志')
         path=files[0]
-    info=prepare_onnx(path,options,yolo=yolo)
+    info=prepare_onnx(path,options,yolo=yolo,pose_metadata=pose_metadata) if pose else prepare_onnx(path,options,yolo=yolo)
+    if pose:
+        info.update(pose_metadata)
+        if source.suffix.lower()=='.onnx':
+            (output/'classes.json').write_text(json.dumps(dict(task='pose',**pose_metadata),ensure_ascii=False),encoding='utf-8')
     return path,info
 
 

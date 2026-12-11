@@ -10,3 +10,9 @@ c311589a251410f0d925b259d86f6329a1a12a10ade3ce2dc259caa6b3df66e7 damo-t.pth http
 78b24a5c81e303a12be2246703e7bbd2f68e8ecc6eae2ef917acd74433f6c735 damo-s.pth https://huggingface.co/LibreYOLO/LibreDAMOYOLOs/resolve/2f48b6da94e05a224bf8a4039c93c8d50e5127a9/LibreDAMOYOLOs.pt
 845ff4d16f89400de2ce76a93f3d33b8ab3c46bcde62014e715f3c1964626398 damo-m.pth https://huggingface.co/LibreYOLO/LibreDAMOYOLOm/resolve/7dd8abdc9e8c46e7ad6d9ed39e77760a4bfbde0e/LibreDAMOYOLOm.pt
 333cf1105fee2b7d11e78ec4299de21d69f4471292331df565416ae6a6f403dd damo-l.pth https://huggingface.co/iisc-aim/UVH-26/resolve/4a22412775adb6f97f22735647afee976b4638a0/weights/DAMO-YOLO-L/UVH-26-MV-DAMO-YOLO-L.pth
+# 统一镜像必需的 YOLOv11 Pose 权重，下载到 build-unified.sh 指定的权重目录。
+869e83fcdffdc7371fa4e34cd8e51c838cc729571d1635e5141e3075e9319dc0 yolo11n-pose.pt https://github.com/ultralytics/assets/releases/download/v8.3.0/yolo11n-pose.pt
+1060bda4a27012060eca246f9b2adeea22eabb045a1e58f8d229be29b7ebc2ba yolo11s-pose.pt https://github.com/ultralytics/assets/releases/download/v8.3.0/yolo11s-pose.pt
+29b17eaf3a3117cbea906090dbedf9159f7c6a49db58ec8b99ed2dfde1cf6eb2 yolo11m-pose.pt https://github.com/ultralytics/assets/releases/download/v8.3.0/yolo11m-pose.pt
+61921abe1f2ed930bf28328a16b3162278cdb239a1e8280b6ac827119f13cee0 yolo11l-pose.pt https://github.com/ultralytics/assets/releases/download/v8.3.0/yolo11l-pose.pt
+013c43543b0751b8918486ba96e01ee44a59040683a07f96cc22bcc2cb7785f8 yolo11x-pose.pt https://github.com/ultralytics/assets/releases/download/v8.3.0/yolo11x-pose.pt

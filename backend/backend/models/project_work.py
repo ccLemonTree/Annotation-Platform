@@ -12,7 +12,7 @@ class ProjectWorkJob(Base):
     id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
     project_id: Mapped[uuid.UUID] = mapped_column(ForeignKey('projects.id', ondelete='CASCADE'), index=True)
     user_id: Mapped[int] = mapped_column(ForeignKey('users.id'))
-    operation: Mapped[str] = mapped_column(String(20))
+    operation: Mapped[str] = mapped_column(String(32))
     follow_uploads: Mapped[bool] = mapped_column(Boolean, default=False, server_default=text('false'))
     model: Mapped[dict] = mapped_column(JSONB)
     options: Mapped[dict] = mapped_column(JSONB)

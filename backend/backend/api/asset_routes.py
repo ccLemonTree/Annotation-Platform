@@ -7,6 +7,7 @@ from pathlib import Path
 from urllib.parse import quote
 from uuid import UUID
 from typing import Annotated, Literal
+from sqlalchemy.dialects.postgresql import JSONB
 from time import monotonic
 from services.annotation_scope import eligible_assets,require_annotation_asset
 from services.project_access import project_condition
@@ -149,7 +150,30 @@ def collection_key(value):
     return func.replace(cast(value,String),'-','')
 
 
-async def asset_conditions(db,project,scope,image_kind,annotation_status=None,label=None,q=None,review_status=None,collection_id=None,*,scene=None,attributes=None,crop_depth=None,crop_job_id=None,work_job_id=None,platform_name=None,device_name=None,include_source_collections=False,annotation_kind=None,ai_pending=False,crop_label=None):
+KeypointStatus = Literal['all', 'with_keypoints', 'missing_keypoints']
+
+
+def keypoint_condition(db, names, status):
+    data = Annotation.annotation_data
+    if db.bind.dialect.name == 'sqlite':
+        boxes = func.json_each(data, '$.boxes').table_valued('key', 'value').alias('kp_boxes')
+        points = func.json_each(boxes.c.value, '$.keypoints').table_valued('value').alias('kp_points')
+        name = func.json_extract(points.c.value, '$.name')
+        visibility = func.json_extract(points.c.value, '$.visibility')
+    else:
+        boxes = func.jsonb_array_elements(data['boxes']).table_valued('value').alias('kp_boxes')
+        points = func.jsonb_array_elements(cast(boxes.c.value, JSONB)['keypoints']).table_valued('value').alias('kp_points')
+        point = cast(points.c.value, JSONB)
+        name, visibility = point['name'].as_string(), point['visibility'].as_integer()
+    point_count = select(func.count(func.distinct(name))).select_from(points).where(
+        name.in_(names), visibility.in_((1, 2))).correlate(boxes).scalar_subquery()
+    boxed = select(1).select_from(boxes).correlate(Annotation)
+    latest = select(1).where(Annotation.asset_id == Asset.id, Annotation.is_latest.is_(True), boxed.exists())
+    missing = boxed.where(point_count < len(names)).exists()
+    return latest.where(missing if status == 'missing_keypoints' else ~missing).exists()
+
+
+async def asset_conditions(db,project,scope,image_kind,annotation_status=None,label=None,q=None,review_status=None,collection_id=None,*,scene=None,attributes=None,crop_depth=None,crop_job_id=None,work_job_id=None,platform_name=None,device_name=None,include_source_collections=False,annotation_kind=None,ai_pending=False,crop_label=None,keypoint_status:KeypointStatus='all'):
     conditions = [Asset.project_id == project.id]
     if crop_job_id is not None or work_job_id is not None:
         from services.project_workflow import result_job,output_ids
@@ -187,6 +211,11 @@ async def asset_conditions(db,project,scope,image_kind,annotation_status=None,la
     if label:
         conditions.append(select(1).where(Annotation.asset_id==Asset.id,Annotation.is_latest.is_(True),
             annotation_label_condition(db,label)).exists())
+    if keypoint_status != 'all':
+        names = (project.label_schema or {}).get('keypoints')
+        if project.task_type != 'detection' or not names:
+            raise HTTPException(400, '项目未配置检测关键点')
+        conditions.append(keypoint_condition(db, names, keypoint_status))
     if review_status or ai_pending:
         latest=select(1).where(Annotation.asset_id==Asset.id,Annotation.is_latest.is_(True))
         if annotation_kind:latest=latest.where(Annotation.has_kind(annotation_kind))
@@ -221,14 +250,14 @@ async def list_assets(response:Response,project_id: UUID = Query(...), annotatio
                       collection_id:UUID|None=None,
                       scene:str|None=Query(None,min_length=1,max_length=60),
                       review_status:Literal['pending','approved','rejected']|None=None,
-                      annotation_kind:Literal['detection','image']|None=None,ai_pending:bool=False,
+                      annotation_kind:Literal['detection','image']|None=None,ai_pending:bool=False,keypoint_status:KeypointStatus='all',
                       attributes:AttributeFilters=Depends(),crop_depth:int|None=Query(None,ge=0),crop_job_id:UUID|None=None,work_job_id:UUID|None=None,
                       platform_name:str|None=Query(None,max_length=200),device_name:str|None=Query(None,max_length=200),
                       scope:Literal['all','annotation']='all',image_kind:Literal['all','originals','crops']='all',
                       pagination: PaginationParams = Depends(), tenant_id: int = Depends(get_tenant_id),
                       db: AsyncSession = Depends(get_db), current_user: User = Depends(get_current_user)):
     project=await scoped_project(db, project_id, tenant_id)
-    conditions=await asset_conditions(db,project,scope,image_kind,annotation_status,label,q,review_status,collection_id,scene=scene,attributes=attributes,crop_depth=crop_depth,crop_job_id=crop_job_id,work_job_id=work_job_id,platform_name=platform_name,device_name=device_name,include_source_collections=scope=='annotation',annotation_kind=annotation_kind,ai_pending=ai_pending,crop_label=crop_label)
+    conditions=await asset_conditions(db,project,scope,image_kind,annotation_status,label,q,review_status,collection_id,scene=scene,attributes=attributes,crop_depth=crop_depth,crop_job_id=crop_job_id,work_job_id=work_job_id,platform_name=platform_name,device_name=device_name,include_source_collections=scope=='annotation',annotation_kind=annotation_kind,ai_pending=ai_pending,crop_label=crop_label,keypoint_status=keypoint_status)
     if crop_label:response.headers['X-Asset-Crop-Label-Filter']='1'
     if crop_job_id is not None:response.headers['X-Asset-Crop-Batch-Filter']='1'
     if work_job_id is not None:response.headers['X-Asset-Work-Filter']='1'
@@ -324,7 +353,7 @@ async def asset_neighbors(asset_id: UUID, response:Response,label:str|None=Query
                           crop_label:list[Annotated[str,StringConstraints(min_length=1,max_length=200)]]|None=Query(None),
                           attributes:AttributeFilters=Depends(),
                           image_kind:Literal['all','originals','crops']='all',
-                          annotation_kind:Literal['detection','image']|None=None,ai_pending:bool=False,
+                          annotation_kind:Literal['detection','image']|None=None,ai_pending:bool=False,keypoint_status:KeypointStatus='all',
                           scene:str|None=Query(None,min_length=1,max_length=60),
                           review_status:Literal['pending','approved','rejected']|None=None,collection_id:UUID|None=None,work_job_id:UUID|None=None,tenant_id: int = Depends(get_tenant_id),
                           db: AsyncSession = Depends(get_db), current_user: User = Depends(get_current_user)):
@@ -334,7 +363,7 @@ async def asset_neighbors(asset_id: UUID, response:Response,label:str|None=Query
     asset,project=row
     require_annotation_asset(project,asset)
     conditions=await asset_conditions(db,project,'annotation',image_kind,label=label,review_status=review_status,collection_id=collection_id,
-        scene=scene,attributes=attributes,work_job_id=work_job_id,include_source_collections=True,annotation_kind=annotation_kind,ai_pending=ai_pending,crop_label=crop_label)
+        scene=scene,attributes=attributes,work_job_id=work_job_id,include_source_collections=True,annotation_kind=annotation_kind,ai_pending=ai_pending,crop_label=crop_label,keypoint_status=keypoint_status)
     if crop_label:response.headers['X-Asset-Crop-Label-Filter']='1'
     if work_job_id:response.headers['X-Asset-Work-Filter']='1'
     if attributes.attribute_key:response.headers['X-Asset-Attribute-Filter']='1'
@@ -353,12 +382,12 @@ async def asset_neighbors(asset_id: UUID, response:Response,label:str|None=Query
             order.where(behind).order_by(*ASSET_ORDER).limit(1).correlate(None).scalar_subquery()).where(*conditions)
     )).one()
     if not matched:
-        has_filter = bool(review_status or ai_pending or label or crop_label or collection_id or scene or attributes.attribute_key or work_job_id or image_kind != 'all')
+        has_filter = bool(review_status or ai_pending or label or crop_label or collection_id or scene or attributes.attribute_key or work_job_id or image_kind != 'all' or keypoint_status != 'all')
         if not has_filter:
             raise HTTPException(404, '资产不存在')
         return dict(position=0,total=total,previous_id=previous,next_id=following,matched=False)
     position = preceding + 1
-    include_matched = bool(review_status or ai_pending or crop_label or collection_id or scene or attributes.attribute_key or work_job_id or image_kind != 'all')
+    include_matched = bool(review_status or ai_pending or crop_label or collection_id or scene or attributes.attribute_key or work_job_id or image_kind != 'all' or keypoint_status != 'all')
     return {**dict(position=position, total=total, previous_id=previous, next_id=following), **({'matched': True} if include_matched else {})}
 
 async def original_source(db, asset, tenant_id):

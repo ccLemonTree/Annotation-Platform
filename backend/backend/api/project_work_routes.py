@@ -11,7 +11,7 @@ from api.asset_routes import scoped_project
 from models.project_work import ProjectWorkJob, ProjectWorkItem, MatchQuery
 from schemas.project_work import (
     WorkCreate, WorkFollowUploads, WorkflowCreate, WorkflowStep,
-    WorkflowDryRunRequest, WorkflowAiGenerateRequest, WorkflowAiScriptRequest,
+    WorkflowDryRunRequest, WorkflowAiChatRequest, WorkflowAiGenerateRequest, WorkflowAiScriptRequest,
     MatchSearch, MatchJudgment, MatchReview, MatchReviewBatch,
 )
 from schemas.object_attributes import AttributeFilters
@@ -119,12 +119,22 @@ async def dry_run_workflow(request:WorkflowDryRunRequest,ctx=Depends(context)):
 
 
 @router.post('/{project_id}/work/workflows/ai-generate')
+@router.post('/{project_id}/workflows/ai/generate')
 async def ai_generate_workflow(request:WorkflowAiGenerateRequest,ctx=Depends(context)):
     from services.workflow_ai import generate_workflow
     db,user,project=ctx
     if user.role!='admin':
         raise HTTPException(403,'仅管理员可使用 AI 自动编排工作流')
     return await generate_workflow(db,project,request)
+
+
+@router.post('/{project_id}/workflows/ai/chat')
+async def ai_chat_workflow(request:WorkflowAiChatRequest,ctx=Depends(context)):
+    from services.workflow_ai import chat_workflow
+    db,user,project=ctx
+    if user.role!='admin':
+        raise HTTPException(403,'仅管理员可使用工作流 AI 助手')
+    return await chat_workflow(db,project,request)
 
 
 @router.post('/{project_id}/work/workflows/ai-script')

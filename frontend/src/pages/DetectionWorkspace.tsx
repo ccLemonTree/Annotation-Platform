@@ -10,11 +10,11 @@ import { AnnotationCropLabelSelect, AnnotationImageKindSelect, AnnotationSourceV
 import useAnnotationImage from '../components/useAnnotationImage';
 import type {ImageView} from '../components/useAnnotationImageView';
 import useFittedImageColumn from '../components/useFittedImageColumn';
-import { draftHistory, changeDraft, undoDraft, redoDraft, duplicatePairs, labelColor } from '../components/detectionEditor';
-import type { Box, Draft } from '../components/detectionEditor';
+import { draftHistory, changeDraft, undoDraft, redoDraft, duplicatePairs, labelColor, translateKeypoints } from '../components/detectionEditor';
+import type { Box, Draft, DetectionTool } from '../components/detectionEditor';
 import apiClient from '../api/client';
-import { getAssetNeighbors, getAssets, getProjectAssetCollections, readAssetImageKind } from '../api/assets';
-import type { Asset, AssetImageKind, AssetNeighbors } from '../api/assets';
+import { getAssetNeighbors, getAssets, getProjectAssetCollections, readAssetImageKind, readKeypointStatus } from '../api/assets';
+import type { Asset, AssetImageKind, AssetNeighbors, KeypointStatus } from '../api/assets';
 import { addProjectLabels, getProject, getYoloMappingBatches, mapYoloClasses, updateProject } from '../api/projects';
 import type { Project, YoloMappingBatch } from '../api/projects';
 import { createAnnotation, getAnnotations, annotationReviewStatus, reviewAnnotation, updateAnnotation, previewProjectLabelRemoval, removeProjectLabel } from '../api/annotations';
@@ -36,6 +36,7 @@ export default function DetectionWorkspace({initial,cropLabels,imageView,setImag
   const cropLabel=useMemo(()=>params.getAll('crop_label'),[params]);
   const collectionId=params.get('collection_id')||undefined;
   const workJobId=params.get('work_job_id')||undefined;
+  const keypointStatus=readKeypointStatus(params.get('keypoint_status'));
   const reviewValue=params.get('review_status');
   const reviewStatus=['pending','approved','rejected'].includes(reviewValue||'')?reviewValue as Annotation['review_status']:undefined;
   const fromAutomationReview=params.get('from')==='automation-review';
@@ -64,7 +65,9 @@ export default function DetectionWorkspace({initial,cropLabels,imageView,setImag
   const { boxes, negative } = draft.present;
   const [selected, setSelected] = useState(-1);
   const [label, setLabel] = useState('');
-  const [tool, setTool] = useState<'draw' | 'select'>('draw');
+  const [tool, setTool] = useState<DetectionTool>('draw');
+  const [pointName,setPointName]=useState<string>();
+  const [keypointInput,setKeypointInput]=useState<string[]>([]);
   const dirty = JSON.stringify(draft.present) !== JSON.stringify(baseline);
   const [drawing, setDrawing] = useState(false);
   const [showShortcuts, setShowShortcuts] = useState(false);
@@ -106,6 +109,9 @@ export default function DetectionWorkspace({initial,cropLabels,imageView,setImag
   const negativeReviewRestricted = (dirty ? boxes.length === 0 && negative : latest?.annotation_data.boxes?.length === 0) && !isAdmin;
   const width = asset?.width || 1, height = asset?.height || 1;
   const canvasPanels=useFittedImageColumn();
+  const keypoints = project?.label_schema?.keypoints ?? [];
+  const activePoint = pointName && keypoints.includes(pointName) ? pointName : keypoints[0];
+  const pointDefinitionsChanged = JSON.stringify(keypointInput) !== JSON.stringify(keypoints);
   const declared = project?.label_schema?.labels;
   const labels: string[] = Array.isArray(declared) ? declared.filter((label): label is string => typeof label === 'string' && !!label.trim()) : [];
   const duplicates = duplicatePairs(boxes);
@@ -123,7 +129,7 @@ export default function DetectionWorkspace({initial,cropLabels,imageView,setImag
     selectedBatch?Object.values(yoloMapping):newLabels;
   const openLabels=async()=>{
     if(!project)return;
-    setLabelInput('');setLabelsError('');setYoloBatch(undefined);setYoloNames({});setMergedYoloName(null);
+    setKeypointInput(keypoints);setLabelInput('');setLabelsError('');setYoloBatch(undefined);setYoloNames({});setMergedYoloName(null);
     setProjectMerge(undefined);setYoloBatches([]);setLabelsOpen(true);
     setBatchesLoading(true);
     try{
@@ -138,7 +144,7 @@ export default function DetectionWorkspace({initial,cropLabels,imageView,setImag
     finally{setBatchesLoading(false);}
   };
   const saveLabels=async()=>{
-    if(!project||labelsSaving||!submittedLabels.length)return;
+    if(!project||labelsSaving||(!submittedLabels.length && !pointDefinitionsChanged))return;
     setLabelsSaving(true);setLabelsError('');
     try{
       if(projectMerge?.source&&projectMerge.target){
@@ -152,14 +158,23 @@ export default function DetectionWorkspace({initial,cropLabels,imageView,setImag
         await refresh().catch(()=>setError('类别已合并，当前图片读取失败，请重新加载。'));
         notice.success(`已将 ${source} 合并到 ${target}`);
       }else if(yoloBatch===undefined){
-        setProject(await addProjectLabels(project.id,newLabels));
+        if (pointDefinitionsChanged) {
+          setProject(await updateProject(project.id, {
+            base_label_schema: project.label_schema,
+            label_schema: {...project.label_schema, labels: [...new Set([...labels, ...newLabels])], keypoints: keypointInput},
+          }, {skipErrorToast:true}));
+          if (!keypointInput.length && keypointStatus !== 'all') {
+            const query = new URLSearchParams(params); query.delete('keypoint_status'); setParams(query);
+          }
+        } else setProject(await addProjectLabels(project.id,newLabels));
       }else{
         const result=await mapYoloClasses(project.id,yoloBatch,yoloMapping);
         await refresh().catch(()=>setError('类别已保存，当前图片读取失败，请重新加载。'));
         if(result.updated_boxes)notice.success(`已设置 ${result.updated_images} 张图片的 ${result.updated_boxes} 个框`);
         else notice.info('所选编号已无待设置框');
       }
-      setLabel(submittedLabels[0]);setTool('draw');setImageView('crop');
+      if (submittedLabels.length) setLabel(submittedLabels[0]);
+     setTool('draw');setImageView('crop');
       setLabelsOpen(false);
     }catch(cause){
       const detail=isAxiosError(cause)?cause.response?.data?.detail:undefined;
@@ -222,10 +237,10 @@ export default function DetectionWorkspace({initial,cropLabels,imageView,setImag
   useEffect(() => {
     let active = true;
     setNeighbors(undefined); setNavigationError(''); setJumpPosition(null);
-    getAssetNeighbors(assetId,annotationLabel,reviewStatus,collectionId,{work_job_id:workJobId,image_kind:imageKind,crop_label:cropLabel,annotation_kind:'detection',ai_pending:aiPending||undefined}).then(result => { if (active) { setNeighbors(result); setJumpPosition(result.matched===false?null:result.position); } })
+    getAssetNeighbors(assetId,annotationLabel,reviewStatus,collectionId,{work_job_id:workJobId,image_kind:imageKind,crop_label:cropLabel,annotation_kind:'detection',keypoint_status:keypointStatus,ai_pending:aiPending||undefined}).then(result => { if (active) { setNeighbors(result); setJumpPosition(result.matched===false?null:result.position); } })
       .catch(() => { if (active) setNavigationError(reviewStatus?'审核筛选队列读取失败，请重试并确认后台支持审核状态筛选':'图片顺序读取失败，请重试'); });
     return () => { active = false; };
-  }, [assetId, annotationLabel, cropLabel, reviewStatus, collectionId, workJobId, imageKind, aiPending, navigationReload]);
+  }, [assetId, annotationLabel, cropLabel, reviewStatus, collectionId, workJobId, imageKind, aiPending, keypointStatus, navigationReload]);
   useEffect(() => {
     if (asset && !rememberAnnotationProgress(asset)) notice.warning('浏览器存储不可用，无法记住本次标注位置');
   }, [asset, notice]);
@@ -244,12 +259,23 @@ export default function DetectionWorkspace({initial,cropLabels,imageView,setImag
   };
   const edit = (key: 'label'|'x'|'y'|'width'|'height', value: number | string | null) => {
     if (value === null || selected < 0) return;
-    const edited = {...boxes[selected], [key]: value};
+    const box = boxes[selected];
+    if (!box) return;
+    const edited = key === 'x' && typeof value === 'number'
+      ? translateKeypoints(box, Math.min(width - box.width, Math.max(0, value)), box.y, width, height, keypoints)
+      : key === 'y' && typeof value === 'number'
+        ? translateKeypoints(box, box.x, Math.min(height - box.height, Math.max(0, value)), width, height, keypoints)
+        : {...box, [key]: value};
     if (key === 'label' && typeof value === 'string') {
       delete edited.yolo_class_id;
       if (edited.labels) edited.labels = [value, ...edited.labels.slice(1).filter(label => label !== value)];
     }
     change({ ...draft.present, boxes: boxes.map((b, i) => i === selected ? edited : b) });
+  };
+  const editPoint = (name: string, visibility?: 1 | 2) => {
+    change({...draft.present, boxes: boxes.map((box, index) => index === selected ? {
+      ...box, keypoints: box.keypoints?.flatMap(point => point.name !== name ? [point] : visibility ? [{...point, visibility}] : []),
+    } : box)});
   };
   const removeBox = () => {
     if (selected < 0 || readonly || busy || drawing) return;
@@ -326,7 +352,7 @@ export default function DetectionWorkspace({initial,cropLabels,imageView,setImag
       const shouldAdvance = approved || fromReview || !!reviewStatus;
       if (shouldAdvance) {
         try {
-          const queue = neighbors ?? await getAssetNeighbors(assetId, annotationLabel, reviewStatus, collectionId, { work_job_id: workJobId, image_kind: imageKind, crop_label: cropLabel, annotation_kind: 'detection', ai_pending: aiPending || undefined });
+          const queue = neighbors ?? await getAssetNeighbors(assetId, annotationLabel, reviewStatus, collectionId, { work_job_id: workJobId, image_kind: imageKind, crop_label: cropLabel, annotation_kind: 'detection', keypoint_status:keypointStatus, ai_pending: aiPending || undefined });
           if (queue.next_id) { setReviewDestination({from:assetId,to:queue.next_id}); return; }
           notice.info(approved ? (savedAnn ? '标注已保存并通过审核，当前筛选没有下一张图片' : '审核已通过，当前筛选没有下一张图片') : '已驳回，当前筛选没有下一张图片');
         } catch {
@@ -371,22 +397,23 @@ export default function DetectionWorkspace({initial,cropLabels,imageView,setImag
   };
   if (asset) returnParams.set('project_id', asset.project_id);
   const go = (id: string,query=params) => navigate(`/annotate/${id}${query.size ? `?${query.toString()}` : ''}`);
-  const filterQueue=async(nextLabel?:string,nextReview?:Annotation['review_status'],nextCollection?:string,nextImageKind:AssetImageKind=imageKind,nextCropLabel=cropLabel)=>{
+  const filterQueue=async(nextLabel?:string,nextReview?:Annotation['review_status'],nextCollection?:string,nextImageKind:AssetImageKind=imageKind,nextCropLabel=cropLabel,nextKeypointStatus:KeypointStatus=keypointStatus)=>{
     if(!asset||loading||dirty||busy||drawing||jumping)return;
     const query=new URLSearchParams(params);
     const cropCategory=nextImageKind==='originals'?[]:nextCropLabel;
-    if(nextLabel!==annotationLabel||nextReview!==reviewStatus||nextCollection!==collectionId||nextImageKind!==imageKind||cropCategory!==cropLabel)query.delete('page');
+    if(nextLabel!==annotationLabel||nextReview!==reviewStatus||nextCollection!==collectionId||nextImageKind!==imageKind||cropCategory!==cropLabel||nextKeypointStatus!==keypointStatus)query.delete('page');
     if(nextLabel)query.set('label',nextLabel);else query.delete('label');
     query.delete('crop_label');
     cropCategory.forEach(label=>query.append('crop_label',label));
     if(nextReview)query.set('review_status',nextReview);else query.delete('review_status');
     if(nextReview!=='pending')query.delete('ai_pending');
     if(nextCollection)query.set('collection_id',nextCollection);else query.delete('collection_id');
+    if(nextKeypointStatus==='all')query.delete('keypoint_status');else query.set('keypoint_status',nextKeypointStatus);
     if(nextImageKind==='all')query.delete('image_kind');else query.set('image_kind',nextImageKind);
-    if(!nextLabel&&!cropCategory.length&&!nextReview&&!nextCollection&&nextImageKind==='all'){setParams(query);return;}
+    if(!nextLabel&&!cropCategory.length&&!nextReview&&!nextCollection&&nextImageKind==='all'&&nextKeypointStatus==='all'){setParams(query);return;}
     const request=++jumpRequest.current;setJumping(true);
     try{
-      const result=await getAssets({project_id:asset.project_id,work_job_id:workJobId,scope:'annotation', annotation_kind:'detection',ai_pending:query.get('ai_pending')==='1'||undefined,image_kind:nextImageKind,label:nextLabel,crop_label:cropCategory,review_status:nextReview,collection_id:nextCollection,page:1,page_size:1});
+      const result=await getAssets({project_id:asset.project_id,work_job_id:workJobId,scope:'annotation', annotation_kind:'detection',keypoint_status:nextKeypointStatus,ai_pending:query.get('ai_pending')==='1'||undefined,image_kind:nextImageKind,label:nextLabel,crop_label:cropCategory,review_status:nextReview,collection_id:nextCollection,page:1,page_size:1});
       if(request!==jumpRequest.current)return;
       if(!result.items[0]){notice.info(nextCollection?'当前图片集与其他筛选条件没有匹配图片':'当前筛选没有匹配图片');return;}
       go(result.items[0].id,query);
@@ -403,7 +430,7 @@ export default function DetectionWorkspace({initial,cropLabels,imageView,setImag
     setJumpPosition(neighbors.position);
     setJumping(true);
     try {
-      const result = await getAssets({ project_id: asset.project_id, work_job_id:workJobId, scope: 'annotation', annotation_kind:'detection', ai_pending:aiPending||undefined, image_kind:imageKind,label:annotationLabel,crop_label:cropLabel,review_status:reviewStatus,collection_id:collectionId,page: jumpPosition, page_size: 1 });
+      const result = await getAssets({ project_id: asset.project_id, work_job_id:workJobId, scope: 'annotation', annotation_kind:'detection', keypoint_status:keypointStatus, ai_pending:aiPending||undefined, image_kind:imageKind,label:annotationLabel,crop_label:cropLabel,review_status:reviewStatus,collection_id:collectionId,page: jumpPosition, page_size: 1 });
       if (request !== jumpRequest.current) return;
       if (!result.items[0]) { notice.warning('此序号已不存在，请重试切图读取'); return; }
       go(result.items[0].id);
@@ -420,6 +447,7 @@ export default function DetectionWorkspace({initial,cropLabels,imageView,setImag
       else if (modified && key === 'y') { event.preventDefault(); redo(); }
       else if (!modified && !event.altKey) {
         if (key === 'delete' || key === 'backspace') { event.preventDefault(); removeBox(); }
+        else if (key === 'k' && keypoints.length) setTool('keypoint');
         else if (key === 'b') setTool('draw');
         else if (key === 'v') setTool('select');
         else if (key === 'n') { event.preventDefault(); markNegative(); }
@@ -456,7 +484,7 @@ export default function DetectionWorkspace({initial,cropLabels,imageView,setImag
     {collectionError&&<Alert type="error" showIcon title={collectionError} style={{marginBottom:12}}
       action={<Button size="small" onClick={()=>setCollectionReload(value=>value+1)}>重试图片集读取</Button>}/>}
     {neighbors?.matched===false&&<Alert type="info" showIcon style={{marginBottom:12}} title={neighbors.total?'当前图片已不符合筛选，上一张 / 下一张仍在筛选结果中切换':'当前筛选已无匹配图片，可清除筛选查看全部'}
-      action={<Button size="small" disabled={dirty||busy||drawing||jumping} onClick={()=>void filterQueue(undefined,undefined,undefined,'all',[])}>清除筛选</Button>}/>}
+      action={<Button size="small" disabled={dirty||busy||drawing||jumping} onClick={()=>void filterQueue(undefined,undefined,undefined,'all',[],'all')}>清除筛选</Button>}/>}
     </div>
     <Space className="workspace-toolbar" wrap size={8} style={{ marginBottom: 12 }}>
       <AnnotationImageKindSelect value={imageKind} cropsOnly={project?.label_schema?.annotation_scope==='crops'}
@@ -471,6 +499,10 @@ export default function DetectionWorkspace({initial,cropLabels,imageView,setImag
       <Select<Annotation['review_status']|''> aria-label="筛选审核状态" prefix="审核：" value={reviewStatus||''} style={{minWidth:148}} title="按最新已保存标注的审核状态筛选"
         options={[{value:'',label:'全部状态'},{value:'pending',label:'待审核'},{value:'approved',label:'已通过'},{value:'rejected',label:'已驳回'}]}
         onChange={value=>void filterQueue(annotationLabel,value||undefined,collectionId)} disabled={!asset||loading||dirty||busy||drawing||jumping}/>
+      {!!keypoints.length && <Select aria-label="关键点标注状态" value={keypointStatus}
+        options={[{value:'all',label:'全部关键点状态'},{value:'with_keypoints',label:'关键点已标齐'},
+          {value:'missing_keypoints',label:'缺少关键点'}]} disabled={loading||dirty||busy||drawing||jumping}
+        onChange={value=>void filterQueue(annotationLabel,reviewStatus,collectionId,imageKind,cropLabel,value)} />}
       <Button disabled={!asset || loading || !neighbors?.previous_id || busy || drawing || jumping} onClick={() => neighbors?.previous_id && go(neighbors.previous_id)}>上一张</Button>
       {neighbors ? <Space size={6}>
         <InputNumber aria-label="跳转图片序号" min={1} max={neighbors.total||1} precision={0} placeholder={neighbors.matched===false?'未匹配':''}
@@ -479,7 +511,11 @@ export default function DetectionWorkspace({initial,cropLabels,imageView,setImag
         <span>/ {neighbors.total}</span>
       </Space> : <span>{navigationError ? '位置读取失败' : '定位中…'}</span>}
       <Button disabled={!asset || loading || !neighbors?.next_id || busy || drawing || jumping} onClick={() => neighbors?.next_id && go(neighbors.next_id)}>下一张</Button>
-      <Select aria-label="绘图工具" value={tool} onChange={setTool} options={[{ value: 'draw', label: '绘制矩形' }, { value: 'select', label: '选择 / 移动' }]} />
+      <Select aria-label="绘图工具" value={activePoint ? tool : tool === 'keypoint' ? 'select' : tool} onChange={setTool} disabled={drawing}
+        options={[{ value: 'draw', label: '绘制矩形' }, { value: 'select', label: '选择 / 移动' },
+          ...(keypoints.length ? [{value:'keypoint' as const,label:'标注关键点（K）'}] : [])]} />
+      {tool === 'keypoint' && !!activePoint && <Select aria-label="当前关键点" value={activePoint} onChange={setPointName}
+        disabled={drawing || readonly} options={keypoints.map(name=>({value:name,label:name}))} />}
       <Select aria-label="框类别" value={label} onChange={setLabel} options={labels.map(l => ({ value: l, label: l }))} />
       {isAdmin&&!!labels.length&&!pendingCategories&&<Button disabled={!project||readonly||busy||drawing||dirty} onClick={()=>void openLabels()}>设置类别</Button>}
       <Button type={dirty ? 'default' : 'primary'} loading={busy} disabled={!asset || readonly || !dirty || drawing || !labels.length || invalidLabels} onClick={save}>保存标注</Button>
@@ -496,7 +532,8 @@ export default function DetectionWorkspace({initial,cropLabels,imageView,setImag
         {(loading||!showingSource&&!image&&!imageState.previewError)&&<div role="status" style={{position:'absolute',top:12,right:12,zIndex:1,padding:'6px 12px',background:'var(--ui-surface)',borderRadius:6}}>正在加载图片…</div>}
         {showingSource&&asset?<AnnotationSourceViewer key={asset.id} asset={asset} toolbarExtra={viewSwitcher}/>:image&&asset?.id===assetId?<DetectionCanvas key={asset.id} image={image} width={width} height={height} boxes={boxes} labels={labels}
           toolbarExtra={<>{viewSwitcher}<FullImageStatus image={imageState}/></>} onZoomIn={imageState.loadFull}
-          selected={selected} label={label} tool={tool} disabled={readonly || busy || !labels.length}
+          selected={selected} label={label} tool={activePoint ? tool : tool === 'keypoint' ? 'select' : tool}
+          keypoint={activePoint} keypointNames={keypoints} onFocusKeypoints={activePoint ? () => setTool('keypoint') : undefined} disabled={readonly || busy || !labels.length}
           onSelect={setSelected} onDragging={setDrawing}
           onChange={next => {if(!readonly)setDraft(previous => changeDraft(previous, { boxes: next, negative: false }));}} />:imageState.previewError&&<>{viewSwitcher}<ImagePreviewError image={imageState}/></>}
         </div>
@@ -527,14 +564,17 @@ export default function DetectionWorkspace({initial,cropLabels,imageView,setImag
               setRemovalPreview(undefined); setRemovalError(''); setRemovalOpen(true);
             }}>批量删除类别框</Button>}
         </Space>
-        {isAdmin && asset && <ModelPrediction assetId={asset.id} projectId={asset.project_id} labels={labels} disabled={readonly || busy || drawing || jumping}
+        {asset && (isAdmin || activePoint && boxes.some(box => box.yolo_class_id === undefined)) &&
+          <ModelPrediction assetId={asset.id} projectId={asset.project_id} labels={labels} allowDetection={isAdmin}
+          keypointBoxes={activePoint && !showingSource && boxes.some(box => box.yolo_class_id === undefined) ? boxes : undefined}
+          disabled={readonly || busy || drawing || jumping || (!isAdmin && showingSource)}
           onApply={(next, updated) => { if(updated){setProject(updated);if(!label)setLabel(next[0].label);} change({ boxes: next, negative: false }); setSelected(-1); }} />}
         <h3>框列表（{boxes.length}）</h3>
         <Button disabled={!asset||readonly||busy||drawing||jumping||showingSource||!label||!labels.length} onClick={()=>{
           change({...draft.present,boxes:[...boxes,{x:0,y:0,width:Math.min(100,width),height:Math.min(100,height),label}],negative:false});
           setSelected(boxes.length);requestAnimationFrame(()=>document.getElementById('box-coordinate-x')?.focus());
         }} style={{marginBottom:8}}>新增框</Button>
-        {boxes.map((b, i) => <Button key={i} block style={{ marginBottom: 6 }} type={i === selected ? 'primary' : 'default'} onClick={() => setSelected(i)}><span aria-hidden="true" style={{display:'inline-block',width:12,height:12,background:labelColor(b.label, labels),border:'1px solid #333',marginRight:8}}/>{i + 1} · {b.label}</Button>)}
+        {boxes.map((b, i) => <Button key={i} block style={{ marginBottom: 6 }} type={i === selected ? 'primary' : 'default'} onClick={() => setSelected(i)}><span aria-hidden="true" style={{display:'inline-block',width:12,height:12,background:labelColor(b.label, labels),border:'1px solid #333',marginRight:8}}/>{i + 1} · {b.label}{!!keypoints.length && ` · ${b.keypoints?.filter(point => point.visibility && keypoints.includes(point.name)).length ?? 0}/${keypoints.length} 关键点`}</Button>)}
         {selected >= 0 && boxes[selected] && <Space orientation="vertical">
           <Select aria-label="选中框类别" disabled={readonly} value={boxes[selected].yolo_class_id===undefined?boxes[selected].label:undefined} placeholder={boxes[selected].label} onChange={v => edit('label', v)} options={[...new Set([...labels, ...(boxes[selected].yolo_class_id===undefined?[boxes[selected].label]:[])])].map(l => ({ value: l, label: l, disabled: !labels.includes(l) }))} />
           {(['x', 'y', 'width', 'height'] as const).map(k => <label key={k}>{{x:'X',y:'Y',width:'宽',height:'高'}[k]}（px） <InputNumber id={k==='x'?'box-coordinate-x':undefined} aria-label={`框${k}`} disabled={readonly}
@@ -543,6 +583,13 @@ export default function DetectionWorkspace({initial,cropLabels,imageView,setImag
           {Object.entries(boxes[selected].attributes ?? {}).map(([name,value]) =>
             <div key={name} style={{overflowWrap:'anywhere'}}>{name} · {value || '未提供'}</div>)}
           {boxes[selected].description && <div style={{whiteSpace:'pre-wrap',overflowWrap:'anywhere'}}>{boxes[selected].description}</div>}
+          {boxes[selected].keypoints?.map(point => <Space key={point.name} wrap>
+            <span>{point.name} · {point.visibility ? `(${point.x.toFixed(1)}, ${point.y.toFixed(1)})` : '未标注'}</span>
+            <Select aria-label={`${point.name} 可见性`} size="small" value={point.visibility} disabled={readonly||busy||drawing||!point.visibility||!keypoints.includes(point.name)}
+              options={[{value:0,label:'未标注',disabled:true},{value:2,label:'可见'},{value:1,label:'遮挡'}]}
+              onChange={value => { if (value) editPoint(point.name, value); }} />
+            <Button size="small" danger disabled={readonly||busy||drawing} onClick={() => editPoint(point.name)}>删除点</Button>
+          </Space>)}
           <Button danger disabled={readonly} onClick={removeBox}>删除选中框</Button>
         </Space>}
         <h3>标注历史</h3>
@@ -566,7 +613,7 @@ export default function DetectionWorkspace({initial,cropLabels,imageView,setImag
       </div>
     </div>
     <Modal title="设置标注类别" open={labelsOpen} okText={projectMerge?'合并项目类别':yoloBatch===undefined?'保存类别':mergingYolo?'合并所选批次':'应用到所选批次'} cancelText="取消" confirmLoading={labelsSaving}
-      okButtonProps={{disabled:batchesLoading||!submittedLabels.length||submittedLabels.length>100||submittedLabels.some(value=>value.length>100)}}
+      okButtonProps={{disabled:batchesLoading||(!submittedLabels.length&&(!!projectMerge||yoloBatch!==undefined||!pointDefinitionsChanged))||submittedLabels.length>100||submittedLabels.some(value=>value.length>100)||keypointInput.some(name=>name.length>100)}}
       cancelButtonProps={{disabled:labelsSaving}} closable={!labelsSaving} keyboard={!labelsSaving} mask={{closable:!labelsSaving}}
       onCancel={()=>{if(!labelsSaving)setLabelsOpen(false);}} onOk={()=>void saveLabels()}>
       {(batchesLoading||yoloBatches.length>0||labels.length>=2)&&<Space orientation="vertical" style={{width:'100%',marginTop:12}}>
@@ -609,6 +656,12 @@ export default function DetectionWorkspace({initial,cropLabels,imageView,setImag
         <Input.TextArea id="new-project-labels" aria-label="标注类别" value={labelInput} disabled={labelsSaving}
           placeholder="例如：人、车（用逗号分隔）" autoSize={{minRows:2,maxRows:6}} onChange={event=>setLabelInput(event.target.value)}/>
       </div>}
+      {!projectMerge && yoloBatch === undefined && <div style={{marginTop:12}}>
+        <label htmlFor="project-keypoints">关键点定义（可选）</label>
+        <Select id="project-keypoints" mode="tags" value={keypointInput} maxCount={50} style={{width:'100%'}}
+          tokenSeparators={[',','，']} placeholder="输入名称后按回车，例如烟雾根部" disabled={labelsSaving}
+          onChange={values=>setKeypointInput([...new Set(values.map(name=>name.trim()).filter(Boolean))])} />
+      </div>}
       {labelsError&&<Alert type="error" showIcon title={labelsError}/>}
     </Modal>
     <Modal title="批量删除项目类别框" open={removalOpen} okText="确认删除" cancelText="取消" confirmLoading={removalPhase==='delete'}
@@ -643,7 +696,7 @@ export default function DetectionWorkspace({initial,cropLabels,imageView,setImag
           ['清空框并标记负样本', 'N'],
           ['撤销', 'Ctrl / ⌘ + Z'],
           ['重做', 'Ctrl / ⌘ + Shift + Z 或 Ctrl + Y'],
-          ['绘制 / 选择', 'B / V'],
+          ['绘制 / 选择 / 标注关键点', 'B / V / K'],
           ['设置框类别', '1–9'],
           ['删除选中框', 'Delete / Backspace'],
           ['在画布上切换选中框', 'Tab / Shift + Tab'],

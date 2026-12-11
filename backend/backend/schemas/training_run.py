@@ -7,9 +7,10 @@ from datetime import datetime,timezone,timedelta
 from pydantic import BaseModel, ConfigDict, Field, ValidationInfo, field_validator, model_validator
 
 DETECTION_IMAGE='aisfh5.com:9091/ai/jashan_train:yolo-rfdetr'
-UNIFIED_TRAINING_IMAGE='aisfh5.com:9091/ai/jashan_train:yolo-rfdetr-cls'
+UNIFIED_TRAINING_IMAGE='aisfh5.com:9091/ai/jashan_train:unified'
 IMAGE_MODELS={kind:tuple('/opt/pretrained-models/'+name for name in names) for kind,names in {
     'yolo26':('yolo26x.pt',),
+    'yolo_pose':tuple(f'yolo11{size}-pose.pt' for size in 'nsmlx'),
     'yolo_classify':('yolo26n-cls.pt','yolo26x-cls.pt','yolo11x-cls.pt'),
     'rfdetr_large':('rf-detr-large-2026.pth',),
     'rfdetr_2xlarge':('rf-detr-xxlarge.pth',),
@@ -22,7 +23,7 @@ BUNDLED_DETECTION={
         module='detection_trainers.yolo11',dataset_formats=('yolo',),
     ),
     'damo_yolo': dict(
-        image='aisfh5.com:9091/train/damo-yolo@sha256:fa3bf3ba15164f9a4407bb12e560f84d713b0c39dc5d2e19d2ec4806af7ec5d9',
+        image=UNIFIED_TRAINING_IMAGE,
         module='detection_trainers.damo_yolo',dataset_formats=('yolo','coco'),
     ),
 }
@@ -77,6 +78,11 @@ class YoloClassificationParameters(YoloParameters):
     imgsz:int=Field(default=224,ge=32,le=4096,multiple_of=32)
     workers:int=Field(default=8,ge=0,le=128)
     pretrained:bool=True
+
+
+class YoloPoseParameters(YoloClassificationParameters):
+    batch:int=Field(default=16,ge=1,le=65536)
+    imgsz:int=Field(default=640,ge=32,le=4096,multiple_of=32)
 
     @field_validator('device')
     @classmethod
@@ -163,7 +169,7 @@ class WemmParameters(SwiftParameters):
     loss_type:Literal['infonce','contrastive','online_contrastive','cosine_similarity']='infonce'
 
 
-PARAMETERS={'yolo26':YoloParameters,'yolo_classify':YoloClassificationParameters,'rfdetr_medium':RfdetrParameters,'rfdetr_large':RfdetrParameters,'rfdetr_2xlarge':RfdetrXLParameters,
+PARAMETERS={'yolo26':YoloParameters,'yolo_pose':YoloPoseParameters,'yolo_classify':YoloClassificationParameters,'rfdetr_medium':RfdetrParameters,'rfdetr_large':RfdetrParameters,'rfdetr_2xlarge':RfdetrXLParameters,
             'yolo11':Yolo11Parameters,'damo_yolo':DamoYoloParameters,
             'swift_sft':SwiftParameters,'wemm':WemmParameters,'dinov3_vits16_ltdetr':Dinov3Parameters}
 ENVIRONMENT={'MAX_PIXELS':'100352','PYTORCH_CUDA_ALLOC_CONF':'expandable_segments:True',
@@ -223,7 +229,7 @@ class BuiltinTrainerDefaults(BaseModel):
 class TrainingRunInput(BaseModel):
     model_config=ConfigDict(extra='forbid',str_strip_whitespace=True)
     name:str=Field(min_length=1,max_length=200)
-    kind:Literal['yolo26','yolo_classify','rfdetr_medium','rfdetr_large','rfdetr_2xlarge','yolo11','damo_yolo','swift_sft','wemm','dinov3_vits16_ltdetr','custom']
+    kind:Literal['yolo26','yolo_pose','yolo_classify','rfdetr_medium','rfdetr_large','rfdetr_2xlarge','yolo11','damo_yolo','swift_sft','wemm','dinov3_vits16_ltdetr','custom']
     trainer_id:UUID|None=None
     server_id:str=Field(default='default',max_length=36)
     execution_backend:Literal['docker','k8s']='docker'
@@ -272,7 +278,7 @@ class TrainingCreate(TrainingRunInput):
                 self.model_path=IMAGE_MODELS[self.kind][0]
         if cluster:
             if self.k8s is None or self.gpu_uuids:raise ValueError('K8s请选择节点和每节点GPU数量，不使用GPU UUID')
-            if self.kind not in ('yolo26','rfdetr_medium','rfdetr_large','rfdetr_2xlarge','wemm'):raise ValueError('此训练器尚未接入K8s')
+            if self.kind not in ('yolo26','yolo_pose','rfdetr_medium','rfdetr_large','rfdetr_2xlarge','wemm'):raise ValueError('此训练器尚未接入K8s')
             if self.server_id!='default' or self.mounts:raise ValueError('K8s使用嘉善集群，不支持其它连接或附加挂载')
             for field in ('dataset_path','model_path','output_root'):
                 value=getattr(self,field)
@@ -293,6 +299,9 @@ class TrainingCreate(TrainingRunInput):
         if len(set(self.gpu_uuids))!=len(self.gpu_uuids) or any(not re.fullmatch(r'GPU-[A-Za-z0-9-]{1,80}',gpu) for gpu in self.gpu_uuids):
             raise ValueError('请选择不重复的物理GPU UUID')
         if bool(self.snapshot_id)==bool(self.dataset_path):raise ValueError('请选择冻结导出或服务器数据路径之一')
+        if self.kind=='yolo_pose' and (not self.model_path.lower().endswith('.pt') or
+                                      self.dataset_path and not self.dataset_path.lower().endswith(('.yaml','.yml'))):
+            raise ValueError('YOLO Pose 需要 .pt 基础权重，以及 Pose 冻结包或服务器数据 YAML')
         if self.kind=='yolo_classify':
             if not self.snapshot_id or not self.model_path.lower().endswith('.pt'):
                 raise ValueError('YOLO分类需要分类冻结包和分类 .pt 基础权重')
@@ -313,21 +322,23 @@ class TrainingCreate(TrainingRunInput):
         defaults=dict(learning_rate=2e-5,save_steps=1000) if cluster and self.kind=='wemm' else {}
         defaults.update((info.context or {}).get('parameters',{}))
         if cluster and self.kind!='wemm':
-            defaults['device' if self.kind=='yolo26' else 'devices']='auto'
+            defaults['device' if self.kind in ('yolo26','yolo_pose') else 'devices']='auto'
         self.parameters=(trainer_parameters(self.parameters) if custom else
                          PARAMETERS[self.kind].model_validate({**defaults,**self.parameters}).model_dump())
+        if self.kind in ('yolo_classify','yolo_pose') and not self.parameters['device'].strip():
+            self.parameters['device']='auto'
         if self.kind.startswith('rfdetr'):
             devices=self.parameters['devices']
             if devices!='auto' and (isinstance(devices,bool) or not isinstance(devices,int) or not 1<=devices<=count):
                 raise ValueError('devices须为auto或不超过所选GPU数的正整数')
             if cluster and devices not in ('auto',count):raise ValueError('K8s devices须为auto或等于每节点GPU数量')
-        cpu=self.kind=='yolo_classify' and self.parameters['device']=='cpu'
-        if self.kind in ('yolo26','yolo_classify') and self.parameters['device']!='auto' and not cpu:
+        cpu=self.kind in ('yolo_classify','yolo_pose') and self.parameters['device']=='cpu'
+        if self.kind in ('yolo26','yolo_classify','yolo_pose') and self.parameters['device']!='auto' and not cpu:
             device=self.parameters['device'].split(',')
             if len(set(device))!=len(device) or any(not d.isdecimal() or int(d)>=count for d in device):
                 raise ValueError('device使用容器内从0开始的GPU编号，不得超出所选卡')
-        if cluster and self.kind=='yolo26' and self.parameters['device']!='auto':raise ValueError('K8s YOLO使用device=auto，由分布式拓扑分配GPU')
-        if self.kind in ('yolo26','yolo_classify'):
+        if cluster and self.kind in ('yolo26','yolo_pose') and self.parameters['device']!='auto':raise ValueError('K8s YOLO使用device=auto，由分布式拓扑分配GPU')
+        if self.kind in ('yolo26','yolo_classify','yolo_pose'):
             used=count*len(self.k8s.nodes) if cluster else count if self.parameters['device']=='auto' else len(self.parameters['device'].split(','))
             if self.parameters['batch']%used:raise ValueError(f'YOLO总batch必须能被实际使用的GPU数量（{used}）整除')
         if bundled and self.parameters['batch']%count:
@@ -364,7 +375,7 @@ class TrainingCreate(TrainingRunInput):
 class TrainingDatasetInput(BaseModel):
     model_config=ConfigDict(extra='forbid',str_strip_whitespace=True)
     server_id:str=Field(default='default',max_length=36)
-    kind:Literal['yolo26','rfdetr_medium','rfdetr_large','rfdetr_2xlarge','dinov3_vits16_ltdetr']
+    kind:Literal['yolo26','yolo_pose','rfdetr_medium','rfdetr_large','rfdetr_2xlarge','dinov3_vits16_ltdetr']
     dataset_path:str=Field(min_length=2,max_length=500)
     image:str=Field(default='',max_length=500,pattern=r'^[A-Za-z0-9][A-Za-z0-9./_:@-]*$|^$')
     mounts:list[TrainingMount]=Field(default_factory=list,max_length=30)

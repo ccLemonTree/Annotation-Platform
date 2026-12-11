@@ -6,11 +6,12 @@ import type { WorkflowOperation, WorkflowStep } from '../api/projectWork';
 import PromptEditor from './PromptEditor';
 
 export const operations: Record<WorkflowOperation,string> = {
-  crop:'检测切图', detect:'目标检测筛选', preannotate:'目标检测预标注', ai_review:'AI 审核', filter:'大模型筛选', quality:'大模型图片质量分析', caption:'大模型描述', attributes:'目标属性分析',
+  crop:'检测切图', detect:'目标检测筛选', preannotate:'目标检测预标注', preannotate_keypoints:'大模型关键点预标注', ai_review:'AI 审核', filter:'大模型筛选', quality:'大模型图片质量分析', caption:'大模型描述', attributes:'目标属性分析',
   classify:'大模型图片分类', branch:'条件分流', img_filter:'图像基础规则过滤', box_clean:'检测框规则清洗', img_transform:'图像变换与脱敏', script:'Python 脚本处理',
 };
 export type DraftStep=Omit<WorkflowStep,'labels'|'auto_approve_confidence'>&{labels?:string;auto_approve_confidence?:number|null};
 export const serializeSteps=(steps:DraftStep[])=>steps.map(step=>({...step,confidence:step.confidence??undefined,expansion:step.expansion??undefined,
+  keypoint_expansion:step.keypoint_expansion??undefined,
   min_crop_long_edge:step.min_crop_long_edge??undefined,auto_approve_confidence:step.auto_approve_confidence??undefined,
   save_input_boxes:step.operation==='crop'?step.save_input_boxes??false:undefined,
   labels:step.labels?.split(/[,，、;；\n]+/).map(label=>label.trim()).filter(Boolean)}));
@@ -57,20 +58,21 @@ export default function WorkflowStepsFields({form,models,attributeDefault,qualit
       {fields.map((field,index)=>{
         const operation=steps?.[index]?.operation||'crop';
         const detection=operation==='crop'||operation==='detect'||operation==='preannotate';
+        const keypoints=operation==='preannotate_keypoints';
         const review=operation==='ai_review';
         const quality=operation==='quality';
         const classify=operation==='classify';
         const requiresPrompt=operation==='filter'||quality;
-        const options=models.filter(model=>model.enabled!==false&&model.kind===(detection?'detection':'caption')&&
-          (requiresPrompt||review||classify?model.protocol==='openai_chat':operation==='attributes'?
+        const options=models.filter(model=>model.enabled!==false&&(model.kind===(detection?'detection':'caption')||keypoints&&model.kind==='llm')&&
+          (requiresPrompt||review||classify||keypoints?model.protocol==='openai_chat':operation==='attributes'?
             ['openai_chat','jev_decide'].includes(model.protocol):model.protocol!=='jev_decide'));
         const model=options.find(row=>row.id===steps?.[index]?.model_id);
         const selectedTemplates=steps?.[index]?.attribute_templates;
         const categoryMode=selectedTemplates!=null;
         const availableTemplates=new Map([...defaults,...(selectedTemplates||[])].map(template=>[template.id,template]));
         const jev=model?.protocol==='jev_decide';
-        const hasPrompt=requiresPrompt||classify||operation==='caption'||model?.protocol==='openai_chat'||model?.endpoint==='/detect/grounding';
-        const promptTitle=classify?'分类提示词':review?'补充审核要求':quality?'图片质量要求':operation==='filter'?'筛选提示词':operation==='caption'?'描述提示词':operation==='attributes'?'属性补充提示词':'检测提示词';
+        const hasPrompt=requiresPrompt||classify||keypoints||operation==='caption'||model?.protocol==='openai_chat'||model?.endpoint==='/detect/grounding';
+        const promptTitle=keypoints?'关键点提示词':classify?'分类提示词':review?'补充审核要求':quality?'图片质量要求':operation==='filter'?'筛选提示词':operation==='caption'?'描述提示词':operation==='attributes'?'属性补充提示词':'检测提示词';
         return <Card key={field.key} title={`第 ${index+1} 步`} size="small" extra={<Space wrap>
           <Button size="small" disabled={!index} onClick={()=>move(index,index-1)}>上移</Button>
           <Button size="small" disabled={index===fields.length-1} onClick={()=>move(index,index+1)}>下移</Button>
@@ -88,6 +90,15 @@ export default function WorkflowStepsFields({form,models,attributeDefault,qualit
               }}
               options={options.map(row=>({value:row.id,label:row.name+(isModelOffline(row)?' · 离线':''),disabled:isModelOffline(row)}))}/></Form.Item>
             {(detection||review)&&<Form.Item name={[field.name,'labels']} label={review?'审核类别':'检测类别'}><Input placeholder={review?'留空检查全部项目类别':model?.labels?.length?`默认 ${model.labels.join('、')}`:'留空使用模型默认类别'}/></Form.Item>}
+            {keypoints&&<>
+              <Form.Item name={[field.name,'keypoint_mode']} label="关键点定位方式" initialValue="crop_first"><Select options={[
+                {value:'crop_first',label:'先裁剪框再标注关键点'},{value:'full_image',label:'原图直接标注关键点'}]} /></Form.Item>
+              {steps?.[index]?.keypoint_mode!=='full_image'&&<Form.Item name={[field.name,'keypoint_expansion']} label="每侧外扩比例">
+                <InputNumber min={0} max={1} step={.05} placeholder="0.15" /></Form.Item>}
+              <Form.Item name={[field.name,'labels']} label="目标框类别"><Input placeholder="逗号分隔，留空处理全部"/></Form.Item>
+              <Form.Item name={[field.name,'keypoint_names']} label="目标关键点"><Select mode="tags" placeholder="留空使用项目全部关键点"/></Form.Item>
+              <Form.Item name={[field.name,'overwrite_keypoints']} valuePropName="checked"><Checkbox>覆盖已有关键点并重新审核</Checkbox></Form.Item>
+            </>}
             {classify&&<>
               <Form.Item name={[field.name,'labels']} label="分类类别"><Input placeholder="逗号分隔，留空使用项目全部类别"/></Form.Item>
               <Form.Item name={[field.name,'overwrite_classification']} valuePropName="checked"><Checkbox>覆盖已有标注并重新审核</Checkbox></Form.Item>

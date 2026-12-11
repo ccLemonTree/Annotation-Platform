@@ -9,7 +9,7 @@ from api.deps import get_current_superuser, get_tenant_id
 from database import get_db_session
 from models import User
 from models.project_work import ProjectWorkflowTemplate
-from schemas.project_work import WorkflowAiGenerateRequest, WorkflowAiScriptRequest, WorkflowTemplateCreate
+from schemas.project_work import WorkflowAiChatRequest, WorkflowAiGenerateRequest, WorkflowAiScriptRequest, WorkflowTemplateCreate
 
 router = APIRouter()
 
@@ -51,10 +51,18 @@ async def create(request:WorkflowTemplateCreate,tenant_id=Depends(get_tenant_id)
 
 
 @router.post('/ai-generate')
+@router.post('/ai/generate', name='ai_generate_workflow_template')
 async def ai_generate(request:WorkflowAiGenerateRequest,user:User=Depends(get_current_superuser),db=Depends(get_db_session)):
     from services.workflow_ai import generate_workflow
     pseudo_project=SimpleNamespace(tenant_id=user.tenant_id,project_name='通用工作流模板',task_type='detection',label_schema={})
     return await generate_workflow(db,pseudo_project,request)
+
+
+@router.post('/ai/chat')
+async def ai_chat(request:WorkflowAiChatRequest,user:User=Depends(get_current_superuser),db=Depends(get_db_session)):
+    from services.workflow_ai import chat_workflow
+    pseudo_project=SimpleNamespace(tenant_id=user.tenant_id,project_name='通用工作流模板',task_type=None,label_schema={})
+    return await chat_workflow(db,pseudo_project,request)
 
 
 @router.post('/ai-script')

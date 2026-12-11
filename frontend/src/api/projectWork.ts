@@ -1,9 +1,10 @@
 import apiClient from './client';
 import type { AttributeSchema, AttributeTemplate } from './objectAttributes';
+import type { KeypointMode } from './modelServices';
 import type { Box } from '../components/detectionEditor';
 
 export type Operation = 'crop' | 'caption' | 'index' | 'detect_attributes' | 'attributes' | 'quality';
-export type ModelWorkflowOperation = 'crop' | 'detect' | 'preannotate' | 'ai_review' | 'filter' | 'quality' | 'caption' | 'classify' | 'attributes';
+export type ModelWorkflowOperation = 'crop' | 'detect' | 'preannotate' | 'preannotate_keypoints' | 'ai_review' | 'filter' | 'quality' | 'caption' | 'classify' | 'attributes';
 export type BuiltinWorkflowOperation = 'branch' | 'img_filter' | 'box_clean' | 'img_transform' | 'script';
 export type WorkflowOperation = ModelWorkflowOperation | BuiltinWorkflowOperation;
 
@@ -93,6 +94,10 @@ export interface WorkflowStep {
   min_crop_long_edge?: number;
   save_input_boxes?: boolean | null;
   overwrite_classification?: boolean;
+  keypoint_mode?: KeypointMode;
+  keypoint_expansion?: number;
+  keypoint_names?: string[];
+  overwrite_keypoints?: boolean;
   auto_approve_confidence?: number;
   attribute_templates?: AttributeTemplate[] | null;
   branch_config?: BranchConfig | null;
@@ -155,15 +160,28 @@ export interface WorkflowDryRunResult {
   nodes: WorkflowDryRunNodeReport[];
 }
 
-export interface WorkflowAiGenerateResult {
+export interface WorkflowAiPlan {
   name: string;
   summary: string;
   warnings: string[];
   steps: WorkflowStep[];
   edges: WorkflowEdge[];
+}
+
+export interface WorkflowAiGenerateResult extends WorkflowAiPlan {
   orchestrator_model_id: string;
   orchestrator_model_name: string;
 }
+
+export type WorkflowAiChatMode = 'auto' | 'chat' | 'generate' | 'refine';
+export interface WorkflowAiChatMessage {
+  role: 'user' | 'assistant';
+  content: string;
+}
+
+export type WorkflowAiChatResult =
+  | { action: 'chat'; reply: string; workflow: null }
+  | { action: 'apply_workflow'; reply: string; workflow: WorkflowAiPlan };
 
 export interface WorkflowAiScriptResult {
   code: string;
@@ -273,6 +291,15 @@ export const aiGenerateWorkflow = async (
 ): Promise<WorkflowAiGenerateResult> => {
   const url = projectId ? `${base(projectId)}/work/workflows/ai-generate` : '/api/workflow-templates/ai-generate';
   return (await apiClient.post(url, input, { timeout: 185000, skipErrorToast: true })).data;
+};
+
+export const aiChatWorkflow = async (
+  projectId: string | undefined,
+  input: { messages: WorkflowAiChatMessage[]; model_id?: string | null; current_workflow?: WorkflowConfig; mode: WorkflowAiChatMode },
+  signal?: AbortSignal,
+): Promise<WorkflowAiChatResult> => {
+  const url = projectId ? `${base(projectId)}/workflows/ai/chat` : '/api/workflow-templates/ai/chat';
+  return (await apiClient.post(url, input, { timeout: 365000, skipErrorToast: true, signal })).data;
 };
 
 export const aiGenerateWorkflowScript = async (

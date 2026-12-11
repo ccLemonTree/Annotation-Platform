@@ -6,11 +6,11 @@ import JsonView from './JsonView';
 import { labelColor } from './detectionEditor';
 import type { Box } from './detectionEditor';
 import PromptEditor from './PromptEditor';
-import { getModelServices,isModelOffline, predictModelService, supportsModelPrompt } from '../api/modelServices';
-import type { ModelService, PredictionResult } from '../api/modelServices';
+import { getModelServices,isModelOffline, predictModelService, predictModelKeypoints, supportsModelPrompt } from '../api/modelServices';
+import type { ModelService, PredictionResult, KeypointMode, KeypointPrediction } from '../api/modelServices';
 import { addProjectLabels, type Project } from '../api/projects';
 
-export function PredictionResultView({ result, assetId, imageId, labels }: { result: PredictionResult; assetId?: string; imageId?: string; labels?: string[] }) {
+export function PredictionResultView({ result, assetId, imageId, labels }: { result: PredictionResult | KeypointPrediction; assetId?: string; imageId?: string; labels?: string[] }) {
   const [size, setSize] = useState({ width: 0, height: 0 });
   const { source: imageSrc, failed: imageFailed } = useAssetImageUrl({ assetId, imageId, fullSize: true });
   useEffect(() => { setSize({ width: 0, height: 0 }); }, [assetId, imageId]);
@@ -48,20 +48,24 @@ export function PredictionResultView({ result, assetId, imageId, labels }: { res
   </Space>;
 }
 
-export interface ModelPredictionProps { assetId: string; projectId: string; labels: string[]; disabled: boolean; onApply: (boxes: Box[], project?: Project) => void }
+export interface ModelPredictionProps { assetId: string; projectId: string; labels: string[]; disabled: boolean; keypointBoxes?: Box[]; allowDetection?: boolean; onApply: (boxes: Box[], project?: Project) => void }
 
-export default function ModelPrediction({ assetId, projectId, labels, disabled, onApply }: ModelPredictionProps) {
+export default function ModelPrediction({ assetId, projectId, labels, disabled, keypointBoxes, allowDetection = true, onApply }: ModelPredictionProps) {
   const [models, setModels] = useState<ModelService[]>([]);
   const [modelId, setModelId] = useState<string>();
+  const [predictPoints, setPredictPoints] = useState(false);
+  const [mode, setMode] = useState<KeypointMode>('crop_first');
+  const isKeypoint = !!keypointBoxes && (predictPoints || !allowDetection);
+  const pointInput = isKeypoint ? keypointBoxes : undefined;
   const [prompt, setPrompt] = useState('');
   const [loading, setLoading] = useState(false), [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
-  const [preview, setPreview] = useState<{ assetId: string; result: PredictionResult }>();
+  const [preview, setPreview] = useState<{ assetId: string; result: PredictionResult | KeypointPrediction }>();
   const [mapping, setMapping] = useState<Record<string, string>>({});
   const request = useRef(0), controller = useRef<AbortController | null>(null);
   const loadModels = async () => {
     setLoading(true); setError('');
-    try { setModels((await getModelServices({ enabled: true })).filter(model => model.enabled && model.protocol !== 'jev_decide' && ['detection', 'caption'].includes(model.kind))); }
+    try { setModels((await getModelServices({ enabled: true }))); }
     catch { setError('模型列表读取失败，请重试'); }
     finally { setLoading(false); }
   };
@@ -69,24 +73,34 @@ export default function ModelPrediction({ assetId, projectId, labels, disabled, 
   useEffect(() => {
     request.current++; controller.current?.abort(); setPreview(undefined); setMapping({}); setBusy(false); setError('');
     return () => { request.current++; controller.current?.abort(); };
-  }, [assetId, disabled, modelId]);
-  const model = models.find(item => item.id === modelId);
+  }, [assetId, disabled, modelId, isKeypoint, pointInput, mode]);
+  const available = models.filter(model => isKeypoint
+    ? model.protocol === 'openai_chat' && (model.kind === 'caption' || model.kind === 'llm')
+    : model.protocol !== 'jev_decide' && (model.kind === 'detection' || model.kind === 'caption'));
+  const model = available.find(item => item.id === modelId);
   const result = preview?.assetId === assetId ? preview.result : undefined;
-  const unknown = [...new Set(result?.boxes.map(box => box.label).filter(label => !labels.includes(label)) || [])];
-  const canApply = !disabled && !busy && result?.kind === 'detection' && result.boxes.length > 0;
+  const unknown = result?.kind === 'keypoints' ? [] : [...new Set(result?.boxes.map(box => box.label).filter(label => !labels.includes(label)) || [])];
+  const canApply = !disabled && !busy && (result?.kind === 'detection' || result?.kind === 'keypoints') && result.boxes.length > 0;
   const run = async () => {
     if (disabled || !assetId || !model || busy) return;
     const current = ++request.current;
     controller.current?.abort(); controller.current = new AbortController();
     setBusy(true); setError(''); setPreview(undefined); setMapping({});
     try {
-      const prediction = await predictModelService(model.id, { asset_id: assetId, ...(supportsModelPrompt(model) && prompt.trim() ? { prompt: prompt.trim() } : {}) }, controller.current.signal);
+      const prediction = pointInput
+        ? await predictModelKeypoints(model.id, {asset_id:assetId, boxes:pointInput, mode, prompt:prompt.trim()}, controller.current.signal)
+        : await predictModelService(model.id, { asset_id: assetId, ...(supportsModelPrompt(model) && prompt.trim() ? { prompt: prompt.trim() } : {}) }, controller.current.signal);
       if (current === request.current) setPreview({ assetId, result: prediction });
     } catch { if (current === request.current) setError('预测失败，当前草稿已保留，请检查模型配置后重试'); }
     finally { if (current === request.current) setBusy(false); }
   };
   const apply = async () => {
     if (!canApply || !result) return;
+    if (result.kind === 'keypoints') {
+      onApply(result.boxes);
+      setPreview(undefined);
+      return;
+    }
     const current = ++request.current;
     const boxes = result.boxes.map(({x,y,width,height,label}) => ({x,y,width,height,label:labels.includes(label)?label:mapping[label]||label.trim()}));
     const newLabels = [...new Set(boxes.map(box => box.label).filter(label => !labels.includes(label)))];
@@ -98,13 +112,18 @@ export default function ModelPrediction({ assetId, projectId, labels, disabled, 
     finally { if (current === request.current) setBusy(false); }
   };
   return <Space orientation="vertical" size="small" style={{ width: '100%' }}>
-    <Select aria-label="预测模型" placeholder={loading ? '正在读取模型…' : '选择检测 / 描述模型'} loading={loading} disabled={disabled || loading || busy}
-      value={modelId} onChange={setModelId} style={{ width: '100%' }} options={models.map(item => ({ value: item.id, disabled:isModelOffline(item), label:item.name+(isModelOffline(item)?' · 离线':'') }))} />
-    <PromptEditor key={modelId??'none'} title="预测提示词" buttonLabel="编辑提示词" ariaLabel="预测提示词" help={model?.kind === 'detection' ? '检测类别，用分号分隔；留空使用模型配置类别' : '本次描述提示词（可选）；留空使用模型配置中的描述核心提示词'}
-      defaultValue={model?.kind==='caption'?model.chat_prompts?.caption:undefined} referencePrompt={model?.kind==='detection'?model.labels?.join('；'):undefined}
+    {!!keypointBoxes && allowDetection && <Select aria-label="预测内容" value={isKeypoint ? 'keypoints' : 'standard'}
+      disabled={disabled || busy} onChange={value => {setPredictPoints(value === 'keypoints');setModelId(undefined);setPrompt('');}}
+      options={[{value:'standard',label:'检测 / 描述'},{value:'keypoints',label:'关键点预标注'}]} />}
+    {isKeypoint && <Select aria-label="关键点定位方式" value={mode} onChange={setMode} disabled={disabled || busy}
+      options={[{value:'crop_first',label:'先裁剪框再标注关键点'},{value:'full_image',label:'原图直接标注关键点'}]} />}
+    <Select aria-label="预测模型" placeholder={loading ? '正在读取模型…' : isKeypoint ? '选择视觉对话模型' : '选择检测 / 描述模型'} loading={loading} disabled={disabled || loading || busy}
+      value={model?.id} onChange={setModelId} style={{ width: '100%' }} options={available.map(item => ({ value: item.id, disabled:isModelOffline(item), label:item.name+(isModelOffline(item)?' · 离线':'') }))} />
+    <PromptEditor key={modelId??'none'} title="预测提示词" buttonLabel="编辑提示词" ariaLabel="预测提示词" help={isKeypoint ? '可补充关键点的位置和判断标准' : model?.kind === 'detection' ? '检测类别，用分号分隔；留空使用模型配置类别' : '本次描述提示词（可选）；留空使用模型配置中的描述核心提示词'}
+      defaultValue={!isKeypoint&&model?.kind==='caption'?model.chat_prompts?.caption:undefined} referencePrompt={model?.kind==='detection'?model.labels?.join('；'):undefined}
       referenceLabel={model?.kind==='detection'?'模型默认检测类别':undefined} value={prompt} onChange={setPrompt} disabled={disabled || busy || !supportsModelPrompt(model)} maxLength={2000} />
     <Button aria-label="预测预览" onClick={run} loading={busy} disabled={disabled || !assetId || !model || busy} block>预测预览</Button>
-    {!loading && !models.length && !error && <Typography.Text type="secondary">暂无启用的检测或描述模型，请联系管理员配置。</Typography.Text>}
+    {!loading && !available.length && !error && <Typography.Text type="secondary">{isKeypoint ? '暂无启用的视觉对话模型' : '暂无启用的检测或描述模型，请联系管理员配置。'}</Typography.Text>}
     {error && !result && <Alert type="error" showIcon title={error} action={<Button size="small" onClick={loadModels} disabled={disabled || busy}>重试</Button>} />}
     <Modal title="预测结果预览" open={!!result && !disabled} width={760} onCancel={() => { if(!busy){setPreview(undefined);setError('');} }}
       styles={{ body: { maxHeight: '65vh', overflowY: 'auto' } }} footer={<Space>
@@ -119,7 +138,8 @@ export default function ModelPrediction({ assetId, projectId, labels, disabled, 
           style={{ minWidth: 180 }} allowClear disabled={busy} value={mapping[label]} onChange={value => setMapping(previous => ({ ...previous, [label]: value }))}
           options={labels.map(value => ({ label: value, value }))} /></div>)}
         {result.kind === 'detection' && result.boxes.length > 0 && <Alert type="warning" showIcon title="应用将替换当前草稿中的全部框，可撤销；仅修改草稿，请核对后保存。" />}
-        {result.kind !== 'detection' && <Typography.Text type="secondary">图像描述仅供参考，不会生成或替换标注框。</Typography.Text>}
+        {result.kind === 'keypoints' && <Typography.Text type="secondary">应用后可在草稿中调整关键点，核对后保存。</Typography.Text>}
+        {result.kind !== 'keypoints' && result.kind !== 'detection' && <Typography.Text type="secondary">图像描述仅供参考，不会生成或替换标注框。</Typography.Text>}
       </Space>}
     </Modal>
   </Space>;

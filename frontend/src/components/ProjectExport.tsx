@@ -4,7 +4,8 @@ import { isAxiosError } from 'axios';
 import apiClient from '../api/client';
 
 type Split = 'train' | 'val' | 'test';
-type Selection = { mode: 'ratio' | 'none'; ratios: Record<Split, number>; budgets: Record<string, number | null>; check_duplicates: boolean; group_similar: boolean; phash_distance: number; color_distance: number; require_source: boolean };
+type Selection = { mode: 'ratio' | 'none' | 'custom_val'; ratios: Record<Split, number>; budgets: Record<string, number | null>; check_duplicates: boolean; group_similar: boolean; phash_distance: number; color_distance: number; require_source: boolean };
+type ValidationUpload = { validation_upload_id: string; image_count: number; images_by_label: Record<string, number>; label_mapping: Record<string, string>; kpt_shape: number[] | null };
 type Summary = { labels: string[]; all: { images: number; images_by_label: Record<string, number> }; approved: { images: number; images_by_label: Record<string, number> } };
 export type ExportScope = {work_job_id?:string;image_kind:'all'|'originals'|'crops'};
 
@@ -23,11 +24,13 @@ async function failureReason(failure: unknown, fallback: string) {
   return fallback;
 }
 
-export default function ProjectExport({ projectId, scope, onFrozen }: { projectId: string; scope: ExportScope; onFrozen: (downloadJobId?: string) => void }) {
+export default function ProjectExport({ projectId, scope, hasKeypoints, onFrozen }: { projectId: string; scope: ExportScope; hasKeypoints?: boolean; onFrozen: (downloadJobId?: string) => void }) {
   const { message: notice } = App.useApp();
   const [open, setOpen] = useState(false), [loaded, setLoaded] = useState(false), [busy, setBusy] = useState(false);
   const abortRef = useRef<AbortController | null>(null);
-  const [error, setError] = useState(''), [format, setFormat] = useState<'yolo' | 'coco'>('yolo');
+  const [error, setError] = useState(''), [format, setFormat] = useState<'yolo' | 'yolo_pose' | 'coco'>('yolo');
+  const [requireKeypoints, setRequireKeypoints] = useState(false);
+  const [upload, setUpload] = useState<ValidationUpload | null>(null), [testPercent, setTestPercent] = useState(0);
   const [approved, setApproved] = useState(true), [summary, setSummary] = useState<Summary | null>(null);
   const [versionLabel,setVersionLabel]=useState('');
   const [labels, setLabels] = useState<string[]>([]), [selected, setSelected] = useState<string[]>([]);
@@ -35,7 +38,7 @@ export default function ProjectExport({ projectId, scope, onFrozen }: { projectI
   const [report, setReport] = useState<Record<string, unknown> | null>(null), [elapsed, setElapsed] = useState(0);
   const grouping = report?.grouping as {group_count:number;largest_group:number;actual_ratios:Record<Split,number>;empty_requested_splits?:Split[]} | undefined;
   const eligible = summary?.[approved ? 'approved' : 'all'];
-  const splitEnabled=selection.mode==='ratio';
+  const customVal=selection.mode==='custom_val',splitEnabled=selection.mode!=='none';
   const checkingSimilarImages=selection.group_similar||selection.check_duplicates;
   const packageTimeout = splitEnabled&&selection.group_similar ? 1800000 : 600000;
   const splitModeId=`export-split-mode-${projectId}`;
@@ -51,7 +54,8 @@ export default function ProjectExport({ projectId, scope, onFrozen }: { projectI
     return () => window.clearInterval(timer);
   }, [busy]);
 
-  useEffect(() => { setReport(null); }, [selected, approved, selection]);
+  useEffect(() => { setReport(null); }, [selected, approved, selection, format, requireKeypoints, upload, testPercent]);
+  useEffect(() => { setUpload(null); setFormat('yolo'); }, [projectId, hasKeypoints]);
 
   useEffect(() => {
     if (!open) return;
@@ -68,7 +72,29 @@ export default function ProjectExport({ projectId, scope, onFrozen }: { projectI
     abortRef.current?.abort();
     abortRef.current = null;
   };
-  const request = () => ({ ...scope, labels: selected, approved_only: approved, selection: { ...selection, budgets: Object.fromEntries(selected.map(label => [label, selection.budgets[label] ?? null])) } });
+  const request = () => ({ ...scope, format, labels: selected, approved_only: approved,
+    require_keypoints: format==='yolo_pose' && requireKeypoints,
+    selection: { ...selection, ratios: customVal ? { train:100-testPercent,val:0,test:testPercent } : selection.ratios,
+      validation_upload_id: customVal ? upload?.validation_upload_id : undefined,
+      budgets: Object.fromEntries(selected.map(label => [label, selection.budgets[label] ?? null])) } });
+  const uploadValidation = async (file: File) => {
+    cancelTask();
+    const controller = new AbortController();
+    abortRef.current = controller;
+    setBusy(true); setError(''); setUpload(null);
+    try {
+      const data = new FormData();
+      data.append('file', file);
+      const response = await apiClient.post<ValidationUpload>(`/api/export/projects/${projectId}/validation-uploads`, data,
+        { signal: controller.signal, skipErrorToast: true, timeout: 0 });
+      setUpload(response.data);
+    } catch (failure) {
+      if (!controller.signal.aborted) setError(await failureReason(failure, '验证集读取失败，请重新上传'));
+    } finally {
+      if (abortRef.current === controller) abortRef.current = null;
+      setBusy(false);
+    }
+  };
   const preview = async () => {
     if (!selected.length) return notice.error('至少选择一个标签');
     cancelTask();
@@ -106,7 +132,7 @@ export default function ProjectExport({ projectId, scope, onFrozen }: { projectI
     abortRef.current = controller;
     setBusy(true); setError('');
     try {
-      const body = { format, ...request(), preview_token: report?.preview_token };
+      const body = { ...request(), preview_token: report?.preview_token };
       if (action === 'download') await downloadBlob(`/api/export/projects/${projectId}/packages`, body, controller.signal);
       else {
         const { data } = await apiClient.post<{ id: string }>(`/api/export/projects/${projectId}/snapshots/jobs`,
@@ -137,18 +163,26 @@ export default function ProjectExport({ projectId, scope, onFrozen }: { projectI
       {busy && <Alert type="info" icon={<Spin size="small" />} showIcon style={{ marginTop: 12 }} title={`正在处理，已等待 ${elapsed} 秒`}
         action={<Button size="small" danger onClick={cancelTask}>取消</Button>} />}
       <Space wrap style={{ margin: '16px 0' }}>
-        <Space orientation="vertical" size={4}><label htmlFor={`export-format-${projectId}`}>导出格式</label><Select id={`export-format-${projectId}`} aria-label="导出格式" value={format} disabled={busy} onChange={setFormat} options={[{ value: 'yolo', label: 'YOLO ZIP' }, { value: 'coco', label: 'COCO ZIP' }]} /></Space>
+        <Space orientation="vertical" size={4}><label htmlFor={`export-format-${projectId}`}>导出格式</label><Select id={`export-format-${projectId}`} aria-label="导出格式" value={format} disabled={busy} onChange={setFormat} options={[{ value: 'yolo', label: 'YOLO ZIP' }, ...(hasKeypoints ? [{ value: 'yolo_pose', label: 'YOLO Pose ZIP' }] : []), { value: 'coco', label: 'COCO ZIP' }]} /></Space>
         <Space orientation="vertical" size={4}><label htmlFor={`export-labels-${projectId}`}>导出类别</label><Select id={`export-labels-${projectId}`} aria-label="导出类别" mode="multiple" style={{ minWidth: 250 }} disabled={busy || !loaded} loading={!loaded && !error} value={selected} onChange={setSelected} options={labels.map(label => ({ label, value: label }))} placeholder={!loaded && !error ? '正在加载标签…' : '选择标签'} /></Space>
         <Checkbox checked={approved} disabled={busy} onChange={event => setApproved(event.target.checked)}>仅审核通过</Checkbox>
-        <Button disabled={!loaded || busy} onClick={preview}>预览当前划分</Button>
+        {format==='yolo_pose' && <Checkbox checked={requireKeypoints} disabled={busy} onChange={event => setRequireKeypoints(event.target.checked)}>仅导出已标注关键点的图片</Checkbox>}
+        <Button disabled={!loaded || busy || customVal && !upload} onClick={preview}>预览当前划分</Button>
         <Button disabled={!loaded || busy || !report || report.can_freeze === false} onClick={() => run('download')}>下载</Button>
         <Button type="primary" disabled={!loaded || busy || !report || report.can_freeze === false} onClick={() => run('freeze')}>仅冻结</Button>
         <Button disabled={!loaded || busy || !report || report.can_freeze === false} onClick={() => run('freeze-download')}>冻结并下载</Button>
       </Space>
       <Space wrap>
-        <label htmlFor={splitModeId}>划分方式</label><Select id={splitModeId} aria-label="划分方式" value={selection.mode} disabled={busy} onChange={(mode: Selection['mode']) => setSelection(previous => ({ ...previous, mode }))} options={[{ value: 'ratio', label: '按比例划分' }, { value: 'none', label: '不划分' }]} />
-        {splitEnabled&&(['train', 'val', 'test'] as Split[]).map(key => <label key={key}>{key === 'train' ? '训练' : key === 'val' ? '验证' : '测试'} % <InputNumber aria-label={`${key==='train'?'训练集':key==='val'?'验证集':'测试集'}比例（%）`} min={0} max={100} precision={0} disabled={busy} value={selection.ratios[key]} onChange={value => setRatio(key, value)} /></label>)}
+        <label htmlFor={splitModeId}>划分方式</label><Select id={splitModeId} aria-label="划分方式" value={selection.mode} disabled={busy} onChange={(mode: Selection['mode']) => setSelection(previous => ({ ...previous, mode }))} options={[{ value: 'ratio', label: '按比例划分' }, { value: 'custom_val', label: '使用上传数据作为验证集' }, { value: 'none', label: '不划分' }]} />
+        {selection.mode==='ratio'&&(['train', 'val', 'test'] as Split[]).map(key => <label key={key}>{key === 'train' ? '训练' : key === 'val' ? '验证' : '测试'} % <InputNumber aria-label={`${key==='train'?'训练集':key==='val'?'验证集':'测试集'}比例（%）`} min={0} max={100} precision={0} disabled={busy} value={selection.ratios[key]} onChange={value => setRatio(key, value)} /></label>)}
+        {customVal&&<label>项目图片测试集 % <InputNumber aria-label="项目图片测试集比例（%）" min={0} max={99} precision={0} disabled={busy} value={testPercent} onChange={value=>setTestPercent(value??0)}/></label>}
       </Space>
+      {customVal&&<Space orientation="vertical" style={{ display:'flex', marginTop:12 }}>
+        <label>上传外部验证集 <Input type="file" accept=".zip,.tar,.tar.gz" disabled={busy} onChange={event=>{const file=event.target.files?.[0];event.target.value='';if(file)void uploadValidation(file);}} /></label>
+        {upload&&<Alert type="success" showIcon title={`外部验证集 ${upload.image_count} 张`}
+          description={<><div>各类图片数 {readable(upload.images_by_label)}</div><div>类别映射 {readable(upload.label_mapping)}</div>{upload.kpt_shape&&<div>每框 {upload.kpt_shape[0]} 个关键点</div>}</>}
+          action={<Button disabled={busy} onClick={()=>setUpload(null)}>清除</Button>}/>}
+      </Space>}
       {splitEnabled&&<p><Checkbox checked={selection.group_similar} disabled={busy} onChange={event => setSelection(previous => ({...previous,group_similar:event.target.checked}))}>相似图片自动分组后划分</Checkbox> 同组不拆分，实际比例允许偏差。</p>}
       <p>当前范围 {eligible?.images ?? '加载中'} 张。{splitEnabled?'每类预算仅限制训练图片，按图片计数。分组划分时按整组限制。':'符合审核和类别范围的图片统一打包。'}</p>
       <Table size="small" scroll={{x:700}} pagination={false} rowKey="label" dataSource={selected.map(label => ({ label, available: eligible?.images_by_label[label] ?? 0, budget: selection.budgets[label] ?? null }))} columns={[{ title: '标签', dataIndex: 'label' }, { title: '可用图片', dataIndex: 'available' }, { title: '每类训练图片预算', hidden: !splitEnabled, render: (_: unknown, row: { label: string; budget?: number | null }) => <InputNumber aria-label={`${row.label} 每类训练图片预算`} min={1} precision={0} disabled={busy} placeholder="不限" value={row.budget ?? undefined} onChange={value => setSelection(previous => ({ ...previous, budgets: { ...previous.budgets, [row.label]: value ?? null } }))} /> }, { title: '训练', hidden: !splitEnabled, render: (_: unknown, row: { label: string }) => (report?.labels_by_split as Record<string, Record<string, number>> | undefined)?.train?.[row.label] ?? '-' }, { title: '验证', hidden: !splitEnabled, render: (_: unknown, row: { label: string }) => (report?.labels_by_split as Record<string, Record<string, number>> | undefined)?.val?.[row.label] ?? '-' }, { title: '测试', hidden: !splitEnabled, render: (_: unknown, row: { label: string }) => (report?.labels_by_split as Record<string, Record<string, number>> | undefined)?.test?.[row.label] ?? '-' }]} />

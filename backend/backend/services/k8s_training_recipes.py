@@ -55,9 +55,10 @@ def _yolo_script(script):
     script=script.replace('import json, subprocess','import json, subprocess, os')
     prefix='    model.train(data=dataset, **json.loads('
     before, encoded=script.split(prefix,1)
+    encoded, _, following=encoded.partition('\n')
     return (before+"    world_size = int(os.environ['WORLD_SIZE'])\n"
         "    local_world_size = int(os.environ['LOCAL_WORLD_SIZE'])\n"
         "    if local_world_size < 1 or world_size < 1 or world_size % local_world_size: raise ValueError('Invalid distributed world size')\n"
         '    params = json.loads('+encoded.rsplit('))',1)[0]+')\n'
         "    params['device'] = ','.join(map(str, list(range(local_world_size)) * (world_size // local_world_size)))\n"
-        '    model.train(data=dataset, **params)\n')
+        '    model.train(data=dataset, **params)\n'+following)

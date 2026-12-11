@@ -52,6 +52,15 @@ export interface PredictionResult {
   config_revision: number;
   warnings: string[];
 }
+export type KeypointMode = 'crop_first' | 'full_image';
+export type KeypointPrediction = Omit<PredictionResult, 'kind'> & { kind: 'keypoints' };
+
+export async function predictModelKeypoints(id: string, input: {asset_id: string; boxes: Box[]; mode: KeypointMode; prompt: string},
+                                            signal?: AbortSignal): Promise<KeypointPrediction> {
+  const {data} = await apiClient.post(`/api/model-services/${id}/predict-keypoints`, input, {signal, timeout:0, skipErrorToast:true});
+  return {...data, kind:'keypoints'};
+}
+
 export type PredictionInput =
   | ({ asset_id: string; image_id?: never } & { prompt?: string })
   | ({ image_id: string; asset_id?: never } & { prompt?: string })

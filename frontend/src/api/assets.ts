@@ -3,6 +3,9 @@ import apiClient from './client';
 import type {AttributeFilters} from './objectAttributes';
 import type { AnnotationKind } from './annotations';
 export type AssetAttributeFilters=Pick<AttributeFilters,'attribute_key'|'attribute_value'|'attribute_state'>;
+export type KeypointStatus = 'all' | 'with_keypoints' | 'missing_keypoints';
+export const readKeypointStatus = (value: string | null): KeypointStatus =>
+  value === 'with_keypoints' || value === 'missing_keypoints' ? value : 'all';
 export type AssetImageKind = 'all'|'originals'|'crops';
 export const readAssetImageKind=(value:string|null):AssetImageKind=>value==='originals'||value==='crops'?value:'all';
 export const defaultAnnotationImageKind=(kind:AnnotationKind):AssetImageKind=>kind==='image'?'crops':'originals';
@@ -48,6 +51,7 @@ export const getAssets = async (params?: {
   annotation_status?: string;
   review_status?: 'pending'|'approved'|'rejected';
   annotation_kind?: 'detection'|'image';
+  keypoint_status?: KeypointStatus;
   ai_pending?: boolean;
   collection_id?: string;
   label?: string;
@@ -88,6 +92,7 @@ export async function firstAnnotationImage(projectId:string,search:URLSearchPara
   }:{};
   return (await getAssets({project_id:projectId,scope:'annotation',image_kind:imageKind,work_job_id:search.get('work_job_id')||undefined,
     collection_id:search.get('collection_id')||undefined,label:search.get('label')||undefined,crop_label:search.getAll('crop_label'),
+    keypoint_status:readKeypointStatus(search.get('keypoint_status')),
     review_status:status==='pending'||status==='approved'||status==='rejected'?status:undefined,...attributes,page:1,page_size:1})).items[0];
 }
 
@@ -165,7 +170,7 @@ export interface AssetNeighbors {
   matched?:boolean;
 }
 
-export const getAssetNeighbors = async (assetId: string,label?:string,review_status?:'pending'|'approved'|'rejected',collection_id?:string,attributes:AssetAttributeFilters&{work_job_id?:string;image_kind?:AssetImageKind;annotation_kind?:'detection'|'image';ai_pending?:boolean;crop_label?:string[]}={}): Promise<AssetNeighbors> => {
+export const getAssetNeighbors = async (assetId: string,label?:string,review_status?:'pending'|'approved'|'rejected',collection_id?:string,attributes:AssetAttributeFilters&{work_job_id?:string;image_kind?:AssetImageKind;annotation_kind?:'detection'|'image';ai_pending?:boolean;crop_label?:string[];keypoint_status?:KeypointStatus}={}): Promise<AssetNeighbors> => {
   const response=await apiClient.get(`/api/assets/${assetId}/neighbors`,{params:{label,review_status,collection_id,...attributes},paramsSerializer:{indexes:null}});
   if(review_status&&response.headers['x-annotation-review-filter']!=='1')throw Error('后台尚未启用审核状态筛选');
   if(collection_id&&response.headers['x-asset-collection-filter']!=='1')throw Error('后台尚未启用图片集筛选');

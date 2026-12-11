@@ -38,3 +38,9 @@ def test_damo_uses_train_category_ids_and_validates_the_validation_split(tmp_pat
     )
     with pytest.raises(ValueError, match="train.*valid"):
         coco_classes(tmp_path)
+
+
+def test_unified_image_inherits_damo_and_checks_it_offline():
+    dockerfile = (Path(__file__).parent / "Dockerfile").read_text(encoding="utf-8")
+    assert "FROM aisfh5.com:9091/train/damo-yolo:20261126-v1" in dockerfile.splitlines()
+    assert "RUN --network=none python3 /opt/training/train.py --check-image" in dockerfile.splitlines()

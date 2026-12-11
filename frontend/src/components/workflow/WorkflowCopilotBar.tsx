@@ -1,16 +1,21 @@
-import { useEffect, useMemo, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import { Link } from 'react-router-dom';
-import { Alert, Button, Input, Select, Space, Tag, Typography } from 'antd';
+import { Alert, Button, Input, Select, Space, Typography } from 'antd';
 import { ThunderboltOutlined, UndoOutlined } from '@ant-design/icons';
 import { isAxiosError } from 'axios';
 import { getWorkflowModel, isModelOffline, type ModelService } from '../../api/modelServices';
-import { aiGenerateWorkflow, type WorkflowAiGenerateResult, type WorkflowConfig } from '../../api/projectWork';
+import {
+  aiChatWorkflow,
+  type WorkflowAiChatMessage,
+  type WorkflowAiChatMode,
+  type WorkflowAiPlan,
+  type WorkflowConfig,
+} from '../../api/projectWork';
 
 const QUICK_PROMPTS = [
-  '先过滤过暗或模糊图片，再切出人员和车辆，按类别分流后分别进行属性分析',
-  '对原图执行目标检测预标注，再用 Python 脚本过滤宽度小于 24px 或贴边的残缺框，最后交 AI 审核',
-  '裁掉画面顶部 8% 的监控时间水印，并对识别到的人员或车牌区域高斯模糊打码脱敏',
-  '使用免模型规则过滤短边小于 256px、清晰度低于 60 的图片，并按 pHash 去重',
+  '裁剪后识别关键点和原图识别有什么区别？帮我写一段人员关键点提示词。',
+  '生成流程：预标注原图中的人员检测框，清除贴边小框，再执行裁剪后关键点预标注。',
+  '生成流程：过滤过暗和模糊的图片，按项目类别做分类预标注，再按类别分流。',
 ];
 
 const errorText = (error: unknown) =>
@@ -32,7 +37,7 @@ export default function WorkflowCopilotBar({
   currentWorkflow: WorkflowConfig;
   disabled?: boolean;
   canUndo?: boolean;
-  onApply: (result: WorkflowAiGenerateResult) => void;
+  onApply: (result: WorkflowAiPlan) => void;
   onUndo?: () => void;
 }) {
   const llmOptions = useMemo(
@@ -41,10 +46,26 @@ export default function WorkflowCopilotBar({
   );
   const [selectedModelId, setSelectedModelId] = useState<string>();
   const [prompt, setPrompt] = useState('');
-  const [refineExisting, setRefineExisting] = useState(false);
+  const [mode, setMode] = useState<WorkflowAiChatMode>('auto');
+  const [expanded, setExpanded] = useState(true);
+  const [messages, setMessages] = useState<(WorkflowAiChatMessage & { workflow?: WorkflowAiPlan })[]>([]);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
-  const [lastSummary, setLastSummary] = useState<{ summary: string; warnings: string[]; modelName: string }>();
+  const logRef = useRef<HTMLDivElement>(null);
+  const requestRef = useRef<AbortController | null>(null);
+  const applyRef = useRef(onApply);
+  const hasOnlineModel = llmOptions.some(m => !isModelOffline(m));
+
+  useEffect(() => {
+    applyRef.current = onApply;
+  }, [onApply]);
+
+  useEffect(() => () => requestRef.current?.abort(), []);
+
+  useEffect(() => {
+    const log = logRef.current;
+    if (expanded && log) log.scrollTop = log.scrollHeight;
+  }, [messages, busy, expanded]);
 
   useEffect(() => {
     let active = true;
@@ -68,33 +89,41 @@ export default function WorkflowCopilotBar({
     return () => { active = false; };
   }, [llmOptions]);
 
-  const generate = async () => {
+  const send = async () => {
     const trimmed = prompt.trim();
-    if (!trimmed || busy) return;
+    if (disabled || !trimmed || requestRef.current || !hasOnlineModel) return;
+    const userMessage = { role: 'user', content: trimmed } as const;
+    const controller = new AbortController();
+    requestRef.current = controller;
     setBusy(true);
     setError('');
     try {
-      const res = await aiGenerateWorkflow(projectId, {
-        prompt: trimmed,
+      const res = await aiChatWorkflow(projectId, {
+        messages: [...messages.slice(-18).map(({ role, content }) => ({ role, content: content.slice(0, 4000) })), userMessage],
         model_id: selectedModelId || null,
-        current_workflow: refineExisting ? currentWorkflow : undefined,
-      });
-      setLastSummary({ summary: res.summary, warnings: res.warnings || [], modelName: res.orchestrator_model_name });
-      onApply(res);
+        current_workflow: currentWorkflow,
+        mode,
+      }, controller.signal);
+      if (controller.signal.aborted) return;
+      const workflow = res.action === 'apply_workflow' ? res.workflow : undefined;
+      if (workflow) applyRef.current(workflow);
+      setMessages(history => [...history, userMessage, { role: 'assistant', content: res.reply, workflow }]);
+      setPrompt('');
     } catch (cause) {
-      setError(errorText(cause));
+      if (!controller.signal.aborted) setError(errorText(cause));
     } finally {
-      setBusy(false);
+      requestRef.current = null;
+      if (!controller.signal.aborted) setBusy(false);
     }
   };
 
   return (
-    <section className="wf-copilot-bar" aria-label="AI 自动编排工作流">
+    <section className="wf-copilot-bar" aria-label="AI 助手">
       <div className="wf-copilot-header">
         <div className="wf-copilot-badge">
           <ThunderboltOutlined />
-          <span>AI 自动编排工作流</span>
-          <Tag color="blue" style={{ marginInlineStart: 4 }}>自然语言 → 流程图 + 自动脚本</Tag>
+          <span>AI 助手</span>
+          <Typography.Text type="secondary">多轮对话 · 咨询方案 / 自动生成工作流</Typography.Text>
         </div>
         <Space wrap size="small">
           <Typography.Text type="secondary" style={{ fontSize: 12 }}>编排模型：</Typography.Text>
@@ -120,12 +149,13 @@ export default function WorkflowCopilotBar({
           <Select
             size="small"
             aria-label="AI 编排模式"
-            style={{ width: 148 }}
-            value={refineExisting ? 'refine' : 'fresh'}
+            style={{ width: 230 }}
+            value={mode}
             disabled={disabled || busy}
-            onChange={v => setRefineExisting(v === 'refine')}
+            onChange={setMode}
             options={[
-              { value: 'fresh', label: '全新生成整图' },
+              { value: 'auto', label: '智能对话（自动判断聊天或生成）' },
+              { value: 'generate', label: '全新生成整图' },
               { value: 'refine', label: '在当前图上修改' },
             ]}
           />
@@ -134,69 +164,99 @@ export default function WorkflowCopilotBar({
               撤回 AI 修改
             </Button>
           )}
+          <Button size="small" disabled={busy || (!messages.length && !error)} onClick={() => {
+            setMessages([]);
+            setPrompt('');
+            setError('');
+          }}>
+            清空对话
+          </Button>
+          <Button size="small" aria-expanded={expanded} onClick={() => setExpanded(value => !value)}>
+            {expanded ? '折叠对话' : '展开对话'}
+          </Button>
         </Space>
       </div>
 
-      <Space.Compact style={{ width: '100%' }}>
-        <Input.TextArea
-          aria-label="AI 工作流编排需求描述"
-          value={prompt}
-          disabled={disabled || busy}
-          onChange={e => setPrompt(e.target.value)}
-          onKeyDown={e => {
-            if ((e.ctrlKey || e.metaKey) && e.key === 'Enter') {
-              e.preventDefault();
-              void generate();
-            }
-          }}
-          placeholder="用大白话描述你的处理目标，例如：先过滤模糊和过暗的图片，切出行人和车辆后分流，行人分析衣着属性，车辆用脚本过滤小框…（Ctrl + Enter 生成）"
-          autoSize={{ minRows: 2, maxRows: 4 }}
-          style={{ borderTopRightRadius: 0, borderBottomRightRadius: 0 }}
-        />
-        <Button
-          type="primary"
-          loading={busy}
-          disabled={disabled || !prompt.trim() || !llmOptions.length}
-          onClick={() => void generate()}
-          style={{ height: 'auto', minWidth: 112 }}
-        >
-          {refineExisting ? 'AI 调整流程' : 'AI 生成流程'}
-        </Button>
-      </Space.Compact>
-
-      <div className="wf-copilot-prompts">
-        <Typography.Text type="secondary" style={{ fontSize: 12, lineHeight: '24px' }}>新手示例：</Typography.Text>
-        {QUICK_PROMPTS.map(sample => (
-          <button
-            key={sample}
-            type="button"
-            className="wf-prompt-chip"
+      {expanded && <>
+        {(messages.length > 0 || busy) && (
+          <div className="wf-copilot-log" role="log" aria-label="对话消息" ref={logRef}>
+            {messages.map(({ role, content, workflow }, index) => (
+              <div key={index} className={`wf-copilot-message wf-copilot-message-${role}`}>
+                <Typography.Text strong>{role === 'user' ? '你' : 'AI 助手'}</Typography.Text>
+                <div className="wf-copilot-reply">{content}</div>
+                {workflow && (
+                  <div className="wf-copilot-plan">
+                    <Typography.Text strong>{workflow.name} · {workflow.steps.length} 个节点</Typography.Text>
+                    <div className="wf-copilot-reply">{workflow.summary}</div>
+                    {workflow.warnings.length > 0 && (
+                      <ul className="wf-copilot-warnings">
+                        {workflow.warnings.map((warning, i) => <li key={i}>{warning}</li>)}
+                      </ul>
+                    )}
+                    <Button size="small" disabled={disabled || busy} onClick={() => onApply(workflow)}>
+                      再次应用此方案
+                    </Button>
+                  </div>
+                )}
+              </div>
+            ))}
+            {busy && (
+              <>
+                <div className="wf-copilot-message wf-copilot-message-user">
+                  <Typography.Text strong>你</Typography.Text>
+                  <div className="wf-copilot-reply">{prompt.trim()}</div>
+                </div>
+                <div className="wf-copilot-message">AI 助手正在回复…</div>
+              </>
+            )}
+          </div>
+        )}
+        <Space.Compact style={{ width: '100%' }}>
+          <Input.TextArea
+            aria-label="向 AI 助手提问或描述工作流需求"
+            value={prompt}
+            maxLength={4000}
             disabled={disabled || busy}
-            onClick={() => setPrompt(sample)}
+            onChange={e => setPrompt(e.target.value)}
+            onKeyDown={e => {
+              if (!e.nativeEvent.isComposing && (e.ctrlKey || e.metaKey) && e.key === 'Enter') {
+                e.preventDefault();
+                void send();
+              }
+            }}
+            placeholder="询问节点参数、讨论数据清洗，或描述要生成和调整的流程（Ctrl + Enter 发送）"
+            autoSize={{ minRows: 2, maxRows: 4 }}
+            style={{ borderTopRightRadius: 0, borderBottomRightRadius: 0 }}
+          />
+          <Button
+            type="primary"
+            loading={busy}
+            disabled={disabled || !prompt.trim() || !hasOnlineModel}
+            onClick={() => void send()}
+            style={{ height: 'auto', minWidth: 112 }}
           >
-            {sample.length > 30 ? sample.slice(0, 30) + '…' : sample}
-          </button>
-        ))}
-      </div>
+            发送
+          </Button>
+        </Space.Compact>
 
-      {error && <Alert type="error" showIcon title={error} closable onClose={() => setError('')} style={{ marginTop: 10 }} />}
-      {lastSummary && !error && (
-        <Alert
-          type={lastSummary.warnings.length ? 'warning' : 'success'}
-          showIcon
-          closable
-          onClose={() => setLastSummary(undefined)}
-          style={{ marginTop: 10 }}
-          title={`AI 编排完成（${lastSummary.modelName}）：${lastSummary.summary}`}
-          description={
-            lastSummary.warnings.length ? (
-              <ul style={{ margin: '4px 0 0', paddingInlineStart: 18 }}>
-                {lastSummary.warnings.map((w, i) => <li key={i}>{w}</li>)}
-              </ul>
-            ) : '点击下方画布中的任意节点可在右侧查看或微调参数与脚本；建议先点「样本试运行」确认效果。'
-          }
-        />
-      )}
+        <div className="wf-copilot-prompts">
+          <Typography.Text type="secondary" style={{ fontSize: 12, lineHeight: '24px' }}>试试这些</Typography.Text>
+          {QUICK_PROMPTS.map(sample => (
+            <button
+              key={sample}
+              type="button"
+              className="wf-prompt-chip"
+              title={sample}
+              disabled={disabled || busy}
+              onClick={() => setPrompt(sample)}
+            >
+              {sample.length > 30 ? sample.slice(0, 30) + '…' : sample}
+            </button>
+          ))}
+        </div>
+
+        {error && <Alert type="error" showIcon title={error} closable onClose={() => setError('')} style={{ marginTop: 10 }} />}
+      </>}
     </section>
   );
 }

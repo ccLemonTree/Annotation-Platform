@@ -104,6 +104,14 @@ class ModelServiceResponse(ModelServiceConfig):
     connection_check: dict | None = None
 
 
+class KeypointPredictionRequest(BaseModel):
+    asset_id: UUID
+    boxes: list[dict] = Field(min_length=1)
+    mode: Literal['crop_first', 'full_image'] = 'crop_first'
+    expansion: float = Field(default=.15, ge=0, le=1)
+    prompt: str = Field(default='', max_length=8000)
+
+
 class PredictionRequest(BaseModel):
     model_config = ConfigDict(extra='forbid')
     asset_id: UUID | None = None

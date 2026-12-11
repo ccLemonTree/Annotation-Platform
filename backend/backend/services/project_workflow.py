@@ -98,14 +98,17 @@ async def dataset_scope(db, project, work_job_id, image_kind):
     return conditions
 
 
-async def enqueue(db, job, inputs, deduplicate=False):
+async def enqueue(db, job, inputs, deduplicate=False, *, upstream_boxes=None):
     item_id = func.gen_random_uuid() if db.bind.dialect.name == 'postgresql' else func.lower(func.hex(func.randomblob(16)))
     from services.project_work import mark_summary_changed
     rows = select(item_id, literal(job.id, type_=Uuid), Asset.id, Asset.content_hash,
         literal(0),literal('pending'),literal(0)).where(Asset.project_id == job.project_id, *inputs)
+    columns = ['id','job_id','asset_id','content_hash','base_version','status','attempt']
+    if upstream_boxes is not None:
+        rows = rows.add_columns(literal({'upstream_boxes': upstream_boxes}, type_=ProjectWorkItem.result.type))
+        columns.append('result')
     factory = (pg_insert if db.bind.dialect.name == 'postgresql' else sqlite_insert) if deduplicate else insert
-    statement = factory(ProjectWorkItem).from_select(
-        ['id','job_id','asset_id','content_hash','base_version','status','attempt'],rows)
+    statement = factory(ProjectWorkItem).from_select(columns, rows)
     if deduplicate:
         statement = statement.on_conflict_do_nothing(index_elements=['job_id', 'asset_id'])
     count=(await db.execute(statement)).rowcount
@@ -153,7 +156,8 @@ async def create(db, project, request, user_id):
         step_label = step.title or OPERATION_TITLES.get(step.operation, step.operation)
         if step.operation in MODEL_WORKFLOW_OPERATIONS:
             detection = step.operation in ('crop', 'detect', 'preannotate')
-            model = await model_snapshot(db, project.tenant_id, step.model_id, 'detection' if detection else 'caption')
+            kind = 'detection' if detection else ('caption', 'llm') if step.operation == 'preannotate_keypoints' else 'caption'
+            model = await model_snapshot(db, project.tenant_id, step.model_id, kind)
             protocol = model['config']['protocol']
             if (step.operation in ('filter', 'quality', 'ai_review') and protocol != 'openai_chat') or (
                 protocol == 'jev_decide' and step.operation != 'attributes'
@@ -194,6 +198,9 @@ async def create(db, project, request, user_id):
                 'workflow_previous': str(steps[-1].id) if steps and request.edges is None else None,
             },
         )
+        if step.operation == 'preannotate_keypoints':
+            from services.keypoint_preannotation import workflow_keypoint_names
+            job.options['project_keypoints'] = workflow_keypoint_names(project, step.keypoint_names, protocol)
         if step.operation == 'attributes':
             if protocol not in ('openai_chat', 'jev_decide'):
                 raise HTTPException(400, f'步骤「{step_label}」请选择视觉对话或 JEV Choice 模型')
@@ -413,7 +420,8 @@ async def forward(db, work, result):
     for target_id in target_job_ids:
         job = await db.get(ProjectWorkJob, target_id)
         if job and job.project_id == work['project_id'] and not job.options.get('workflow_cancelled'):
-            await enqueue(db, job, [Asset.id.in_(ids)], deduplicate=True)
+            boxes = result.get('boxes') if work['operation'] == 'detect' and job.operation == 'preannotate_keypoints' else None
+            await enqueue(db, job, [Asset.id.in_(ids)], deduplicate=True, upstream_boxes=boxes)
 
 
 async def resume_waiting_workflows(sessions):

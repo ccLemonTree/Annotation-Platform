@@ -16,6 +16,7 @@ from services.automation_review import audit_image, auto_pass
 from services.image_quality import analyze as quality_analyze
 from services.image_semantics import caption, classify_image, model_snapshot, validate_snapshots
 from services.project_workflow import classification_options
+from services.keypoint_preannotation import crop_target_box, predict_keypoints, workflow_keypoint_names
 from services.model_inference import infer
 from services.object_attributes import analyze as analyze_attributes
 from services.project_work import crop_attribute_template, crop_label, crop_region, read_content
@@ -66,11 +67,14 @@ async def run_dry_run(db, project, request: WorkflowDryRunRequest) -> dict:
 
     snapshots: dict[str, dict] = {}
     classifications = {}
+    keypoint_definitions = {}
     for key in topo_keys:
         step = by_key[key]
         if step.operation in MODEL_WORKFLOW_OPERATIONS:
-            kind = 'detection' if step.operation in ('crop', 'detect', 'preannotate') else 'caption'
+            kind = 'detection' if step.operation in ('crop', 'detect', 'preannotate') else ('caption', 'llm') if step.operation == 'preannotate_keypoints' else 'caption'
             snapshots[key] = await model_snapshot(db, project.tenant_id, step.model_id, kind)
+            if step.operation == 'preannotate_keypoints':
+                keypoint_definitions[key] = workflow_keypoint_names(project, step.keypoint_names, snapshots[key]['config']['protocol'])
             if step.operation == 'classify':
                 classifications[key] = classification_options(project, step, snapshots[key]['config']['protocol'])
 
@@ -83,6 +87,7 @@ async def run_dry_run(db, project, request: WorkflowDryRunRequest) -> dict:
         content = await read_content(asset)
         ann = annotations.get(asset.id)
         data = dict(ann.annotation_data) if ann else {}
+        crop = (asset.device_info or {}).get('crop') or {}
         initial_items.append({
             'sample_id': str(asset.id),
             'asset_id': str(asset.id),
@@ -93,6 +98,8 @@ async def run_dry_run(db, project, request: WorkflowDryRunRequest) -> dict:
             'source_type': asset.source_type,
             'crop_label': crop_label(asset),
             'boxes': list(data.get('boxes') or []),
+            'crop_target_box': crop_target_box(crop['box'], crop['region'], asset.width, asset.height)
+                if asset.source_type == 'model_crop' and 'boxes' not in data and crop.get('box') and crop.get('region') else None,
             'attributes': dict(data.get('attributes') or {}),
             'description': str(data.get('description') or ''),
             'classification_labels': data.get('labels') or [],
@@ -264,6 +271,18 @@ async def run_dry_run(db, project, request: WorkflowDryRunRequest) -> dict:
                             next_sim = {**sim, 'attributes': attrs}
                             routed_outputs.append(({'default'}, [next_sim]))
                             item_summaries.append({'name': sim['original_name'], 'passed': True, 'reason': f'识别 {len(attrs)} 项属性', 'attributes': attrs})
+                        elif op == 'preannotate_keypoints':
+                            boxes = sim['boxes']
+                            if not boxes and sim.get('crop_target_box'):
+                                boxes = [sim['crop_target_box']]
+                            result = await predict_keypoints(cfg, content, width, height, boxes,
+                                step.keypoint_names or keypoint_definitions[node_key], mode=step.keypoint_mode,
+                                expansion=step.keypoint_expansion, labels=step.labels, prompt=step.prompt,
+                                overwrite=step.overwrite_keypoints, client=client)
+                            routed_outputs.append(({'default'}, [{**sim, 'boxes': result}]))
+                            item_summaries.append({'name': sim['original_name'], 'passed': True,
+                                'reason': '关键点预标注完成' if result is not boxes else '无待补标关键点',
+                                'boxes': result[:30], 'preview_url': _preview_data_url(content), 'width': width, 'height': height})
                         elif op == 'ai_review':
                             if not sim['boxes']:
                                 routed_outputs.append(({'default'}, [sim]))
@@ -303,6 +322,7 @@ async def run_dry_run(db, project, request: WorkflowDryRunRequest) -> dict:
                                                 **sim, 'original_name': f"{sim['original_name']}#{box['label']}_{idx+1}",
                                                 'content': raw_c, 'width': reg[2] - reg[0], 'height': reg[3] - reg[1],
                                                 'source_type': 'model_crop', 'crop_label': box['label'], 'boxes': [],
+                                                'crop_target_box': crop_target_box(box, reg, reg[2] - reg[0], reg[3] - reg[1]),
                                             })
                                         if len(previews) < 4:
                                             previews.append(_preview_data_url(raw_c))

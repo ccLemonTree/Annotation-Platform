@@ -1,5 +1,15 @@
-export type Box = { x: number; y: number; width: number; height: number; label: string; yolo_class_id?: number;
+export type Keypoint = { name: string; x: number; y: number; visibility: 0 | 1 | 2 };
+export type DetectionTool = 'draw' | 'select' | 'keypoint';
+export type Box = { x: number; y: number; width: number; height: number; label: string; yolo_class_id?: number; keypoints?: Keypoint[];
   labels?: string[]; attributes?: Record<string,string|null>; description?: string };
+export function translateKeypoints(box: Box, x: number, y: number, width: number, height: number, names?: string[]): Box {
+  if (!box.keypoints) return { ...box, x, y };
+  return { ...box, x, y, keypoints: box.keypoints.map(point => point.visibility && (!names || names.includes(point.name)) ? {
+    ...point, x: Math.max(0, Math.min(width, point.x + x - box.x)),
+    y: Math.max(0, Math.min(height, point.y + y - box.y)),
+  } : point) };
+}
+
 export type Draft = { boxes: Box[]; negative: boolean;description?:string };
 export type DraftHistory = { past: Draft[]; present: Draft; future: Draft[] };
 export type View = { x: number; y: number; width: number; height: number };

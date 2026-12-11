@@ -1,4 +1,5 @@
 import { useState } from 'react';
+import type { Keypoint } from './detectionEditor';
 import { labelColor } from './detectionEditor';
 
 export interface DetectionBoxItem {
@@ -8,6 +9,16 @@ export interface DetectionBoxItem {
   width: number;
   height: number;
   score?: number;
+  keypoints?: Keypoint[];
+}
+
+export function DetectionKeypoint({ point, radius, interactive }: { point: Keypoint; radius: number; interactive?: boolean }) {
+  if (!point.visibility) return null;
+  return <circle cx={point.x} cy={point.y} r={radius} fill={point.visibility === 2 ? '#fde047' : '#a78bfa'}
+    stroke="#111" strokeWidth={1.5} vectorEffect="non-scaling-stroke" data-keypoint={interactive ? point.name : undefined}
+    style={{ cursor: interactive ? 'grab' : undefined }}>
+    <title>{point.name} · {point.visibility === 2 ? '可见' : '遮挡'}</title>
+  </circle>;
 }
 
 export interface DetectionBoxOverlayProps {
@@ -109,6 +120,7 @@ export function DetectionBoxOverlay({
                 >
                   {text}
                 </text>
+                {box.keypoints?.map(point => <DetectionKeypoint key={point.name} point={point} radius={fontSize / 3} />)}
               </g>
             );
           })}

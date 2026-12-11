@@ -2,7 +2,7 @@
 数据导出API路由
 支持多种格式的数据导出
 """
-from fastapi import APIRouter, Depends, HTTPException, status, Query, Request, Response
+from fastapi import APIRouter, Depends, File, HTTPException, status, Query, Request, Response, UploadFile
 from fastapi.responses import FileResponse, StreamingResponse
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy import and_, func, select
@@ -29,6 +29,7 @@ from services.auth import create_access_token, decode_access_token
 from services.snapshot_manifests import manifest_summary, read_manifest, write_manifest
 from services.annotation_export import DEFAULT_CLASSIFICATION_VAL_RATIO
 from services.detection_export import training_package, export_rows, category_labels, coco_document, preview_splits, preview_simple_split
+from services.validation_upload import stage_archive, load_upload
 from services.annotation_scope import eligible_assets
 from services.dataset_splits import SplitPolicy, SplitSource, source_metadata
 from services.project_workflow import dataset_scope
@@ -65,6 +66,7 @@ async def export_project_data(
     include_annotations: bool = Query(True, description="是否包含标注数据"),
     labels: Optional[str] = Query(None, description="逗号分隔类别名称"),
     approved_only: bool = True,
+    require_keypoints: bool = False,
     package: bool = True,
     dataset_format:Literal['portable','classification','swift_sft','infonce','contrastive','online_contrastive','cosine_similarity']='portable',
     val_ratio: float = Query(DEFAULT_CLASSIFICATION_VAL_RATIO, gt=0, lt=1),
@@ -106,7 +108,7 @@ async def export_project_data(
         db.add(AnnotationEvent(project_id=project.id,user_id=current_user.id,action='export',detail=manifest))
         await db.commit()
         return package_response(stream,f'project_{project.id}_annotations.zip')
-    if format in ('yolo', 'coco'):
+    if format in ('yolo', 'yolo_pose', 'coco'):
         if not include_annotations:
             raise HTTPException(400, '训练导出必须包含标注')
         selected = [label.strip() for label in labels.split(',') if label.strip()] if labels else None
@@ -117,7 +119,9 @@ async def export_project_data(
             payload = json.dumps(document, ensure_ascii=False).encode()
             await db.rollback()
             return StreamingResponse(io.BytesIO(payload), media_type='application/json')
-        stream, manifest = await training_package(db, project, format, selected, approved_only)
+        scope=await dataset_scope(db,project,work_job_id,image_kind)
+        stream, manifest = await training_package(db, project, format, selected, approved_only, scope=scope,
+                                                  require_keypoints=require_keypoints)
         db.add(AnnotationEvent(project_id=project.id, user_id=current_user.id, action='export', detail=manifest))
         await db.commit()
         return package_response(stream, f'project_{project.id}_{format}.zip')
@@ -285,8 +289,9 @@ def package_response(stream, filename):
         headers={'Content-Disposition': f'attachment; filename={filename}'}, background=BackgroundTask(stream.close))
 
 class SimpleSelection(BaseModel):
-    mode: Literal['ratio', 'none', 'train_only', 'val_only'] = 'ratio'
-    ratios: dict[str, int] = Field(default_factory=lambda: {'train': 80, 'val': 10, 'test': 10})
+    mode: Literal['ratio', 'none', 'train_only', 'val_only', 'custom_val'] = 'ratio'
+    ratios: dict[str, int] = Field(default_factory=dict)
+    validation_upload_id: str | None = None
     budgets: dict[str, int | None] = Field(default_factory=dict)
     check_duplicates: bool = False
     group_similar: bool = False
@@ -296,6 +301,15 @@ class SimpleSelection(BaseModel):
 
     @model_validator(mode='after')
     def grouped_check(self):
+        if self.mode=='ratio' and 'ratios' not in self.model_fields_set:
+            self.ratios={'train':80,'val':10,'test':10}
+        if self.mode=='custom_val':
+            if not self.validation_upload_id:
+                raise ValueError('请选择已上传的验证集')
+            test=self.ratios.get('test',0)
+            if not 0<=test<=99:
+                raise ValueError('测试集比例必须为0到99的整数')
+            self.ratios=dict(train=100-test,val=0,test=test)
         if self.mode=='none':
             self.group_similar=self.check_duplicates=self.require_source=False
             self.budgets={}
@@ -328,8 +342,12 @@ def parse_single_attribute(value):
         except ValueError:raise HTTPException(422,'单属性参数无效') from None
 
 
+DetectionFormat = Literal['yolo', 'yolo_pose', 'coco']
+
+
 class SnapshotRequest(DatasetScopeRequest):
-    format: Literal['yolo', 'coco'] = 'yolo'
+    format: DetectionFormat = 'yolo'
+    require_keypoints: bool = False
     labels: list[str] | None = None
     approved_only: bool = True
     splits: dict[str, Literal['train', 'val', 'test']] | None = None
@@ -341,6 +359,8 @@ class SnapshotRequest(DatasetScopeRequest):
 
 class SplitPreviewRequest(DatasetScopeRequest):
     model_config = ConfigDict(extra='forbid')
+    format: DetectionFormat = 'yolo'
+    require_keypoints: bool = False
     labels: list[str] | None = None
     approved_only: bool = True
     splits: dict[str, Literal['train', 'val', 'test']] | None = None
@@ -493,6 +513,15 @@ async def set_embedding_negatives(project_id:UUID,asset_id:UUID,source:Embedding
     return await save(db,project,asset,source,request,user.id)
 
 
+@router.post('/projects/{project_id}/validation-uploads', status_code=201)
+async def upload_validation_archive(project_id: UUID, file: UploadFile = File(...), db: AsyncSession = Depends(get_db),
+                                    user: User = Depends(get_current_user)):
+    project = await scoped_project(db, project_id, user.tenant_id)
+    if project.task_type != 'detection':
+        raise HTTPException(422, '请选择目标检测项目')
+    return await run_in_threadpool(stage_archive, file.file, file.filename, project)
+
+
 @router.post('/projects/{project_id}/splits/preview')
 async def preview_project_splits(project_id: UUID, request: SplitPreviewRequest, db: AsyncSession = Depends(get_db),
                                  user: User = Depends(get_current_user)):
@@ -501,10 +530,12 @@ async def preview_project_splits(project_id: UUID, request: SplitPreviewRequest,
     if request.selection is not None:
         if request.splits is not None or request.suggest:
             raise HTTPException(400, '简化划分不能同时指定手动划分或自动分组建议')
-        return await preview_simple_split(db, project, request.labels, request.approved_only, request.selection.model_dump(),scope=scope)
+        return await preview_simple_split(db, project, request.labels, request.approved_only, request.selection.model_dump(),
+                                          scope=scope,format=request.format,require_keypoints=request.require_keypoints)
     if request.suggest and request.splits is not None:
         raise HTTPException(400, '自动建议不能同时提供手动划分')
-    return await preview_splits(db, project, request.labels, request.approved_only, request.policy, request.splits, request.suggest,scope=scope)
+    return await preview_splits(db, project, request.labels, request.approved_only, request.policy, request.splits, request.suggest,
+                                scope=scope,format=request.format,require_keypoints=request.require_keypoints)
 
 
 @router.patch('/projects/{project_id}/assets/{asset_id}/split-source')
@@ -548,7 +579,7 @@ async def freeze_detection_package(db,user,project_id,request,*,progress=None,jo
     scope=await dataset_scope(db,project,request.work_job_id,request.image_kind)
     stream, manifest = await training_package(db, project, request.format, request.labels, request.approved_only,
         request.splits, request.policy, request.selection.model_dump() if request.selection else None,
-        scope=scope,source=request.source(),preview_token=request.preview_token,progress=progress)
+        scope=scope,source=request.source(),preview_token=request.preview_token,progress=progress,require_keypoints=request.require_keypoints)
     return await save_snapshot(db,user,project,request.format,stream,manifest,request.version_label,job=job)
 
 
@@ -558,6 +589,9 @@ async def queue_detection_snapshot(project_id:UUID,request:SnapshotRequest,db:As
     from services.snapshot_jobs import enqueue
     if request.selection is not None and request.splits:
         raise HTTPException(400, '简化划分不能同时指定手动划分')
+    if request.selection and request.selection.mode == 'custom_val':
+        project = await scoped_project(db, project_id, user.tenant_id)
+        await run_in_threadpool(load_upload, project, request.selection.validation_upload_id, request.format)
     return await enqueue(db,user,project_id,'detection',request)
 
 
@@ -589,7 +623,7 @@ async def download_project_package(project_id: UUID, request: SnapshotRequest, d
     scope=await dataset_scope(db,project,request.work_job_id,request.image_kind)
     stream, _ = await training_package(db, project, request.format, request.labels, request.approved_only,
         request.splits, request.policy, request.selection.model_dump() if request.selection else None,
-        scope=scope,source=request.source(),preview_token=request.preview_token)
+        scope=scope,source=request.source(),preview_token=request.preview_token,require_keypoints=request.require_keypoints)
     pid = project.id
     await db.rollback()
     return package_response(stream, f'project_{pid}_{request.format}.zip')
@@ -652,7 +686,7 @@ async def list_snapshots(project_id: UUID, db: AsyncSession = Depends(get_db), u
     await scoped_project(db, project_id, user.tenant_id)
     scope = [ExportSnapshot.project_id == project_id]
     if detection_only:
-        scope.append(ExportSnapshot.export_format.in_(('yolo', 'coco')))
+        scope.append(ExportSnapshot.export_format.in_(('yolo', 'yolo_pose', 'coco')))
     if classification_only:
         scope.append(ExportSnapshot.export_format=='classification')
     if training_only or summary_only:

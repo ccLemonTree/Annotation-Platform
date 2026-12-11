@@ -18,9 +18,53 @@
 .wf-copilot-badge {
   display: inline-flex;
   align-items: center;
+  flex-wrap: wrap;
   gap: 8px;
   font-weight: 600;
   color: var(--ui-primary);
+}
+
+.wf-copilot-log {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  max-height: min(300px, 40vh);
+  overflow-y: auto;
+  padding: 4px 4px 10px;
+}
+
+.wf-copilot-message {
+  align-self: flex-start;
+  max-width: 92%;
+  padding: 8px 12px;
+  border: 1px solid var(--ui-border);
+  border-radius: var(--ui-radius);
+  background: var(--ui-surface-raised);
+}
+
+.wf-copilot-message-user {
+  align-self: flex-end;
+  background: rgba(var(--ui-primary-rgb) / 0.10);
+}
+
+.wf-copilot-reply {
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+.wf-copilot-plan {
+  margin-top: 8px;
+  padding-top: 8px;
+  border-top: 1px solid var(--ui-border);
+}
+
+.wf-copilot-plan .ant-btn {
+  margin-top: 6px;
+}
+
+.wf-copilot-warnings {
+  margin-block: 4px;
+  padding-inline-start: 18px;
 }
 
 .wf-copilot-prompts {

@@ -31,7 +31,7 @@ export interface ParameterField {
 }
 export interface TrainingTemplate {
   name: string; image: string; defaults: Record<string, unknown>; environment: Record<string, string>;
-  dataset_formats?: (TrainerDatasetFormat | 'classification')[];
+  dataset_formats?: (TrainerDatasetFormat | 'classification' | 'yolo_pose')[];
   model_options?: string[];
   overrides?: Record<string, unknown>;
   schema: { properties: Record<string, ParameterField> };
@@ -81,7 +81,7 @@ export interface TrainingCheck {
 }
 export interface TrainingRun {
   id: string; name: string; kind: string; status: string; config: TrainingInput;
-  source: { kind: string; id?: string; sha256?: string; format?: string; path?: string; project_id?: string; labels?: string[]; run_id?:string;source_path?:string;model_kind?:string;repository_model_id?:string };
+  source: { kind: string; id?: string; sha256?: string; format?: string; path?: string; project_id?: string; labels?: string[]; kpt_shape?: number[]; keypoints?: string[]; run_id?:string;source_path?:string;model_kind?:string;repository_model_id?:string };
   server: { id: string; name: string }; output_dir: string; error?: string; created_at: string;
   inspection: Partial<TrainingCheck> & { runtime?: unknown;output_phase?:'onnx'|'transferring'|'tensorrt';
     startup?:{state:'queued'|'running'|'complete'|'failed'|'interrupted'|'canceled';phase:string;steps:string[];archive_bytes?:number;events:{phase:string;message:string;time:string}[]} };

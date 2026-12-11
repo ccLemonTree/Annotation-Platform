@@ -6,7 +6,7 @@ from pydantic import ValidationError
 from schemas.training_run import BUNDLED_DETECTION,PARAMETERS,ENVIRONMENT,IMAGE_MODELS,UNIFIED_TRAINING_IMAGE,SWIFT_IMAGE,LIGHTLY_IMAGE,absolute_path,trainer_parameters
 
 NAMES={'yolo26':'YOLO26','rfdetr_medium':'RF-DETR Medium','rfdetr_large':'RF-DETR Large','rfdetr_2xlarge':'RF-DETR 2XLarge',
-       'yolo_classify':'YOLO 图片分类',
+       'yolo_classify':'YOLO 图片分类','yolo_pose':'YOLOv11 Pose 关键点',
        'yolo11':'YOLO11','damo_yolo':'DAMO-YOLO',
        'swift_sft':'Swift 大模型SFT','wemm':'WeMM 向量微调','dinov3_vits16_ltdetr':'DINOv3 ViT-S/16 · LTDETR 检测微调'}
 
@@ -20,6 +20,7 @@ def catalog(overrides=None):
         **({'model_options':list(IMAGE_MODELS[kind])} if kind in IMAGE_MODELS else {}),
         **({'dataset_formats':BUNDLED_DETECTION[kind]['dataset_formats']} if kind in BUNDLED_DETECTION else {}),
         **({'dataset_formats':['classification']} if kind=='yolo_classify' else {}),
+        **({'dataset_formats':['yolo_pose']} if kind=='yolo_pose' else {}),
         environment=ENVIRONMENT if kind in ('swift_sft','wemm') else {'CUDA_VISIBLE_DEVICES':'auto'})
         for kind,model in PARAMETERS.items()}
 
@@ -100,7 +101,7 @@ def validate_snapshot(kind,format,manifest,parameters=None):
             raise HTTPException(400,'冻结数据格式与训练任务/损失函数不匹配，或没有可用训练样本')
         return
     formats=BUNDLED_DETECTION.get(kind,{}).get('dataset_formats',
-        ('classification',) if kind=='yolo_classify' else ('yolo',) if kind=='yolo26' else ('yolo','coco'))
+        ('classification',) if kind=='yolo_classify' else ('yolo_pose',) if kind=='yolo_pose' else ('yolo',) if kind=='yolo26' else ('yolo','coco'))
     if format not in formats:
         raise HTTPException(400,'所选训练器支持的冻结数据格式：'+'、'.join(value.upper() for value in formats))
     assets=manifest.get('assets',[])
@@ -113,6 +114,10 @@ def validate_snapshot(kind,format,manifest,parameters=None):
                 any(len(asset.get('labels',[]))!=1 or asset['labels'][0] not in labels for asset in assets) or
                 any({asset['labels'][0] for asset in assets if asset['split']==split} != set(labels) for split in ('train','val'))):
             raise HTTPException(400,'分类冻结包的训练集和验证集须覆盖相同的至少两个类别')
+    if kind=='yolo_pose':
+        points=manifest.get('keypoints')
+        if not isinstance(points,list) or not points or manifest.get('kpt_shape')!=[len(points),3]:
+            raise HTTPException(400,'Pose 冻结包的关键点配置无效')
     approved_only=manifest.get('approved_only')
     for asset in assets:
         status=asset.get('review_status')
@@ -171,15 +176,30 @@ def build_script(config):
         if kind.startswith('rfdetr'):
             lines+=['    from pathlib import Path',
                 "    if Path(dataset).suffix.lower() in ('.yaml', '.yml'): dataset = str(Path(dataset).parent)"]
-    if kind in ('yolo26','yolo_classify'):
+    if kind in ('yolo26','yolo_classify','yolo_pose'):
+        if kind=='yolo_pose':
+            if not config.get('snapshot_id'):
+                lines=[Path(__file__).with_name('training_dataset.py').read_text(encoding='utf-8'),*lines]
+            lines=[Path(__file__).with_name('training_muon.py').read_text(encoding='utf-8'),*lines]
+            lines+=['    import yaml',
+                '    pose_data = yaml.safe_load(Path(dataset).read_text(encoding="utf-8"))',
+                '    shape = pose_shape(pose_data)']
         if params['device']=='auto' or (kind=='yolo_classify' and not params['device'].strip()):
             params['device']=','.join(str(i) for i in range(len(config['gpu_uuids'])))
         params.update(project='/output',name=config['output_subdir'],exist_ok=False)
+        if kind=='yolo_pose':
+            lines.append(f'    if not Path({config["model_path"]!r}).is_file(): raise ValueError("Pose 权重不存在，请填写服务器本地 .pt 权重路径")')
         lines+=['    from ultralytics import YOLO',f'    model = YOLO({config["model_path"]!r})']
         if kind=='yolo_classify':
             lines.append("    if model.task != 'classify': raise ValueError('请选择 YOLO 分类权重')")
             lines.append('    enable_muon_compat()')
+        if kind=='yolo_pose':
+            lines+=["    if model.task != 'pose': raise ValueError('请选择 YOLO Pose 权重')", '    enable_muon_compat()']
         lines.append(f'    model.train(data=dataset, **json.loads({json.dumps(params,ensure_ascii=False)!r}))')
+        if kind=='yolo_pose':
+            lines+=['    if int(os.environ.get("RANK", "-1")) <= 0:',
+                '        kpt_names = pose_data.get("kpt_names", {})',
+                f'        (Path({output!r}) / "training_config.json").write_text(json.dumps(dict(kpt_shape=shape, kpt_names=kpt_names), ensure_ascii=False), encoding="utf-8")']
         if kind=='yolo_classify':
             lines.append(f'    (Path({output!r}) / "classes.json").write_text(json.dumps(classes, ensure_ascii=False), encoding="utf-8")')
             lines.append(f'    (Path({output!r}) / "training_config.json").write_text(json.dumps({{"class_names": [classes[key] for key in sorted(classes)]}}, ensure_ascii=False), encoding="utf-8")')

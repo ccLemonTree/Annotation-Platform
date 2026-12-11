@@ -13,10 +13,10 @@ class WorkFollowUploads(FollowUploads):
 
 
 FOLLOW_UPLOAD_OPERATIONS = ('crop', 'caption', 'index', 'detect_attributes', 'attributes', 'quality')
-MODEL_WORKFLOW_OPERATIONS = ('crop', 'detect', 'preannotate', 'ai_review', 'filter', 'quality', 'caption', 'classify', 'attributes')
+MODEL_WORKFLOW_OPERATIONS = ('crop', 'detect', 'preannotate', 'preannotate_keypoints', 'ai_review', 'filter', 'quality', 'caption', 'classify', 'attributes')
 BUILTIN_WORKFLOW_OPERATIONS = ('branch', 'img_filter', 'box_clean', 'img_transform', 'script')
 WorkflowOperationType = Literal[
-    'crop', 'detect', 'preannotate', 'ai_review', 'filter', 'quality', 'caption', 'classify', 'attributes',
+    'crop', 'detect', 'preannotate', 'preannotate_keypoints', 'ai_review', 'filter', 'quality', 'caption', 'classify', 'attributes',
     'branch', 'img_filter', 'box_clean', 'img_transform', 'script',
 ]
 
@@ -24,6 +24,7 @@ OPERATION_TITLES: dict[str, str] = {
     'crop': '检测切图',
     'detect': '目标检测筛选',
     'preannotate': '目标检测预标注',
+    'preannotate_keypoints': '大模型关键点预标注',
     'ai_review': 'AI 审核',
     'filter': '大模型筛选',
     'quality': '大模型图片质量分析',
@@ -237,6 +238,10 @@ class WorkflowStep(BaseModel):
     labels: list[str] = Field(default_factory=list, max_length=100)
     confidence: float = Field(default=DEFAULT_DETECTION_CONFIDENCE, ge=0, le=1)
     expansion: float = Field(default=.2, ge=0, le=1)
+    keypoint_mode: Literal['crop_first', 'full_image'] = 'crop_first'
+    keypoint_expansion: float = Field(default=.15, ge=0, le=1)
+    keypoint_names: list[str] = Field(default_factory=list, max_length=50)
+    overwrite_keypoints: bool = False
     min_crop_long_edge: StrictInt = Field(default=0, ge=0, le=32768)
     save_input_boxes: bool | None = None
     overwrite_classification: bool = False
@@ -282,6 +287,8 @@ class WorkflowStep(BaseModel):
             raise ValueError('请填写 1 至 2000 字的图片质量要求')
         if any(not label or len(label) > 100 for label in self.labels):
             raise ValueError('请输入有效类别')
+        if any(not 1 <= len(name) <= 100 for name in self.keypoint_names) or len(set(self.keypoint_names)) != len(self.keypoint_names):
+            raise ValueError('目标关键点名称必须有效且唯一')
         if self.operation == 'classify' and len(set(self.labels)) != len(self.labels):
             raise ValueError('分类类别不能重复')
         return self
@@ -432,6 +439,26 @@ class WorkflowAiGenerateRequest(BaseModel):
     prompt: str = Field(min_length=2, max_length=4000)
     model_id: UUID | None = None
     current_workflow: dict | None = None
+
+
+class WorkflowAiChatMessage(BaseModel):
+    model_config = ConfigDict(extra='forbid', str_strip_whitespace=True)
+    role: Literal['user', 'assistant']
+    content: str = Field(min_length=1, max_length=4000)
+
+
+class WorkflowAiChatRequest(BaseModel):
+    model_config = ConfigDict(extra='forbid')
+    messages: list[WorkflowAiChatMessage] = Field(min_length=1, max_length=20)
+    model_id: UUID | None = None
+    current_workflow: dict | None = None
+    mode: Literal['auto', 'chat', 'generate', 'refine'] = 'auto'
+
+    @model_validator(mode='after')
+    def check_last_message(self):
+        if self.messages[-1].role != 'user':
+            raise ValueError('最后一条对话消息必须来自用户')
+        return self
 
 
 class WorkflowAiScriptRequest(BaseModel):

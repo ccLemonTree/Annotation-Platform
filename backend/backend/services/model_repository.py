@@ -24,7 +24,7 @@ _tasks={}
 _auto_tasks={}
 _slots=asyncio.Semaphore(1)
 CONFIG_LIMIT=1024**2
-SOURCE_KINDS=('yolo26','yolo_classify','rfdetr_medium','rfdetr_large','rfdetr_2xlarge','model_export','model_merge','swift_sft','wemm')
+SOURCE_KINDS=('yolo26','yolo_pose','yolo_classify','rfdetr_medium','rfdetr_large','rfdetr_2xlarge','model_export','model_merge','swift_sft','wemm')
 
 
 def summary(row):return training_runs.summary(row)

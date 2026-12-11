@@ -85,6 +85,8 @@ async def snapshot(db,user,request,*,preview=False):
         if not PurePosixPath(request.weight_path).is_relative_to(root):raise HTTPException(400,'权重不属于所选训练任务输出目录')
         expected=('embedding' if training.config.get('parameters',{}).get('task_type')=='embedding' or training.kind=='wemm' else 'caption') if training.kind in ('swift_sft','wemm') else training.kind
         if request.kind!=expected:raise HTTPException(400,'模型类型与训练任务不匹配')
+        if request.kind=='yolo_pose' and training.source.get('keypoints'):
+            config['keypoints']=training.source['keypoints']
         config['image']=config['image'] or training.config['image']
         if training.config.get('execution_backend')=='k8s' or request.server_id!=training.server['id']:
             config['transfer_weight']=True

@@ -1,6 +1,5 @@
 """Runs in the detection image: read-only sources, per-run configs and class labels."""
 import json
-import math
 import os
 import hashlib
 from pathlib import Path
@@ -12,6 +11,14 @@ def _inside(root,value):
     path=(root/value).resolve()
     if not path.is_relative_to(root.resolve()):raise ValueError('数据路径越过数据集目录：'+str(value))
     return path
+
+
+def pose_shape(data):
+    shape=data.get('kpt_shape') if isinstance(data,dict) else None
+    if not (isinstance(shape,list) and len(shape)==2 and all(type(v) is int for v in shape)
+            and shape[0]>0 and shape[1] in (2,3)):
+        raise ValueError('YOLO Pose 数据配置需要合法的 kpt_shape: [关键点数, 2 或 3]')
+    return shape
 
 
 def prepare_classification(source, destination, selected_labels=None):
@@ -74,7 +81,10 @@ def _description(source):
     # Existing YAML may name a former container mount; use its own directory when splits resolve there.
     root=next((root for root in (declared,path.parent) if all((root/v).is_dir() for v in splits.values())),None)
     if root is None:raise ValueError('YAML中的train/val图片目录不存在；请检查路径或补充只读挂载')
-    return dict(format='yolo',labels=names,splits={k:_inside(root,v) for k,v in splits.items()},config_file=str(path))
+    pose={key:data[key] for key in ('kpt_shape','kpt_names','flip_idx') if key in data} if 'kpt_shape' in data else {}
+    if pose:pose_shape(data)
+    return dict(format='yolo_pose' if pose else 'yolo',labels=names,
+        splits={k:_inside(root,v) for k,v in splits.items()},config_file=str(path),**pose)
 
 
 def _images(folder):
@@ -89,7 +99,7 @@ def inspect_detection(source):
     data=_description(source)
     counts={}
     for split,folder in data['splits'].items():
-        if data['format']=='yolo':counts[split]=len(_images(folder))
+        if data['format'] in ('yolo','yolo_pose'):counts[split]=len(_images(folder))
         else:counts[split]=len(json.loads((folder/'_annotations.coco.json').read_text())['images'])
         if not counts[split]:raise ValueError('数据划分为空：'+split)
     return dict(labels=data['labels'],format=data['format'],splits=counts,config_file=data['config_file'])
@@ -99,13 +109,16 @@ def inspect_server_detection(source,kind):
     """Validate using installed framework path rules; never regenerate server data."""
     path=Path(source)
     if kind=='dinov3_vits16_ltdetr':return inspect_detection(source)
-    if kind=='yolo26':
+    if kind in ('yolo26','yolo_pose'):
         from ultralytics.data.utils import check_det_dataset
         if not path.is_file():raise ValueError('YOLO请填写服务器已有YAML配置文件')
         data=check_det_dataset(str(path),autodownload=False)
         names=data['names']
+        pose={'kpt_shape':pose_shape(data)} if kind=='yolo_pose' else {}
+        if pose and data.get('kpt_names'):pose['kpt_names']=data['kpt_names']
         return dict(labels=list(names.values()) if isinstance(names,dict) else names,
-            format='yolo',splits={key:data.get(key) for key in ('train','val','test')},config_file=str(path))
+            format='yolo_pose' if pose else 'yolo',splits={key:data.get(key) for key in ('train','val','test')},
+            config_file=str(path),**pose)
     if path.suffix.lower() in ('.yaml','.yml'):
         if path.name not in ('data.yaml','data.yml'):raise ValueError('RF-DETR配置文件须命名为data.yaml/data.yml；请使用框架支持的数据集目录')
         if not path.is_file():raise ValueError('RF-DETR配置文件不存在：'+source)
@@ -156,6 +169,10 @@ def frozen_detection_source(source):
 
 def prepare_detection(source,destination,kind,selected_labels=None,link_image=None):
     data=_description(source);names=data['labels']
+    pose=data['format']=='yolo_pose'
+    if pose != (kind=='yolo_pose'):
+        raise ValueError('YOLO Pose 训练需要含 kpt_shape 的 Pose 数据，其他检测训练器需要普通检测数据')
+    count, dimensions=pose_shape(data) if pose else (0,3)
     selected=names if selected_labels is None else selected_labels
     if not selected or set(selected)-set(names):raise ValueError('选择的训练标签不存在或为空')
     labels=[name for name in names if name in selected]
@@ -174,7 +191,7 @@ def prepare_detection(source,destination,kind,selected_labels=None,link_image=No
     counts={};objects={split:0 for split in data['splits']}
     for split,folder in data['splits'].items():
         target=output/('valid' if split=='val' else split);target.mkdir()
-        if data['format']=='yolo':
+        if data['format'] in ('yolo','yolo_pose'):
             coco=dict(images=[],annotations=[],categories=[dict(id=i,name=name) for i,name in enumerate(labels)]) if kind=='damo_yolo' else None
             (target/'images').mkdir()
             if coco is None:(target/'labels').mkdir()
@@ -189,7 +206,10 @@ def prepare_detection(source,destination,kind,selected_labels=None,link_image=No
                     values=line.split()
                     if not values:continue
                     cid=int(values[0])
-                    if len(values)!=5 or not 0<=cid<len(names) or any(not math.isfinite(float(v)) or not 0<=float(v)<=1 for v in values[1:]):
+                    visibility = values[7::3] if pose and dimensions==3 else []
+                    coordinates = values[1:5] + [v for index,v in enumerate(values[5:]) if (index+1)%3] if visibility else values[1:]
+                    if (len(values)!=5+count*dimensions or not 0<=cid<len(names) or
+                            any(not 0<=float(v)<=1 for v in coordinates) or any(float(v) not in (0,1,2) for v in visibility)):
                         raise ValueError('需要有效的YOLO检测框标注：'+str(label))
                     if cid in mapping:
                         lines.append([str(mapping[cid]),*values[1:]]);objects[split]+=1
@@ -222,14 +242,17 @@ def prepare_detection(source,destination,kind,selected_labels=None,link_image=No
             (target/'_annotations.coco.json').write_text(json.dumps(document,ensure_ascii=False))
             counts[split]=len(document['images']);objects[split]=len(annotations)
     if not objects.get('train') or not objects.get('val'):raise ValueError('所选标签在train和val中都必须有标注')
-    if data['format']=='yolo' and kind!='damo_yolo':
+    if data['format'] in ('yolo','yolo_pose') and kind!='damo_yolo':
+        metadata={key:data[key] for key in ('kpt_shape','flip_idx') if key in data}
+        if isinstance(data.get('kpt_names'),dict):
+            metadata['kpt_names']={new:data['kpt_names'].get(old,data['kpt_names'].get(str(old))) for old,new in mapping.items()}
         (output/'data.yaml').write_text(json.dumps(dict(path=str(output),nc=len(labels),names=labels,
-            train='train/images',val='valid/images',test='test/images' if 'test' in data['splits'] else []),ensure_ascii=False))
+            train='train/images',val='valid/images',test='test/images' if 'test' in data['splits'] else [],**metadata),ensure_ascii=False),encoding='utf-8')
     receipt.write_text(json.dumps(dict(labels=labels,original_labels=names,
         id_mapping=mapping,images_by_split=counts,objects_by_split=objects),ensure_ascii=False,indent=2))
     if kind.startswith('rfdetr'):
         os.environ['PLATFORM_PREPARED_DETECTION']=signature+hashlib.sha256(receipt.read_bytes()).hexdigest()
-    return str(output/'data.yaml') if kind=='yolo26' else str(output)
+    return str(output/'data.yaml') if kind in ('yolo26','yolo_pose') else str(output)
 
 
 def _append_coco_image(coco,image,name,lines):

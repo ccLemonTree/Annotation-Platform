@@ -35,7 +35,7 @@ async def model_snapshot(db, tenant_id, model_id, kind):
     row = await db.scalar(select(ModelService).where(ModelService.id == model_id, ModelService.tenant_id == tenant_id))
     if row is None:
         raise HTTPException(404, '模型配置不存在')
-    if not row.enabled or row.kind != kind:
+    if not row.enabled or row.kind not in (kind if isinstance(kind, tuple) else (kind,)):
         raise HTTPException(400, '请选择已启用且用途匹配的模型')
     reject_offline_model(row)
     return dict(id=str(row.id), revision=row.revision, config=ModelServiceConfig.model_validate(row).model_dump())

@@ -72,7 +72,7 @@ const resultCount = (job: WorkJob) =>
 const resultKind = (operation?: WorkJob['operation']) =>
   operation === 'attributes' || operation === 'caption' || operation === 'classify'
     ? 'image'
-    : operation === 'preannotate' || operation === 'ai_review' || operation === 'box_clean'
+    : operation === 'preannotate' || operation === 'preannotate_keypoints' || operation === 'ai_review' || operation === 'box_clean'
       ? 'detection'
       : undefined;
 const canFollow = (source?: string) => source === 'originals' || source === 'crops' || source === 'all' || source === 'uploads';
@@ -461,6 +461,11 @@ export default function ProjectProcessingWorkflow({
       setError(`第 ${invalidModelIdx + 1} 步「${steps[invalidModelIdx].title || operations[steps[invalidModelIdx].operation]}」尚未选择可用在线模型。`);
       return false;
     }
+    if (steps.some(step => step.operation === 'preannotate_keypoints') &&
+        (project.task_type !== 'detection' || !project.label_schema?.keypoints?.length)) {
+      setError('请先在检测工作台设置项目关键点。');
+      return false;
+    }
     if (steps.some(step => step.operation === 'attributes' && step.attribute_templates == null) && !attributes) {
       setError('请先保存目标与属性配置。');
       return false;
@@ -716,6 +721,7 @@ export default function ProjectProcessingWorkflow({
           )}
 
           <WorkflowGraphBuilder
+            projectKeypoints={project.label_schema?.keypoints}
             classificationLabels={project.task_type==='classification'?(project.label_schema?.labels as string[]|undefined)??[]:undefined}
             projectId={projectId}
             workflowName={workflowName}

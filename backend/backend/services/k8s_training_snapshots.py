@@ -97,7 +97,7 @@ def remote_snapshot_ops(payload, run_dir, cache_dir):
         if ('training' in manifest) != (prepared is None):
             raise ValueError('冻结数据与训练器类型不匹配')
         if prepared is not None and not prepared.is_dir():
-            source = dataset / ('data.yaml' if manifest['format'] == 'yolo' and (dataset / 'data.yaml').is_file() else 'rfdetr')
+            source = dataset / ('data.yaml' if manifest['format'] in ('yolo','yolo_pose') and (dataset / 'data.yaml').is_file() else 'rfdetr')
             with tempfile.TemporaryDirectory(prefix='.labels-', dir=entry) as temp:
                 target = Path(temp) / 'prepared'
                 prepare_detection(str(source), str(target), kind, config.get('selected_labels'), link_image=os.link)

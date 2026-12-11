@@ -85,6 +85,7 @@ export default function WorkflowNodeDrawer({
   models,
   projectId,
   classificationLabels,
+  projectKeypoints,
   attributeDefault,
   qualityDefault,
   attributes,
@@ -105,6 +106,7 @@ export default function WorkflowNodeDrawer({
   models: ModelService[];
   projectId?: string;
   classificationLabels?: string[];
+  projectKeypoints?: string[];
   attributeDefault?: string;
   qualityDefault?: string;
   attributes?: AttributeSchema;
@@ -150,6 +152,7 @@ export default function WorkflowNodeDrawer({
   const op = step.operation;
   const isModelOp = MODEL_OPERATIONS.has(op);
   const isDetection = op === 'crop' || op === 'detect' || op === 'preannotate';
+  const isKeypoint = op === 'preannotate_keypoints';
   const isReview = op === 'ai_review';
   const isQuality = op === 'quality';
   const isClassification = op === 'classify';
@@ -158,8 +161,8 @@ export default function WorkflowNodeDrawer({
   const modelCandidates = models.filter(
     m =>
       m.enabled !== false &&
-      m.kind === (isDetection ? 'detection' : 'caption') &&
-      (requiresPrompt || isReview || isClassification
+      (m.kind === (isDetection ? 'detection' : 'caption') || isKeypoint && m.kind === 'llm') &&
+      (requiresPrompt || isReview || isClassification || isKeypoint
         ? m.protocol === 'openai_chat'
         : op === 'attributes'
           ? ['openai_chat', 'jev_decide'].includes(m.protocol)
@@ -172,8 +175,8 @@ export default function WorkflowNodeDrawer({
   const jev = currentModel?.protocol === 'jev_decide';
   const hasPrompt =
     isModelOp &&
-    (requiresPrompt || isClassification || op === 'caption' || currentModel?.protocol === 'openai_chat' || currentModel?.endpoint === '/detect/grounding');
-  const promptTitle = isClassification ? '分类提示词' : isReview
+    (requiresPrompt || isClassification || isKeypoint || op === 'caption' || currentModel?.protocol === 'openai_chat' || currentModel?.endpoint === '/detect/grounding');
+  const promptTitle = isKeypoint ? '关键点提示词' : isClassification ? '分类提示词' : isReview
     ? '补充审核要求'
     : isQuality
       ? '图片质量要求'
@@ -347,6 +350,22 @@ export default function WorkflowNodeDrawer({
               />
             </div>
 
+            {isKeypoint && <>
+              {projectId && !projectKeypoints?.length && <Alert type="warning" title="请先在检测工作台设置项目关键点"/>}
+              <Select aria-label="关键点定位方式" value={step.keypoint_mode ?? 'crop_first'} disabled={disabled}
+                options={[{value:'crop_first',label:'先裁剪框再标注关键点'},{value:'full_image',label:'原图直接标注关键点'}]}
+                onChange={value=>onUpdateStep({...step,keypoint_mode:value})} />
+              {step.keypoint_mode !== 'full_image' && <label>每侧外扩比例 <InputNumber min={0} max={1} step={.05}
+                disabled={disabled} value={step.keypoint_expansion ?? .15}
+                onChange={value=>onUpdateStep({...step,keypoint_expansion:value ?? .15})} /></label>}
+              <Select mode="tags" aria-label="目标框类别" placeholder="目标框类别，留空处理全部" disabled={disabled}
+                value={step.labels ?? []} onChange={labels=>onUpdateStep({...step,labels})} />
+              <Select mode={projectKeypoints?.length ? 'multiple' : 'tags'} aria-label="目标关键点" placeholder="目标关键点，留空使用项目全部关键点"
+                disabled={disabled} options={projectKeypoints?.map(name=>({value:name,label:name}))}
+                value={step.keypoint_names ?? []} onChange={names=>onUpdateStep({...step,keypoint_names:names})} />
+              <Checkbox disabled={disabled} checked={step.overwrite_keypoints ?? false}
+                onChange={event=>onUpdateStep({...step,overwrite_keypoints:event.target.checked})}>覆盖已有关键点并重新审核</Checkbox>
+            </>}
             {isClassification&&<>
               {projectId&&!classificationLabels?.length&&<Alert type="warning" title="请在图片分类项目中先配置分类类别"/>}
               <Select mode={classificationLabels?'multiple':'tags'} aria-label="分类类别" style={{width:'100%'}}

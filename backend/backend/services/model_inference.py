@@ -168,15 +168,17 @@ async def infer(config, content, width, height, prompt='', client=None):
     return dict(kind=config.kind, boxes=[], caption=caption, warnings=[])
 
 
-async def infer_text(config, prompt='', system_prompt='', max_tokens=1024, client=None, timeout=None):
+async def infer_text(config, prompt='', system_prompt='', max_tokens=1024, client=None, timeout=None, *, messages=None):
     if config.protocol != 'openai_chat':
         raise HTTPException(400, '请选择 OpenAI 对话格式模型')
     effective_timeout = timeout if timeout is not None else config.timeout_seconds
     if client is None:
         async with httpx.AsyncClient(timeout=effective_timeout, follow_redirects=False) as session:
-            return await infer_text(config, prompt, system_prompt, max_tokens, session, effective_timeout)
-    messages = ([{'role': 'system', 'content': system_prompt}] if system_prompt else []) + [
-        {'role': 'user', 'content': prompt or '请用一句话简要说明你的工作流编排与脚本生成能力。'}]
+            return await infer_text(config, prompt, system_prompt, max_tokens, session, effective_timeout, messages=messages)
+    if messages is None:
+        messages = [{'role': 'user', 'content': prompt or '请用一句话简要说明你的工作流编排与脚本生成能力。'}]
+    if system_prompt:
+        messages = [{'role': 'system', 'content': system_prompt}, *messages]
     url = config.base_url + config.endpoint
     auth = headers(config)
     body = {

@@ -574,6 +574,17 @@ async def finish_detection_annotation(db,work,project,asset,result):
     state={**review_state(current),'status':current.status_for('detection')} if current else {}
     if (current.version if current else 0)!=work['base_version'] or state!=work['review_state']:
         return {'reason':'标注或审核结论已变化，保留当前结果'}
+    if work['operation']=='preannotate_keypoints':
+        if (project.label_schema or {}).get('keypoints') != work['options']['project_keypoints']:
+            raise HTTPException(409, '项目关键点配置已变化，请新建工作流')
+        if 'boxes' in result:
+            data = {**(current.annotation_data if current else {}), 'boxes': result.pop('boxes')}
+            if current is None or 'boxes' not in current.annotation_data:
+                await register_detection_labels(db, project, data['boxes'])
+            annotation = await save_annotation(db, asset, data, work['base_version'], work['user_id'], source='auto',
+                                               reset_review_kind='detection')
+            result['annotation_id'] = str(annotation.id)
+        return result
     if work['operation']=='preannotate':
         if 'boxes' in result:
             result.update(await save_crop_source_boxes(db,asset,result.pop('boxes'),work['user_id']))
@@ -788,7 +799,7 @@ async def finish(sessions,work,result,error):
                     await db.execute(update(Project).where(Project.id==project.id).values(total_assets=Project.total_assets-1,
                         annotated_count=Project.annotated_count-int(asset.annotation_status in ('completed','reviewed')),
                         reviewed_count=Project.reviewed_count-int(asset.annotation_status=='reviewed')))
-            elif work['operation'] in ('preannotate','ai_review'):
+            elif work['operation'] in ('preannotate','preannotate_keypoints','ai_review'):
                 if project.task_type=='detection':
                     result=await finish_detection_annotation(db,work,project,asset,result)
             elif work['operation']=='classify':
@@ -1040,7 +1051,7 @@ async def process_one(sessions,client):
             content_hash=item.content_hash,base_version=item.base_version,user_id=job.user_id)
         work['review_state']=(item.result or {}).get('review_state',{})
         if (job.options.get('save_attributes') or job.options.get('save_description')
-                or job.operation in ('preannotate','ai_review','classify','branch','box_clean','img_transform','script')):
+                or job.operation in ('preannotate','preannotate_keypoints','ai_review','classify','branch','box_clean','img_transform','script')):
             previous=await db.scalar(select(Annotation).where(Annotation.asset_id==item.asset_id,Annotation.is_latest.is_(True)))
             retry_annotation_id=(item.result or {}).get('attribute_retry_annotation_id')
             if retry_annotation_id and (not previous or str(previous.id)!=retry_annotation_id
@@ -1050,10 +1061,13 @@ async def process_one(sessions,client):
                 await db.commit()
                 return True
             work.update(base_version=previous.version if previous else 0,review_state=review_state(previous))
-            if job.operation in ('preannotate','ai_review','classify','branch','box_clean','img_transform','script'):
+            if job.operation in ('preannotate','preannotate_keypoints','ai_review','classify','branch','box_clean','img_transform','script'):
                 work['annotation_data']=deepcopy(previous.annotation_data) if previous else {}
+                if (job.operation=='preannotate_keypoints' and 'boxes' not in work['annotation_data']
+                        and (item.result or {}).get('upstream_boxes')):
+                    work['annotation_data']['boxes'] = item.result['upstream_boxes']
                 work['annotation_source']=((previous.review_by_kind or {}).get('detection_source') or previous.annotation_source) if previous else None
-                if previous and job.operation in ('preannotate','ai_review','box_clean','script'):
+                if previous and job.operation in ('preannotate','preannotate_keypoints','ai_review','box_clean','script'):
                     work['review_state']['status']=previous.status_for('detection')
         if job.operation=='quality':
             if job.options.get('workflow_id'):
@@ -1081,10 +1095,18 @@ async def process_one(sessions,client):
                 if not asset or asset.content_hash!=work['content_hash'] or asset.project_id!=work['project_id']:raise HTTPException(409,'图片已删除或变更')
                 if work['operation'] not in ('crop','detect_attributes') and not work['options'].get('workflow_id'):
                     require_annotation_asset(await db.get(Project,work['project_id']),asset)
-                if work['operation'] in ('preannotate','ai_review'):
+                if work['operation'] in ('preannotate','preannotate_keypoints','ai_review'):
                     project=await db.get(Project,work['project_id'])
                     require_annotation_asset(project,asset)
                     labels=(project.label_schema or {}).get('labels') or []
+                if work['operation']=='preannotate_keypoints':
+                    if (project.label_schema or {}).get('keypoints') != options['project_keypoints']:
+                        raise HTTPException(409, '项目关键点配置已变化，请新建工作流')
+                    crop = (asset.device_info or {}).get('crop') or {}
+                    if ('boxes' not in work['annotation_data']
+                            and asset.source_type == 'model_crop' and crop.get('box') and crop.get('region')):
+                        from services.keypoint_preannotation import crop_target_box
+                        work['annotation_data']['boxes'] = [crop_target_box(crop['box'], crop['region'], asset.width, asset.height)]
                 if work['operation']=='classify':
                     require_annotation_asset(await db.get(Project,work['project_id']),asset)
                     if work['base_version'] and not options.get('overwrite_classification'):
@@ -1184,6 +1206,17 @@ async def process_one(sessions,client):
                     approved=auto_pass(boxes,evidence,options['auto_approve_confidence'],work['annotation_source'] in ('auto','model'))
                     result=dict(approved=approved,evidence=evidence,reason=evidence['reason'])
             else:
+                if work['operation']=='preannotate_keypoints':
+                    from services.keypoint_preannotation import predict_keypoints
+                    boxes = work['annotation_data'].get('boxes') or []
+                    predicted = await predict_keypoints(config, content, width, height, boxes,
+                        options['keypoint_names'] or options['project_keypoints'], mode=options['keypoint_mode'],
+                        expansion=options['keypoint_expansion'], labels=options['labels'], prompt=options['prompt'],
+                        overwrite=options['overwrite_keypoints'], client=client)
+                    result = {'reason': '关键点已补标，等待审核', 'boxes': predicted} if predicted is not boxes else {
+                        'reason': '无待补标的目标框或关键点'}
+                    await finish(sessions, work, result, None)
+                    return True
                 if work['operation']=='preannotate' and 'boxes' in work['annotation_data']:
                     await finish(sessions,work,{'reason':'已保留已有检测框或负样本'},None)
                     return True

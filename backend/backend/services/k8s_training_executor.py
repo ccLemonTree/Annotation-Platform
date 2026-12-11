@@ -132,7 +132,7 @@ def validate_config(config, run_id):
         raise ValueError('节点列表非法')
     if isinstance(count, bool) or not isinstance(count, int) or count < 1 or count > 16:
         raise ValueError('每节点 GPU 数量非法')
-    if config['kind'] not in ('rfdetr_medium', 'rfdetr_large', 'rfdetr_2xlarge', 'yolo26', 'swift_sft', 'wemm'):
+    if config['kind'] not in ('rfdetr_medium', 'rfdetr_large', 'rfdetr_2xlarge', 'yolo26', 'yolo_pose', 'swift_sft', 'wemm'):
         raise ValueError('不支持此训练类型')
 
 

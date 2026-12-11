@@ -2,7 +2,7 @@ import { useState, type ReactNode } from 'react';
 import type { ModelService } from '../../api/modelServices';
 import type { AttributeSchema } from '../../api/objectAttributes';
 import type {
-  WorkflowAiGenerateResult,
+  WorkflowAiPlan,
   WorkflowDryRunNodeReport,
   WorkflowEdge,
   WorkflowOperation,
@@ -16,6 +16,7 @@ import { createDefaultStep, normalizeGraph } from './workflowGraph';
 export default function WorkflowGraphBuilder({
   projectId,
   classificationLabels,
+  projectKeypoints,
   workflowName,
   steps,
   edges,
@@ -33,6 +34,7 @@ export default function WorkflowGraphBuilder({
 }: {
   projectId?: string;
   classificationLabels?: string[];
+  projectKeypoints?: string[];
   workflowName: string;
   steps: WorkflowStep[];
   edges: WorkflowEdge[];
@@ -144,7 +146,7 @@ export default function WorkflowGraphBuilder({
     onChangeGraph({ steps: keptSteps, edges: bridged });
   };
 
-  const applyAiResult = (result: WorkflowAiGenerateResult) => {
+  const applyAiResult = (result: WorkflowAiPlan) => {
     setUndoSnapshot({ name: workflowName, steps: structuredClone(steps), edges: structuredClone(edges) });
     const norm = normalizeGraph(result.steps, result.edges);
     setSelectedKey(undefined);
@@ -161,6 +163,7 @@ export default function WorkflowGraphBuilder({
   return (
     <div>
       <WorkflowCopilotBar
+        key={projectId}
         projectId={projectId}
         models={models}
         currentWorkflow={{ name: workflowName, steps, edges, attribute_schema: attributes }}
@@ -192,6 +195,7 @@ export default function WorkflowGraphBuilder({
         models={models}
         projectId={projectId}
         classificationLabels={classificationLabels}
+        projectKeypoints={projectKeypoints}
         attributeDefault={attributeDefault}
         qualityDefault={qualityDefault}
         attributes={attributes}

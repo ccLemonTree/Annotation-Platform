@@ -74,6 +74,15 @@ def test_labels_and_timestamp_output_are_part_of_saved_config():
     with pytest.raises(ValidationError):spec('wemm',selected_labels=['smoke'])
 
 
+def test_damo_uses_the_unified_image_and_existing_training_module():
+    from schemas.training_run import UNIFIED_TRAINING_IMAGE
+    from services.training_config import build_script,catalog,effective_config
+
+    config=effective_config(spec('damo_yolo',dataset_path='',snapshot_id=uuid4(),model_path=''))
+    assert config['image']==catalog()['damo_yolo']['image']==UNIFIED_TRAINING_IMAGE
+    assert 'detection_trainers.damo_yolo' in build_script(config)
+
+
 @pytest.mark.parametrize('kind',['yolo26','rfdetr_medium','rfdetr_2xlarge'])
 def test_server_training_uses_original_data_config_without_preparation(kind,monkeypatch,tmp_path):
     import sys,types

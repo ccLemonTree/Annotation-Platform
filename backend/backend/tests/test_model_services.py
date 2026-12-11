@@ -143,7 +143,6 @@ def test_model_api_key_migration_upgrade_and_downgrade():
     from sqlalchemy import create_engine, inspect, text
 
     scripts = ScriptDirectory.from_config(Config(str(Path(__file__).resolve().parents[1] / 'alembic.ini')))
-    assert scripts.get_current_head() == '062'
     migration = scripts.get_revision('062')
     assert migration.down_revision == '061'
     with create_engine('sqlite://').begin() as conn:

@@ -77,6 +77,7 @@ def test_muon_compat_patches_parent_and_ddp_worker(tmp_path, monkeypatch):
 
 @pytest.mark.parametrize('kind,filename,model_class', [
     ('yolo26', 'yolo26x.pt', 'YOLO'),
+    ('yolo_pose', 'yolo11n-pose.pt', 'YOLO'),
     ('yolo_classify', 'yolo26n-cls.pt', 'YOLO'),
     ('rfdetr_large', 'rf-detr-large-2026.pth', 'RFDETRLarge'),
     ('rfdetr_2xlarge', 'rf-detr-xxlarge.pth', 'RFDETR2XLarge'),
@@ -85,7 +86,7 @@ def test_unified_image_and_weights(kind, filename, model_class):
     request = TrainingCreate(name='unified', kind=kind, snapshot_id=uuid4(), gpu_uuids=['GPU-fixture'])
     config = effective_config(request)
     path = '/opt/pretrained-models/' + filename
-    assert config['image'] == catalog()[kind]['image'] == 'aisfh5.com:9091/ai/jashan_train:yolo-rfdetr-cls'
+    assert config['image'] == catalog()[kind]['image'] == 'aisfh5.com:9091/ai/jashan_train:unified'
     assert config['model_path'] == catalog()[kind]['model_options'][0] == path
     assert config['image_model'] == path
     script = build_script(config)
@@ -99,6 +100,15 @@ def test_custom_weights_are_still_host_paths():
     assert config['model_path'] == '/ai/chen/checkpoint.pth'
     assert not config.get('image_model')
     assert 'RFDETRLarge(' in build_script(config)
+
+
+def test_all_pose_sizes_are_catalogued_as_image_weights():
+    options = catalog()['yolo_pose']['model_options']
+    assert options == [f'/opt/pretrained-models/yolo11{size}-pose.pt' for size in 'nsmlx']
+    for path in options:
+        request = TrainingCreate(name='pose', kind='yolo_pose', snapshot_id=uuid4(),
+            gpu_uuids=['GPU-fixture'], model_path=path)
+        assert effective_config(request)['image_model'] == path
 
 
 @pytest.mark.parametrize('device,expected,flags,pretrained', [

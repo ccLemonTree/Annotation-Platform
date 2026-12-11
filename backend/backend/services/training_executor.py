@@ -176,7 +176,7 @@ def unpack_snapshot(archive,destination,kind):
                 with source.open(row) as inp,path.open('xb') as out:shutil.copyfileobj(inp,out,1024*1024)
     manifest=json.loads((destination/'manifest.json').read_text(encoding='utf-8'))
     if kind is None:
-        kind = {'classification':'yolo_classify','yolo':'yolo26'}.get(manifest.get('format'),
+        kind = {'classification':'yolo_classify','yolo':'yolo26','yolo_pose':'yolo_pose'}.get(manifest.get('format'),
             'swift_sft' if 'training' in manifest else 'rfdetr_medium')
     if kind=='yolo_classify':
         if manifest.get('format')!='classification' or manifest.get('task_type')!='classification':
@@ -207,9 +207,15 @@ def unpack_snapshot(archive,destination,kind):
         if file_hash(safe_child(destination,asset['image_path']))!=asset['content_hash']:raise ValueError('冻结包图片哈希不匹配')
     splits={a['split'] for a in manifest['assets']}
     if not {'train','val'}<=splits or splits-{'train','val','test'}:raise ValueError('冻结包缺少明确train/val划分')
-    if kind in ('yolo26','yolo11'):
+    if kind in ('yolo26','yolo11','yolo_pose'):
+        metadata={}
+        if kind=='yolo_pose':
+            points=manifest.get('keypoints')
+            if manifest.get('format')!='yolo_pose' or not points or manifest.get('kpt_shape')!=[len(points),3]:
+                raise ValueError('Pose 冻结包的关键点配置无效')
+            metadata=dict(kpt_shape=manifest['kpt_shape'],kpt_names=dict.fromkeys(range(len(manifest['labels'])),points))
         (destination/'data.yaml').write_text(json.dumps(dict(path='/output/dataset',names=manifest['labels'],
-            train='images/train',val='images/val',test='images/test' if 'test' in splits else []),ensure_ascii=False))
+            train='images/train',val='images/val',test='images/test' if 'test' in splits else [],**metadata),ensure_ascii=False),encoding='utf-8')
         return
     root=destination/'rfdetr';root.mkdir()
     for split in sorted(splits):
@@ -343,7 +349,7 @@ def precheck(payload):
                 add('训练数据与类别',True,json.dumps(info,ensure_ascii=False))
             except (ValueError,RuntimeError) as error:add('训练数据与类别',False,str(error))
         else:
-            ok=path.is_file() if config['kind']=='yolo26' else path.is_dir() and (
+            ok=path.is_file() if config['kind'] in ('yolo26','yolo_pose') else path.is_dir() and (
                 (path/'train/_annotations.coco.json').is_file() or (path/'data.yaml').is_file() and (path/'train/images').is_dir())
             add('训练数据',ok,'镜像就绪后读取数据划分和标签：'+str(path))
     if config['model_path'] and not (pending or pending_checkpoint or pending_merge or

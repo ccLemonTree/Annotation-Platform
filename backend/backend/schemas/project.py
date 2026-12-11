@@ -16,6 +16,16 @@ def validate_label_schema(value):
         raise ValueError('标注范围必须为all或crops')
     if value and value.get('classification_mode', 'single') not in ('single', 'multi'):
         raise ValueError('分类方式必须为single或multi')
+    if value is not None and 'keypoints' in value:
+        names = value['keypoints']
+        if not isinstance(names, list) or len(names) > 50 or any(
+            not isinstance(name, str) or not 1 <= len(name.strip()) <= 100 for name in names
+        ):
+            raise ValueError('关键点最多50个，每个名称须为1至100字符')
+        names = [name.strip() for name in names]
+        if len(names) != len(set(names)):
+            raise ValueError('关键点名称不能重复')
+        value = {**value, 'keypoints': names}
     if value is None or 'labels' not in value:
         return value
     labels = value['labels']

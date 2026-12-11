@@ -34,7 +34,7 @@ function errorText(error: unknown): string {
   }
   return e.response?.data?.message || e.message || '操作失败，请重试';
 }
-const k8sKinds=['yolo26','rfdetr_medium','rfdetr_large','rfdetr_2xlarge','wemm'];
+const k8sKinds=['yolo26','yolo_pose','rfdetr_medium','rfdetr_large','rfdetr_2xlarge','wemm'];
 function snapshotSummary(snapshot:TrainingSnapshot) {
   const assets = snapshot.manifest.assets || [], counts = {train:0,val:0,test:0};
   let invalid = 0, pending = 0, rejected = 0, unknown = 0;
@@ -48,7 +48,7 @@ function snapshotSummary(snapshot:TrainingSnapshot) {
   return {counts, problems, pending};
 }
 const outputKinds=['model_export','model_merge'];
-const validationSources=['yolo26','rfdetr_medium','rfdetr_large','rfdetr_2xlarge'];
+const validationSources=['yolo26','yolo_pose','rfdetr_medium','rfdetr_large','rfdetr_2xlarge'];
 const exportSources=[...validationSources,'yolo_classify'];
 const mergeSources=['swift_sft','wemm'];
 const isJsonlTrainer = (trainer?: TrainingTrainer) => !!trainer && !['yolo', 'coco'].includes(trainer.dataset_format);
@@ -76,6 +76,7 @@ export default function TrainingPage({ embeddedProject }: { embeddedProject?: Pr
   const repositoryRequest=useRef<AbortController|null>(null);
   const [repositoryLoading,setRepositoryLoading]=useState(false),[repositoryError,setRepositoryError]=useState('');
   const [kind, setKind] = useState('yolo26'), [serverId, setServerId] = useState(''), [gpus, setGpus] = useState<GpuResource[]>([]), [gpuLoading, setGpuLoading] = useState(false), [gpuError, setGpuError] = useState('');
+  const poseDatasetPath=Form.useWatch('dataset_path',form);
   const duplicateDefault=trainingServers.some(server=>server.duplicate_of_default);
   const serverChoices=trainingServers.filter(server=>server.id===serverId||
     (server.id==='default'?!duplicateDefault:!server.duplicate_of_default||serverId!=='default'));
@@ -221,7 +222,7 @@ export default function TrainingPage({ embeddedProject }: { embeddedProject?: Pr
     getTrainingSnapshots(projectId,false,controller.signal,trainerKind==='yolo_classify').then(rows=>{if(!controller.signal.aborted)setSnapshots(rows);})
       .catch(cause=>{if(!controller.signal.aborted)setError(errorText(cause));}).finally(()=>{if(!controller.signal.aborted)setSnapshotLoading(false);});
   };
-  const k8sImage = (value:string) => value === 'wemm' ? k8sInfo?.images.wemm || '' : k8sInfo?.images.detection || catalog[value]?.image || '';
+  const k8sImage = (value:string) => value === 'wemm' ? k8sInfo?.images.wemm || '' : value==='yolo_pose' ? catalog[value]?.image || '' : k8sInfo?.images.detection || catalog[value]?.image || '';
   const modelOptions = catalog[kind]?.model_options;
   const applyBuiltinDefaults = (value: string, template: TrainingTemplate) => {
     setCatalog(current => ({ ...current, [value]: template }));
@@ -232,7 +233,7 @@ export default function TrainingPage({ embeddedProject }: { embeddedProject?: Pr
     setRestoring(false); setKind(value);setSnapshots([]);
     clearLabels();
     const registered = savedTrainer?.id === value ? savedTrainer : trainers.find(row => row.id === value);
-    form.setFieldsValue({ kind: value, model_path: backend === 'k8s' && value === 'wemm' ? k8sInfo?.wemm_defaults?.model_path : undefined, image: registered?.image ?? (backend === 'k8s' ? k8sImage(value) : catalog[value].image), parameters: registered ? {} : backend === 'k8s' ? {...catalog[value].defaults,...(value === 'wemm' ? k8sInfo?.wemm_defaults?.parameters : value === 'yolo26' ? {device:'auto'} : {devices:'auto'})} : catalog[value].defaults, environment: registered ? {} : backend === 'k8s' && value === 'wemm' ? {...catalog[value].environment,...k8sInfo?.wemm_defaults?.environment} : catalog[value].environment, accept_platform_model_license: false, snapshot_id: undefined,project_id:context?.id || form.getFieldValue('project_id') });
+    form.setFieldsValue({ kind: value, dataset_path:'', model_path: backend === 'k8s' && value === 'wemm' ? k8sInfo?.wemm_defaults?.model_path : undefined, image: registered?.image ?? (backend === 'k8s' ? k8sImage(value) : catalog[value].image), parameters: registered ? {} : backend === 'k8s' ? {...catalog[value].defaults,...(value === 'wemm' ? k8sInfo?.wemm_defaults?.parameters : ['yolo26','yolo_pose'].includes(value) ? {device:'auto'} : {devices:'auto'})} : catalog[value].defaults, environment: registered ? {} : backend === 'k8s' && value === 'wemm' ? {...catalog[value].environment,...k8sInfo?.wemm_defaults?.environment} : catalog[value].environment, accept_platform_model_license: false, snapshot_id: undefined,project_id:context?.id || form.getFieldValue('project_id') });
     form.setFieldValue('trainer_parameters', registered ? JSON.stringify(registered.parameters, null, 2) : undefined);
     if (registered) form.setFieldValue('mounts', []);
     const projectId=form.getFieldValue('project_id');
@@ -277,7 +278,7 @@ export default function TrainingPage({ embeddedProject }: { embeddedProject?: Pr
           ? values.parameters[key] : value,
       ]))
       : values.parameters;
-    form.setFieldsValue({ ...values, kind: choice, execution_backend:values.execution_backend || 'docker', name: copy ? `${run.name.slice(0,197)} 副本` : run.name, server_id: usableServer ? run.server.id : undefined, ...(!usableServer ? {gpu_uuids:[],model_path:undefined} : {}), project_id: context?.id || run.source.project_id, dataset_path: '', snapshot_id: sameFormat && run.source.kind === 'snapshot' ? run.config.snapshot_id : undefined,
+    form.setFieldsValue({ ...values, kind: choice, execution_backend:values.execution_backend || 'docker', name: copy ? `${run.name.slice(0,197)} 副本` : run.name, server_id: usableServer ? run.server.id : undefined, ...(!usableServer ? {gpu_uuids:[],model_path:undefined} : {}), project_id: context?.id || run.source.project_id, dataset_path: run.kind==='yolo_pose' ? values.dataset_path : '', snapshot_id: sameFormat && run.source.kind === 'snapshot' ? run.config.snapshot_id : undefined,
       ...(currentTrainer ? { image: currentTrainer.image, trainer_parameters: JSON.stringify(trainerParameters, null, 2) } : {}) });
     if(modelPath)form.setFieldValue('model_path',modelPath);
     form.setFieldValue('repository_model_id',repositoryId||(!modelPath?run.source.repository_model_id:undefined));
@@ -304,7 +305,8 @@ export default function TrainingPage({ embeddedProject }: { embeddedProject?: Pr
     finally{setBusy('');}
   };
   const save = async (values: TrainingInput) => {
-    if (!swift) {
+    const datasetPath = kind==='yolo_pose' ? values.dataset_path?.trim() || '' : '';
+    if (!swift && !datasetPath) {
       const snapshot = snapshots.find(row => row.id === values.snapshot_id);
       if (!snapshot) { setSaveError('冻结版本尚未加载，请稍候重试'); return; }
       const {problems} = snapshotSummary(snapshot);
@@ -320,13 +322,13 @@ export default function TrainingPage({ embeddedProject }: { embeddedProject?: Pr
         return [key, value ?? (nullable && values.parameters && key in values.parameters ? null : defaults[key])];
       }));
       const input: TrainingInput = { ...values, parameters, environment: Object.fromEntries(Object.entries(values.environment || {}).filter(([key]) => key in (catalog[kind]?.environment || {}) || (backend === 'k8s' && kind === 'wemm' && key in (k8sInfo?.wemm_defaults?.environment || {})))),
-        mounts: values.mounts || [], dataset_path: '', snapshot_id: values.snapshot_id,
-        selected_labels: !swift ? values.selected_labels ?? null : null };
+        mounts: values.mounts || [], dataset_path: datasetPath, snapshot_id: datasetPath ? undefined : values.snapshot_id,
+        selected_labels: !swift && !datasetPath ? values.selected_labels ?? null : null };
       if(input.repository_model_id)input.model_path='';
       if (backend === 'k8s') {
         input.execution_backend = 'k8s'; input.gpu_uuids = []; input.mounts = [];
         delete (input as Partial<TrainingInput>).server_id;
-        if (kind === 'yolo26') input.parameters.device = 'auto';
+        if (['yolo26','yolo_pose'].includes(kind)) input.parameters.device = 'auto';
         if (kind.startsWith('rfdetr_')) input.parameters.devices = 'auto';
       } else { input.execution_backend = 'docker'; delete input.k8s; }
       if (trainer) {
@@ -445,13 +447,15 @@ export default function TrainingPage({ embeddedProject }: { embeddedProject?: Pr
         </Row>
         {backend === 'k8s' && k8sError && <Alert type="error" title={k8sError} showIcon />}
         {backend === 'docker' && gpuError && <Alert type="error" title={gpuError} showIcon />}
-        <Typography.Title level={5}>使用平台冻结数据训练</Typography.Title>
+        <Typography.Title level={5}>{kind==='yolo_pose'?'Pose 训练数据':'使用平台冻结数据训练'}</Typography.Title>
+        {kind==='yolo_pose'&&<Form.Item name="dataset_path" label="服务器数据 YAML（可选）" extra="留空时选择 Pose 冻结版本。使用服务器 YAML 时需要配置 kpt_shape。"
+          rules={[{pattern:/^\/.*\.ya?ml$/i,message:'请填写服务器 YAML 的绝对路径'}]}><Input allowClear placeholder="/ai/chen/training/dataset/data.yaml" /></Form.Item>}
         {dinov3 && <Alert type="info" showIcon title="DINOv3 电瓶车等目标的监督检测微调" description="使用 dinov3/vits16-ltdetr-coco 完整预训练检测权重；先完成框标注、审核和train/val划分。原始图片不能直接用于本训练器。默认1000步、总batch 4是小数据起点，需用独立验证图片评估；不使用test集训练或选模型。" style={{ marginBottom: 16 }} />}
-        {swift?<TrainingPlatformData key={datasetFormat} form={form} projects={context ? [context] : projects} format={datasetFormat} showSwiftBatchNote={!trainer} projectLocked={!!context} onOpenFreeze={()=>setOpen(false)}/>: <Row gutter={16}>
+        {swift?<TrainingPlatformData key={datasetFormat} form={form} projects={context ? [context] : projects} format={datasetFormat} showSwiftBatchNote={!trainer} projectLocked={!!context} onOpenFreeze={()=>setOpen(false)}/>: !(kind==='yolo_pose'&&poseDatasetPath)&&<Row gutter={16}>
           <Col xs={24} md={12}><Form.Item name="project_id" label="冻结导出所属项目" rules={[{ required: true }]}><Select disabled={!!context} showSearch optionFilterProp="label" options={(context ? [context] : projects).map(p => ({ value: p.id, label: p.project_name }))} onChange={id => { clearLabels(); form.setFieldValue('snapshot_id', undefined); loadSnapshots(id); }} /></Form.Item></Col>
           <Col xs={24} md={12}><Form.Item name="snapshot_id" label="冻结版本" rules={[{ required: true }]} extra={<Space wrap><span>{kind === 'damo_yolo' ? '支持 YOLO 和 COCO 冻结版本。YOLO 在训练启动时转换。' : '选择同时包含训练集和验证集的冻结版本。'}</span><Button type="link" size="small" disabled={!form.getFieldValue('project_id')} loading={snapshotLoading} onClick={()=>loadSnapshots(form.getFieldValue('project_id'))}>重新读取冻结版本</Button></Space>}><Select loading={snapshotLoading} onChange={id => { clearLabels(); const available = snapshots.find(s => s.id === id)?.manifest.labels || []; setDatasetLabels(available); form.setFieldValue('selected_labels', available.length ? available : null); }} options={compatibleSnapshots.map(({snapshot:s,problems}) => ({ value: s.id, disabled: !!problems.length, label: `${s.version_label ? s.version_label+' · ' : ''}${s.format.toUpperCase()} · ${new Date(s.created_at).toLocaleString('zh-CN')} · ${s.id.slice(0, 8)}${problems.length ? ' · ' + problems.join('、') : ''}` }))} /></Form.Item></Col>
         </Row>}
-        {!swift && <>
+        {!swift && !(kind==='yolo_pose'&&poseDatasetPath) && <>
           {selectedProjectId && !snapshotLoading && !compatibleSnapshots.some(row=>!row.problems.length) && <Alert type="warning" showIcon style={{marginBottom:16}}
             title="没有可用于当前训练器的冻结版本" description={<Space wrap><span>请重新冻结同时包含训练集和验证集的版本。取消勾选「仅审核通过」可纳入待审核标注。</span><Link to={`/annotations?project_id=${selectedProjectId}&review_status=pending`}>查看待审核</Link>{!context&&<Link to={`/projects/${selectedProjectId}/deliver`}>去项目导出</Link>}</Space>}/>}
           {snapshotInfo && <Alert type={snapshotInfo.problems.length ? 'warning' : 'success'} showIcon title={`训练集 ${snapshotInfo.counts.train} · 验证集 ${snapshotInfo.counts.val} · 测试集 ${snapshotInfo.counts.test}；${snapshotInfo.problems.length ? snapshotInfo.problems.join('；') : snapshotInfo.pending ? `待审核 ${snapshotInfo.pending} 张，可用于训练` : '全部已审核通过'}`} style={{ marginBottom: 16 }} />}
@@ -463,8 +467,8 @@ export default function TrainingPage({ embeddedProject }: { embeddedProject?: Pr
         </>}
         {modelOptions&&<Form.Item name="model_path" label="基础权重"
           extra="选择镜像内置权重，也可以填写服务器上的绝对路径。"
-          rules={kind==='yolo_classify'?[{pattern:/^\/.*\.pt$/i,message:'请填写分类 .pt 权重的绝对路径'}]:[]}>
-          <AutoComplete options={modelOptions.map(value=>({value,label:value.split('/').pop()}))}
+          rules={['yolo_classify','yolo_pose'].includes(kind)?[{pattern:/^\/.*\.pt$/i,message:'请填写 .pt 权重的绝对路径'}]:[]}>
+          <AutoComplete options={modelOptions.map(value=>({value,label:value.split('/').pop()}))} filterOption={kind==='yolo_pose'?false:undefined}
             placeholder={`默认使用镜像内置 ${modelOptions[0].split('/').pop()}`} allowClear />
         </Form.Item>}
         {kind === 'rfdetr_2xlarge' && <Form.Item name="accept_platform_model_license" valuePropName="checked"><Checkbox>我已阅读并确认适用的 <a href="https://rfdetr.roboflow.com/latest/reference/2xlarge/" target="_blank" rel="noreferrer">Platform Model License</a></Checkbox></Form.Item>}
@@ -493,9 +497,9 @@ export default function TrainingPage({ embeddedProject }: { embeddedProject?: Pr
         <Typography.Title level={5}>训练参数</Typography.Title>
         <Row gutter={16}>{Object.entries(catalog[kind]?.schema.properties || {}).filter(([key]) => key !== 'size').map(([key, field]) => {
           const schema = field.anyOf?.find(v => v.type !== 'null') || field;
-          const extra = kind === 'yolo_classify' && key === 'device' ? 'auto 或留空会使用全部已勾选的 GPU，也可填写容器内卡号（如 0,1）或 cpu。'
-            : kind === 'yolo_classify' && key === 'batch' ? '多卡训练时，总批次大小必须能被实际使用的 GPU 数量整除。' : key;
-          return <Col xs={24} sm={12} md={8} key={kind + key}><Form.Item name={['parameters', key]} label={dinov3 && key === 'batch_size' ? '总批次大小（全部GPU）' : parameterLabels[key] || key} extra={extra} valuePropName={schema.type === 'boolean' ? 'checked' : 'value'}>{backend === 'k8s' && ((kind === 'yolo26' && key === 'device') || (kind.startsWith('rfdetr_') && key === 'devices')) ? <Input value="auto" disabled /> : <ParameterInput name={key} field={field} />}</Form.Item></Col>;
+          const extra = ['yolo_classify','yolo_pose'].includes(kind) && key === 'device' ? 'auto 或留空会使用全部已勾选的 GPU，也可填写容器内卡号（如 0,1）或 cpu。'
+            : ['yolo_classify','yolo_pose'].includes(kind) && key === 'batch' ? '多卡训练时，总批次大小必须能被实际使用的 GPU 数量整除。' : key;
+          return <Col xs={24} sm={12} md={8} key={kind + key}><Form.Item name={['parameters', key]} label={dinov3 && key === 'batch_size' ? '总批次大小（全部GPU）' : parameterLabels[key] || key} extra={extra} valuePropName={schema.type === 'boolean' ? 'checked' : 'value'}>{backend === 'k8s' && ((['yolo26','yolo_pose'].includes(kind) && key === 'device') || (kind.startsWith('rfdetr_') && key === 'devices')) ? <Input value="auto" disabled /> : <ParameterInput name={key} field={field} />}</Form.Item></Col>;
         })}</Row>
         <Collapse activeKey={configKeys} onChange={setConfigKeys} style={{ marginBottom: 20 }} items={[
           { key: 'env', label: '环境变量与分布式参数', children: <><Alert type="info" title="auto随所选卡数生成；容器内GPU从0编号。MAX_PIXELS与IMAGE_MAX_TOKEN_NUM是否生效取决于镜像中的处理器。" style={{ marginBottom: 16 }} /><Row gutter={16}>{Object.keys(backend === 'k8s' && kind === 'wemm' ? {...catalog[kind]?.environment,...k8sInfo?.wemm_defaults?.environment} : catalog[kind]?.environment || {}).map(key => <Col xs={24} md={12} key={key}><Form.Item name={['environment', key]} label={envLabels[key] || key} extra={key}><Input /></Form.Item></Col>)}</Row></> },

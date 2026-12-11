@@ -49,7 +49,7 @@ export default function ProjectWorkflowPage({stage}:{stage:'deliver'|'test'|'cap
       <Card title="导出与冻结数据" id="freeze-data"><p className="workspace-help">先确认图片范围和标注版本，再冻结数据。下方训练任务选择已经冻结的版本。</p>
         {scoped&&<Alert style={{marginBottom:12}} type="info" title={`${scope.work_job_id?`工作流步骤 ${scope.work_job_id.slice(0,8)} 的结果`:'项目图片'} · ${scopeName}`}
           action={<Button size="small" onClick={()=>setParams({})}>切换到全部项目图片</Button>}/>}
-        <Space wrap>{project.task_type==='detection'?<ProjectExport projectId={project.id} scope={scope} onFrozen={freezeQueued}/>:
+        <Space wrap>{project.task_type==='detection'?<ProjectExport projectId={project.id} scope={scope} hasKeypoints={!!project.label_schema?.keypoints?.length} onFrozen={freezeQueued}/>:
           project.task_type!=='segmentation'&&<ImageAnnotationExport projectId={project.id} taskType={project.task_type} scope={scope}
             onFrozen={snapshotsChanged} classificationMode={project.label_schema?.classification_mode}
             attributeSchema={project.task_type==='classification'?undefined:project.label_schema?.object_attributes as AttributeSchema|undefined}/>}</Space></Card>

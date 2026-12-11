@@ -521,7 +521,8 @@ async def process_one(sessions):
             if isinstance(score, bool) or not isinstance(score, (int, float)) or not math.isfinite(score) or not 0 <= score <= 1:
                 raise ValueError('invalid score')
         keys = ('label', 'x', 'y', 'width', 'height') + (() if unscored else ('score',))
-        predictions = [{key: box[key] for key in keys} for box in predictions]
+        predictions = [{**{key: box[key] for key in keys}, **({'keypoints':box['keypoints']} if 'keypoints' in box else {})}
+                       for box in predictions]
         if not run.model_snapshot.get('preview') and multimodal.task_type(run)=='detection':
             evaluation = await asyncio.to_thread(evaluate_image, truth, predictions, labels, policy.confidence, policy.match_iou)
         await read_sample(sample)

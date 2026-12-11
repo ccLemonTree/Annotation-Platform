@@ -7,11 +7,11 @@ from sqlalchemy import select, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 from api.deps import get_current_user, get_current_superuser
-from api.asset_routes import scoped_asset
+from api.asset_routes import scoped_asset, scoped_project
 from database import get_db_session
 from models import ModelService, LibraryImage, Tenant, User
 from schemas.model_service import (ModelServiceConfig, ModelServiceResponse, ModelServiceRuntimeConfig,
-                                   ModelServiceWrite, PredictionRequest)
+                                   ModelServiceWrite, PredictionRequest, KeypointPredictionRequest)
 from services.model_credentials import encrypt_api_key
 from services.model_inference import headers, infer, infer_text, supports_captcha, supports_workflow_llm, test_connection
 from services.storage import get_storage
@@ -217,6 +217,15 @@ async def predict(service_id: UUID, request: PredictionRequest, db: AsyncSession
     await db.rollback()
     if not width or not height:
         raise HTTPException(400, '图片缺少尺寸，无法推理')
+    content = await read_prediction_content(path)
+    result = await infer(config, content, width, height, request.prompt)
+    current = await scoped(db, service_id, tenant_id)
+    if not current.enabled or current.revision != revision:
+        raise HTTPException(409, '推理期间模型配置已变化，请使用新配置重试')
+    return {**result, 'model_service_id': str(service_id), 'config_revision': revision}
+
+
+async def read_prediction_content(path):
     try:
         with await get_storage().get_file(path) as source:
             content = source.read(settings.MAX_UPLOAD_SIZE + 1)
@@ -224,8 +233,39 @@ async def predict(service_id: UUID, request: PredictionRequest, db: AsyncSession
         raise HTTPException(404, '图片文件不存在')
     if len(content) > settings.MAX_UPLOAD_SIZE:
         raise HTTPException(413, '图片超过模型试运行大小限制')
-    result = await infer(config, content, width, height, request.prompt)
+    return content
+
+
+@router.post('/{service_id}/predict-keypoints')
+async def predict_asset_keypoints(service_id: UUID, request: KeypointPredictionRequest,
+                                  db: AsyncSession = Depends(get_db_session), user: User = Depends(get_current_user)):
+    from services.annotation_scope import require_annotation_asset
+    from services.annotations import detection_boxes
+    from services.keypoint_preannotation import predict_keypoints, workflow_keypoint_names
+
+    tenant_id = user.tenant_id
+    row = await scoped(db, service_id, tenant_id)
+    if not row.enabled or row.kind not in ('caption', 'llm'):
+        raise HTTPException(400, '请选择已启用的视觉对话模型')
+    config = ModelServiceRuntimeConfig.model_validate(row)
+    revision = row.revision
+    asset = await scoped_asset(db, request.asset_id, tenant_id)
+    project_id = asset.project_id
+    project = await scoped_project(db, project_id, tenant_id)
+    require_annotation_asset(project, asset)
+    names = workflow_keypoint_names(project, [], config.protocol)
+    path, width, height, content_hash = asset.blob_path, asset.width, asset.height, asset.content_hash
+    detection_boxes({'boxes': request.boxes}, width, height, allow_unassigned=True)
+    await db.rollback()
+    result = await predict_keypoints(config, await read_prediction_content(path), width, height, request.boxes, names,
+                                    mode=request.mode, expansion=request.expansion, prompt=request.prompt, overwrite=True)
     current = await scoped(db, service_id, tenant_id)
-    if not current.enabled or current.revision != revision:
-        raise HTTPException(409, '推理期间模型配置已变化，请使用新配置重试')
-    return {**result, 'model_service_id': str(service_id), 'config_revision': revision}
+    asset = await scoped_asset(db, request.asset_id, tenant_id)
+    project = await scoped_project(db, project_id, tenant_id)
+    require_annotation_asset(project, asset)
+    if not current.enabled or current.revision != revision or asset.content_hash != content_hash or (
+        project.label_schema or {}
+    ).get('keypoints') != names:
+        raise HTTPException(409, '模型、图片或关键点配置已变化，请重试')
+    return {'boxes': result, 'width': width, 'height': height,
+            'model_service_id': str(service_id), 'config_revision': revision}
