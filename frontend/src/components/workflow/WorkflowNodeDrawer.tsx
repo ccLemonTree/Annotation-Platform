@@ -352,17 +352,29 @@ export default function WorkflowNodeDrawer({
 
             {isKeypoint && <>
               {projectId && !projectKeypoints?.length && <Alert type="warning" title="请先在检测工作台设置项目关键点"/>}
-              <Select aria-label="关键点定位方式" value={step.keypoint_mode ?? 'crop_first'} disabled={disabled}
-                options={[{value:'crop_first',label:'先裁剪框再标注关键点'},{value:'full_image',label:'原图直接标注关键点'}]}
-                onChange={value=>onUpdateStep({...step,keypoint_mode:value})} />
+              <div>
+                <Typography.Text type="secondary" style={{ fontSize: 12 }}>关键点定位方式</Typography.Text>
+                <Select aria-label="关键点定位方式" value={step.keypoint_mode ?? 'crop_first'} disabled={disabled}
+                  style={{ width: '100%', marginTop: 4 }}
+                  options={[{value:'crop_first',label:'先裁剪框再标注关键点'},{value:'full_image',label:'原图直接标注关键点'}]}
+                  onChange={value=>onUpdateStep({...step,keypoint_mode:value})} />
+              </div>
               {step.keypoint_mode !== 'full_image' && <label>每侧外扩比例 <InputNumber min={0} max={1} step={.05}
                 disabled={disabled} value={step.keypoint_expansion ?? .15}
                 onChange={value=>onUpdateStep({...step,keypoint_expansion:value ?? .15})} /></label>}
-              <Select mode="tags" aria-label="目标框类别" placeholder="目标框类别，留空处理全部" disabled={disabled}
-                value={step.labels ?? []} onChange={labels=>onUpdateStep({...step,labels})} />
-              <Select mode={projectKeypoints?.length ? 'multiple' : 'tags'} aria-label="目标关键点" placeholder="目标关键点，留空使用项目全部关键点"
-                disabled={disabled} options={projectKeypoints?.map(name=>({value:name,label:name}))}
-                value={step.keypoint_names ?? []} onChange={names=>onUpdateStep({...step,keypoint_names:names})} />
+              <div>
+                <Typography.Text type="secondary" style={{ fontSize: 12 }}>目标框类别</Typography.Text>
+                <Select mode="tags" aria-label="目标框类别" placeholder="留空处理全部类别" disabled={disabled}
+                  style={{ width: '100%', marginTop: 4 }}
+                  value={step.labels ?? []} onChange={labels=>onUpdateStep({...step,labels})} />
+              </div>
+              <div>
+                <Typography.Text type="secondary" style={{ fontSize: 12 }}>目标关键点</Typography.Text>
+                <Select mode={projectKeypoints?.length ? 'multiple' : 'tags'} aria-label="目标关键点" placeholder="留空使用项目全部关键点"
+                  style={{ width: '100%', marginTop: 4 }}
+                  disabled={disabled} options={projectKeypoints?.map(name=>({value:name,label:name}))}
+                  value={step.keypoint_names ?? []} onChange={names=>onUpdateStep({...step,keypoint_names:names})} />
+              </div>
               <Checkbox disabled={disabled} checked={step.overwrite_keypoints ?? false}
                 onChange={event=>onUpdateStep({...step,overwrite_keypoints:event.target.checked})}>覆盖已有关键点并重新审核</Checkbox>
             </>}
