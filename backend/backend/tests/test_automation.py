@@ -309,3 +309,35 @@ async def test_manual_reviewer_decision_during_inference_is_not_overwritten(clie
     assert item['status']=='skipped'
     current=client.get('/api/annotations/'+annotation['id'],headers=auth_headers).json()
     assert current['review_status']=='rejected' and current['review_comment']=='人工发现问题'
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('wearing,geometry,approved', [
+    ('已戴安全帽','pass',True), ('未戴安全帽','pass',False),
+    ('无法判断','pass',False), ('已戴安全帽','fail',False), (None,'pass',False),
+])
+async def test_helmet_review_requires_independent_wearing_and_geometry(wearing,geometry,approved):
+    import httpx,json
+    from schemas.model_service import ModelServiceConfig
+    from services.automation_review import audit_image, auto_pass
+    config=ModelServiceConfig(key='qwen',name='Qwen',kind='caption',protocol='openai_chat',
+        base_url='http://qwen.test/v1',endpoint='/chat/completions',model_name='Qwen')
+    image=BytesIO()
+    Image.new('RGB',(100,80),'white').save(image,'PNG')
+    labels=['yolov5head','yolov5nohead']
+    boxes=[dict(x=1+30*i,y=2,width=20,height=20,label=label,score=.99) for i,label in enumerate(labels)]
+    def handle(request):
+        text=json.loads(request.content)['messages'][0]['content'][0]['text']
+        assert 'wearing' in text and '手持' in text and 'yolov5head' not in text
+        row=dict(index=0,verdict=geometry,reason='头部位置')
+        if wearing: row['wearing']=wearing
+        result=dict(boxes=[dict(index=1,verdict='pass',wearing='未戴安全帽',reason='头发清晰可见'),row],
+                    completeness='pass',negative='uncertain',reason='没有遗漏')
+        return httpx.Response(200,json={'choices':[{'message':{'content':json.dumps(result)}}]})
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handle)) as client:
+        result=await audit_image(config,image.getvalue(),boxes,labels,.2,client=client)
+    assert auto_pass(boxes,result,.9,True) is approved
+    assert '未戴安全帽' in result['reason'] and '已戴安全帽' in result['reason']
+    assert '头发清晰可见' in result['reason']
+    assert result['boxes'][0]['verdict']=='pass'
+    assert (result['boxes'][1]['verdict']=='pass') is approved

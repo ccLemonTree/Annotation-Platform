@@ -1,6 +1,12 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { draftHistory, changeDraft, undoDraft, redoDraft, hitBoxes, duplicatePairs, zoomView, labelColor, nextMissingKeypoint } from '../src/components/detectionEditor.ts';
+import { draftHistory, changeDraft, undoDraft, redoDraft, hitBoxes, duplicatePairs, zoomView, detectionLabel, labelColor, nextMissingKeypoint } from '../src/components/detectionEditor.ts';
+
+test('helmet head labels display wearing status without renaming unrelated classes', () => {
+  assert.equal(detectionLabel('yolov5head'), '已戴安全帽');
+  assert.equal(detectionLabel('yolov5nohead'), '未戴安全帽');
+  assert.equal(detectionLabel('person'), 'person');
+});
 
 const b = { x: 10, y: 10, width: 30, height: 40, label: '车' };
 test('continuous focus completes the current box, skips marked points and wraps once', () => {

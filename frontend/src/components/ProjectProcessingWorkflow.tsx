@@ -1,5 +1,6 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { Link, useSearchParams } from 'react-router-dom';
+import { detectionLabel } from './detectionEditor';
 import CursorPager from './CursorPager';
 import {
   Alert,
@@ -142,7 +143,7 @@ function HistoryConfig({ config }: { config: WorkflowHistoryConfig }) {
                     ? `${step.model_name || '未记录'}${step.model_revision == null ? '' : ` · 配置版本 ${step.model_revision}`}`
                     : step.model_name || operations[step.operation],
                 },
-                ...(detection || review ? [{ key: 'labels', label: review ? '审核类别' : '检测类别', children: step.labels?.join('、') || (review ? '全部项目类别' : '模型默认类别') }] : []),
+                ...(detection || review ? [{ key: 'labels', label: review ? '审核类别' : '检测类别', children: step.labels?.map(detectionLabel).join('、') || (review ? '全部项目类别' : '模型默认类别') }] : []),
                 ...(classify ? [
                   {key:'labels',label:'分类类别',children:step.labels?.join('、')||'全部项目类别'},
                   {key:'overwrite',label:'已有标注',children:step.overwrite_classification?'覆盖后重新审核':'保留'},

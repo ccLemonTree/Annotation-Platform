@@ -223,7 +223,8 @@ def test_template_recovers_from_repeated_refusal_without_changing_chat(client, a
         else:
             crop, boxes, review = plan['steps']
             assert crop['model_id'] is None and crop['operation']=='crop'
-            assert boxes['operation']=='preannotate' and boxes['labels']==['helmet']
+            assert boxes['operation']=='preannotate' and boxes['labels']==['yolov5head','yolov5nohead']
+            assert review['labels']==boxes['labels']
             assert review['operation']=='ai_review' and review['model_id']==vision
             assert '待配置' in str(plan['warnings'])
 
@@ -362,3 +363,53 @@ async def test_helmet_review_fallback_selects_separate_models(client, assistant,
     assert plan['steps'][1]['labels']==['安全帽']
     assert [(e['source'],e['target']) for e in plan['edges']]==[('people','boxes'),('boxes','review')]
     WorkflowTemplateCreate.model_validate({key:plan[key] for key in ('name','steps','edges')})
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('legacy', [True, False])
+@pytest.mark.parametrize('mapped', [True, False])
+async def test_helmet_wearing_constrains_both_steps_even_with_empty_model_labels(client, assistant, test_db, legacy, mapped):
+    project_id, vision, headers, replies, _ = assistant
+    model = ModelService(tenant_id=1,key='helmet',name='安全帽检测',kind='detection',protocol='model_service',
+        base_url='http://model.invalid',endpoint='/detect/yolov5_helmet',enabled=True,labels=[])
+    if mapped:
+        model.label_mapping={'yolov5head':'已戴安全帽','yolov5nohead':'未戴安全帽'}
+    test_db.add(model)
+    await test_db.commit()
+    graph = {'name':'安全帽检测','steps':[
+        {'operation':'crop','labels':['person']},
+        {'operation':'preannotate','model_id':str(model.id),'labels':[]},
+        {'operation':'ai_review','model_id':vision,'labels':[],'prompt':'仅检查安全帽位置','auto_approve_confidence':.94},
+    ]}
+    replies.append(graph if legacy else {'action':'apply_workflow','reply':'仅检查安全帽位置','workflow':graph})
+    text='生成流程：检测并裁剪人员，头部框分已戴安全帽和未戴安全帽两类，AI 独立审核类别和框'
+    path=f'/api/projects/{project_id}/workflows/ai/'
+    res=client.post(path+('generate' if legacy else 'chat'),headers=headers,json=(
+        {'prompt':text} if legacy else {'messages':[{'role':'user','content':text}]}))
+    assert res.status_code==200, res.text
+    plan=res.json() if legacy else res.json()['workflow']
+    _, boxes, review=plan['steps']
+    assert boxes['model_id']==str(model.id)
+    assert boxes['labels']==['yolov5head','yolov5nohead']
+    assert review['labels']==(['已戴安全帽','未戴安全帽'] if mapped else boxes['labels'])
+    assert review['auto_approve_confidence']==.94
+    assert '未戴安全帽' in review['prompt'] and '头部' in review['prompt']
+    assert '仅检查安全帽位置' not in res.text
+
+
+@pytest.mark.asyncio
+async def test_wearing_cannot_fall_back_to_hat_only_or_sam3(client,assistant,test_db):
+    project_id, _, headers, replies, _ = assistant
+    for key,labels in [('hat',['helmet']),('sam3',['sam3_Person'])]:
+        test_db.add(ModelService(tenant_id=1,key=key,name=key,kind='detection',protocol='model_service',
+            base_url='http://model.invalid',endpoint='/detect/'+key,enabled=True,labels=labels))
+    await test_db.commit()
+    replies.extend(['没有双类检测模型']*2)
+    res=client.post(f'/api/projects/{project_id}/workflows/ai/chat',headers=headers,json={
+        'messages':[{'role':'user','content':'生成流程：检测并裁剪人员，按已戴安全帽、未戴安全帽标注头部框，再由 AI 独立审核类别和框。'}]})
+    assert res.status_code==200, res.text
+    plan=res.json()['workflow']
+    crop,boxes,review=plan['steps']
+    assert crop['model_id'] and not boxes['model_id'] and review['model_id']
+    assert boxes['labels']==review['labels']==['yolov5head','yolov5nohead']
+    assert '待配置' in str(plan['warnings'])

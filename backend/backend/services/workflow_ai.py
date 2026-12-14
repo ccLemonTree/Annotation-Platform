@@ -20,6 +20,7 @@ from schemas.project_work import (
     WorkflowTemplateCreate,
     resolve_workflow_dag,
 )
+from services.automation_review import HELMET_LABELS, HELMET_REVIEW_PROMPT, helmet_state, is_helmet_pair
 from services.keypoint_preannotation import workflow_keypoint_names
 from services.model_inference import infer_text, reject_offline_model, supports_prompt, supports_workflow_llm
 from services.object_attributes import validate_choice_schema
@@ -80,20 +81,23 @@ def _available_models_catalog(rows: list[ModelService]) -> list[dict]:
                 detection_mode = 'sam3'
             elif supports_prompt(row):
                 detection_mode = 'grounding'
+        labels = row.labels
+        if not labels and detection_mode == 'fixed' and row.endpoint == '/detect/yolov5_helmet':
+            labels = list(HELMET_LABELS)
         catalog.append({
             'model_id': str(row.id),
             'name': row.name,
             'kind': row.kind,
             'protocol': row.protocol,
             'endpoint': row.endpoint,
-            'default_labels': row.labels,
+            'default_labels': labels,
             'label_mapping': row.label_mapping or {},
             'detection_mode': detection_mode,
         })
     return catalog
 
 
-HELMET_BOX_EXAMPLE = {
+HELMET_OBJECT_EXAMPLE = {
     'name': '安全帽检测与 AI 审核',
     'summary': '逐人裁剪，在裁剪图上预标注安全帽框，再由独立的 AI 审核节点核验待审核框。无框图片留给人工审核。',
     'steps': [
@@ -102,6 +106,20 @@ HELMET_BOX_EXAMPLE = {
         {'operation': 'ai_review', 'node_key': 'review', 'title': 'AI 审核安全帽检测框'},
     ],
     'edges': [{'source': 'people', 'target': 'boxes'}, {'source': 'boxes', 'target': 'review'}],
+}
+
+
+HELMET_BOX_EXAMPLE = {
+    'name': '安全帽佩戴状态标注与审核',
+    'summary': '头部框分为已戴安全帽和未戴安全帽，AI 独立判断佩戴状态并核对框的位置和大小。无框、看不清、类别或位置有误时转人工。',
+    'steps': [
+        HELMET_OBJECT_EXAMPLE['steps'][0],
+        {'operation': 'preannotate', 'node_key': 'boxes', 'title': '头部框预标注（已戴安全帽 / 未戴安全帽）',
+         'labels': list(HELMET_LABELS)},
+        {'operation': 'ai_review', 'node_key': 'review', 'title': 'AI 审核佩戴状态和头部框',
+         'labels': list(HELMET_LABELS), 'prompt': HELMET_REVIEW_PROMPT},
+    ],
+    'edges': HELMET_OBJECT_EXAMPLE['edges'],
 }
 
 
@@ -140,7 +158,7 @@ WORKFLOW_NODE_GUIDE = '''【平台支持的节点 operation】
 三、平台模型推理节点（仅可使用列表中真实 model_id；没有合适模型时填 null，保留完整节点配置并在 warnings 标明待配置。不得因缺模型而拒绝生成、乱配无关模型或编造 UUID）：
 - 检测节点用 labels 明确目标。优先匹配专用模型的 default_labels 和 label_mapping。没有专用模型时用 detection_mode=sam3（例如 labels:["sam3_Person"]，prompt 留空）或 grounding（labels:["person"], prompt:"person"）。两者均支持开放词汇，默认标签不是能力上限。
 - “AI 审核”是独立的 ai_review 节点，审核待审检测框。已有待审核框可以直接审核；需要新检测时使用 preannotate → ai_review。detect 只筛选，crop 只输出裁剪图，attributes 只输出属性，都不能代替预标注。
-- 例：先检测人并裁剪，再检测有没有戴安全帽，再交由 AI 审核。按以下结构补充 model_id，审核安全帽框，无框图片由人工审核。缺检测模型时保留预标注节点并提示待配置。
+- 例：先检测人并裁剪，再检测有没有戴安全帽，再交由 AI 审核。每个头部按佩戴状态分两类：yolov5head 为已戴安全帽，yolov5nohead 为未戴安全帽。预标注和 AI 审核均限定这两类，独立核对类别和框。不能用仅检测帽子的单类模型替代；无框交人工。仅明确要求定位安全帽物体时才只标帽子。缺双类检测模型时保留草稿。
 ''' + json.dumps(HELMET_BOX_EXAMPLE, ensure_ascii=False) + '''
 - 佩戴、颜色、着装等属性判断使用 crop → attributes。仅明确要求复核属性值时开启 review_attributes。例：判断并二次复核佩戴属性。
 ''' + json.dumps(HELMET_ATTRIBUTE_EXAMPLE, ensure_ascii=False) + '''
@@ -244,9 +262,14 @@ def _requests_box_review(instruction: str) -> bool:
     for clause in re.split(r'[，,。；;\n]', instruction):
         if re.search(r'不要|无需|不需要|不用|取消|去掉|移除|删除|关闭', clause):
             continue
-        if re.search(r'AI\s*审核(?!\s*(?:属性|佩戴结果))|审核检测框|检测框审核', clause, re.I):
+        if re.search(r'AI\s*(?:独立|单独)?\s*审核(?!\s*属性)|审核检测框|检测框审核', clause, re.I):
             return True
     return False
+
+
+def _wearing_request(instruction: str) -> bool:
+    return ('安全帽' in instruction and _requests_box_review(instruction)
+            and bool(re.search(r'戴|带没带|头部框|两类', instruction)))
 
 
 def _helmet_example(instruction: str) -> dict | None:
@@ -254,7 +277,9 @@ def _helmet_example(instruction: str) -> dict | None:
             or re.search(r'不要|无需|不需要|不用|别再|取消|只咨询', instruction)):
         return None
     if _requests_box_review(instruction):
-        return None if '属性' in instruction else HELMET_BOX_EXAMPLE
+        if '属性' in instruction:
+            return None
+        return HELMET_BOX_EXAMPLE if _wearing_request(instruction) else HELMET_OBJECT_EXAMPLE
     if re.search(r'(?:审核|复核)(?:佩戴|属性)|(?:佩戴结果|属性).*复核', instruction):
         return HELMET_ATTRIBUTE_EXAMPLE
     return None
@@ -344,7 +369,7 @@ def _sanitize_generated_workflow(raw: dict, valid_model_ids: set[str], instructi
     for edge in resolved_edges:
         if by_key[edge.target].operation == 'ai_review' and op_by_key.get(edge.source) in ('attributes', 'crop', 'detect'):
             raise _ReviewPlanError('请分别处理属性与检测框。ai_review 需要待审核框，请连接 preannotate → ai_review，属性分析单独分支。')
-    if example is HELMET_BOX_EXAMPLE and not any(
+    if example is HELMET_OBJECT_EXAMPLE and not any(
         op_by_key.get(e.source) == 'preannotate' and op_by_key[e.target] == 'ai_review' for e in resolved_edges
     ):
         raise _ReviewPlanError('请在人员裁剪图上预标注安全帽框，再连接 preannotate → ai_review。')
@@ -358,6 +383,18 @@ def _sanitize_generated_workflow(raw: dict, valid_model_ids: set[str], instructi
 
     warnings = raw.get('warnings')
     warnings = [str(w)[:300] for w in warnings if isinstance(w, (str, int, float))][:5] if isinstance(warnings, list) else []
+    summary = raw.get('summary')
+    if _wearing_request(instruction):
+        pairs = [(e.source, e.target) for e in resolved_edges
+                 if op_by_key.get(e.source) == 'preannotate' and op_by_key[e.target] == 'ai_review']
+        if len(pairs) != 1 or len(incoming_sources.get(pairs[0][1], [])) != 1:
+            raise _ReviewPlanError('请将安全帽佩戴状态的双类头部框预标注直接连接独立审核节点 preannotate → ai_review。')
+        source, target = pairs[0]
+        nodes = {step['node_key']: step for step in ordered_steps}
+        boxes, review = nodes[source], nodes[target]
+        boxes.update(labels=list(HELMET_LABELS), prompt='', title=HELMET_BOX_EXAMPLE['steps'][1]['title'])
+        review.update(labels=list(HELMET_LABELS), prompt=HELMET_REVIEW_PROMPT, title=HELMET_BOX_EXAMPLE['steps'][2]['title'])
+        summary = HELMET_BOX_EXAMPLE['summary']
     if example is HELMET_ATTRIBUTE_EXAMPLE:
         attrs = [s for s in ordered_steps if s['operation'] == 'attributes']
         if len(attrs) == 1:
@@ -367,7 +404,7 @@ def _sanitize_generated_workflow(raw: dict, valid_model_ids: set[str], instructi
                 warnings.append('已补充安全帽佩戴模板，头部不可见时需人工复核。')
     return {
         'name': validated.name,
-        'summary': str(raw.get('summary') or '已根据需求自动编排工作流。').strip()[:1000],
+        'summary': str(summary or '已根据需求自动编排工作流。').strip()[:1000],
         'warnings': warnings,
         'steps': ordered_steps,
         'edges': [e.model_dump() for e in resolved_edges],
@@ -439,6 +476,8 @@ async def generate_workflow(db, project, request: WorkflowAiGenerateRequest) -> 
 
 def _target(label):
     key = label.casefold().removeprefix('sam3_')
+    if state := helmet_state(key):
+        return state
     if key in ('安全帽', 'hardhat', 'hard hat'):
         return 'helmet'
     return 'person' if key in ('人员', '人', '行人', '人形', 'people') else key
@@ -463,6 +502,8 @@ def _select_detector(data, models):
             if model.detection_mode == 'grounding':
                 data['prompt'] = data['prompt'] or ';'.join(targets)
             return model
+    if is_helmet_pair(targets):
+        return None
     for model in detectors:
         if model.detection_mode == 'sam3':
             data['labels'] = ['sam3_' + ('Person' if t == 'person' else t) for t in targets]
@@ -477,6 +518,7 @@ def _select_detector(data, models):
 def _validate_workflow_models(workflow, models, project, current_workflow):
     missing = []
     crop_labels = {}
+    head_labels = {}
     prior_steps = current_workflow.get('steps')
     previous = {s['node_key']: s for s in prior_steps if isinstance(s, dict)
                 and isinstance(s.get('node_key'), str)} if isinstance(prior_steps, list) else {}
@@ -488,11 +530,20 @@ def _validate_workflow_models(workflow, models, project, current_workflow):
         if operation in ('crop', 'detect', 'preannotate'):
             old = previous.get(data['node_key'], {})
             targets = [_target(label) for label in data['labels']]
-            if not model or any((old.get(k) or None) != (data.get(k) or None) for k in ('operation', 'model_id', 'labels', 'prompt')):
+            if not model or is_helmet_pair(targets) or any((old.get(k) or None) != (data.get(k) or None) for k in ('operation', 'model_id', 'labels', 'prompt')):
                 model = _select_detector(data, models)
+            if model and operation == 'preannotate' and is_helmet_pair(targets):
+                mapped = [model.label_mapping.get(label, label) for label in data['labels']]
+                if [helmet_state(label) for label in mapped] != targets:
+                    raise ValueError('请核对安全帽检测模型的类别映射，须区分已戴安全帽和未戴安全帽。')
+                head_labels[data['node_key']] = mapped
             if model and operation == 'crop':
                 crop_labels[data['node_key']] = {t: model.label_mapping.get(label, label)
                                                  for t, label in zip(targets, data['labels'])}
+        if operation == 'ai_review' and data['labels'] == list(HELMET_LABELS):
+            for edge in workflow['edges']:
+                if edge['target'] == data['node_key'] and edge['source'] in head_labels:
+                    data['labels'] = head_labels[edge['source']]
         if operation == 'attributes' and data.get('attribute_templates'):
             # Crop metadata uses the mapped class name, which can differ from the requested target.
             inputs = [e['source'] for e in workflow['edges'] if e['target'] == data['node_key']]
@@ -604,6 +655,8 @@ async def chat_workflow(db, project, request: WorkflowAiChatRequest) -> dict:
                     workflow = _sanitize_generated_workflow(example, set(models))
                     answer = '已提供内置示例，请检查模型和节点设置。'
                 _validate_workflow_models(workflow, models, project_snapshot, current_workflow)
+                if _wearing_request(instruction):
+                    answer = '已将安全帽佩戴状态标注和 AI 审核分成独立节点。'
                 return dict(action='apply_workflow', reply=answer.strip(), workflow=workflow)
             except HTTPException as exc:
                 last_error = str(exc.detail)[:600]

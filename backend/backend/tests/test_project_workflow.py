@@ -310,6 +310,41 @@ async def test_workflow_preannotation_feeds_ai_review(client,auth_headers,work_e
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize('observed,expected', [('未戴安全帽','approved'),('已戴安全帽','pending'),(None,'pending')])
+async def test_helmet_head_annotation_keeps_detector_class_and_reviews_both_classes(work_env,monkeypatch,observed,expected):
+    from schemas.project_work import WorkflowCreate
+    from services import project_work, project_workflow
+    env=work_env
+    env.project.task_type='detection'
+    env.project.label_schema={'labels':['person']}
+    await env.db.commit()
+    labels=['yolov5head','yolov5nohead']
+    boxes=[dict(label='yolov5nohead',x=1,y=2,width=4,height=5,score=.98)]
+    async def detect(*args,**kwargs):
+        return {'boxes':boxes}
+    async def audit(config,content,detected,scope,*args):
+        assert detected==boxes and scope==labels
+        row=dict(index=0,verdict='pass',reason='头部位置正确')
+        if observed:row['wearing']=observed
+        return dict(boxes=[row],completeness='pass',negative='uncertain',reason='完整')
+    monkeypatch.setattr(project_work,'infer',detect)
+    monkeypatch.setattr(project_work,'audit_image',audit)
+    flow=await project_workflow.create(env.db,env.project,WorkflowCreate(steps=[
+        dict(operation='preannotate',model_id=env.models[0].id,labels=labels),
+        dict(operation='ai_review',model_id=env.models[1].id,labels=labels),
+    ],follow_uploads=True),env.user.id)
+    async with httpx.AsyncClient() as worker_client:
+        assert await project_work.process_one(env.sessions,worker_client)
+        assert await project_work.process_one(env.sessions,worker_client)
+    async with env.sessions() as db:
+        annotation=await db.scalar(select(Annotation).where(Annotation.asset_id==env.asset.id))
+        assert annotation.annotation_data=={'boxes':boxes,'negative':False}
+        assert annotation.review_status==expected
+        item=await db.scalar(select(ProjectWorkItem).where(ProjectWorkItem.job_id==flow[-1].id))
+        assert item.result['approved']==(expected=='approved')
+
+
+@pytest.mark.asyncio
 async def test_crop_preserves_existing_detection_annotations(work_env):
     from services.project_work import save_crop_source_boxes
     env=work_env

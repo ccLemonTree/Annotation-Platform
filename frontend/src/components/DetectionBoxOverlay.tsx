@@ -1,6 +1,6 @@
 import { useState } from 'react';
 import type { Keypoint } from './detectionEditor';
-import { labelColor } from './detectionEditor';
+import { detectionLabel, labelColor } from './detectionEditor';
 
 export interface DetectionBoxItem {
   label: string;
@@ -100,7 +100,7 @@ export function DetectionBoxOverlay({
             const color = neutral ? '#aeb7c6' : labelColor(box.label, labels);
             const prefix = showIndex ? `${index + 1} · ` : '';
             const suffix = showScore && typeof box.score === 'number' ? ` ${(box.score * 100).toFixed(1)}%` : '';
-            const text = `${prefix}${box.label}${suffix}`;
+            const text = `${prefix}${detectionLabel(box.label)}${suffix}`;
             const textX = Math.max(0, Math.min(box.x, w - Math.min(w * 0.5, fontSize * text.length * 0.6)));
             const textY = Math.max(fontSize, box.y - 4);
             return (

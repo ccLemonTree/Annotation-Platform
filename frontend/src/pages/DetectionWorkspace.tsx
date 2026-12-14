@@ -10,7 +10,7 @@ import { AnnotationCropLabelSelect, AnnotationImageKindSelect, AnnotationSourceV
 import useAnnotationImage from '../components/useAnnotationImage';
 import type {ImageView} from '../components/useAnnotationImageView';
 import useFittedImageColumn from '../components/useFittedImageColumn';
-import { draftHistory, changeDraft, undoDraft, redoDraft, duplicatePairs, labelColor, translateKeypoints, nextMissingKeypoint } from '../components/detectionEditor';
+import { draftHistory, changeDraft, undoDraft, redoDraft, duplicatePairs, detectionLabel, labelColor, translateKeypoints, nextMissingKeypoint } from '../components/detectionEditor';
 import type { Box, Draft, DetectionTool } from '../components/detectionEditor';
 import apiClient from '../api/client';
 import { getAssetNeighbors, getAssets, getProjectAssetCollections, readAssetImageKind, readKeypointStatus } from '../api/assets';
@@ -551,7 +551,7 @@ export default function DetectionWorkspace({initial,cropLabels,imageView,setImag
           ...(keypoints.length ? [{value:'keypoint' as const,label:'标注关键点（K）'}] : [])]} />
       {tool === 'keypoint' && !!activePoint && <Select aria-label="当前关键点" value={activePoint} onChange={name => {setSelected(selected);setPointName(name);}}
         disabled={drawing || readonly} options={keypoints.map(name=>({value:name,label:name}))} />}
-      <Select aria-label="框类别" value={label} onChange={setLabel} options={labels.map(l => ({ value: l, label: l }))} />
+      <Select aria-label="框类别" value={label} onChange={setLabel} options={labels.map(l => ({ value: l, label: detectionLabel(l) }))} />
       {isAdmin&&!!labels.length&&!pendingCategories&&<Button disabled={!project||readonly||busy||drawing||dirty} onClick={()=>void openLabels()}>设置类别</Button>}
       <Button type={dirty ? 'default' : 'primary'} loading={busy} disabled={!asset || readonly || !dirty || drawing || !labels.length || invalidLabels} onClick={save}>保存标注</Button>
       <Button type={dirty && canApprove ? 'primary' : 'default'} aria-label="审核通过" aria-keyshortcuts="R" loading={busy && canApprove} disabled={!canApprove} onClick={() => void review(true)}>{dirty ? '保存并通过（R）' : '审核通过（R）'}</Button>
@@ -610,9 +610,9 @@ export default function DetectionWorkspace({initial,cropLabels,imageView,setImag
           change({...draft.present,boxes:[...boxes,{x:0,y:0,width:Math.min(100,width),height:Math.min(100,height),label}],negative:false});
           setSelected(boxes.length);requestAnimationFrame(()=>document.getElementById('box-coordinate-x')?.focus());
         }} style={{marginBottom:8}}>新增框</Button>
-        {boxes.map((b, i) => <Button key={i} block style={{ marginBottom: 6 }} type={i === selected ? 'primary' : 'default'} onClick={() => selectBox(i)}><span aria-hidden="true" style={{display:'inline-block',width:12,height:12,background:labelColor(b.label, labels),border:'1px solid #333',marginRight:8}}/>{i + 1} · {b.label}{!!keypoints.length && ` · ${b.keypoints?.filter(point => point.visibility && keypoints.includes(point.name)).length ?? 0}/${keypoints.length} 关键点`}</Button>)}
+        {boxes.map((b, i) => <Button key={i} block style={{ marginBottom: 6 }} type={i === selected ? 'primary' : 'default'} onClick={() => selectBox(i)}><span aria-hidden="true" style={{display:'inline-block',width:12,height:12,background:labelColor(b.label, labels),border:'1px solid #333',marginRight:8}}/>{i + 1} · {detectionLabel(b.label)}{!!keypoints.length && ` · ${b.keypoints?.filter(point => point.visibility && keypoints.includes(point.name)).length ?? 0}/${keypoints.length} 关键点`}</Button>)}
         {selected >= 0 && boxes[selected] && <Space orientation="vertical">
-          <Select aria-label="选中框类别" disabled={readonly} value={boxes[selected].yolo_class_id===undefined?boxes[selected].label:undefined} placeholder={boxes[selected].label} onChange={v => edit('label', v)} options={[...new Set([...labels, ...(boxes[selected].yolo_class_id===undefined?[boxes[selected].label]:[])])].map(l => ({ value: l, label: l, disabled: !labels.includes(l) }))} />
+          <Select aria-label="选中框类别" disabled={readonly} value={boxes[selected].yolo_class_id===undefined?boxes[selected].label:undefined} placeholder={boxes[selected].label} onChange={v => edit('label', v)} options={[...new Set([...labels, ...(boxes[selected].yolo_class_id===undefined?[boxes[selected].label]:[])])].map(l => ({ value: l, label: detectionLabel(l), disabled: !labels.includes(l) }))} />
           {(['x', 'y', 'width', 'height'] as const).map(k => <label key={k}>{{x:'X',y:'Y',width:'宽',height:'高'}[k]}（px） <InputNumber id={k==='x'?'box-coordinate-x':undefined} aria-label={`框${k}`} disabled={readonly}
             value={boxes[selected][k]} min={k === 'x' || k === 'y' ? 0 : 1} onChange={v => edit(k, v)} /></label>)}
           {(boxes[selected].labels?.length ?? 0) > 1 && <div>标签 {boxes[selected].labels?.join('、')}</div>}

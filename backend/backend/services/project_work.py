@@ -22,7 +22,7 @@ from schemas.model_service import ModelServiceConfig
 from services.annotations import IMAGE_FIELDS, save_annotation, record_event, register_detection_labels, review
 from services.image_library import iter_id_conditions
 from models.automation import AutomationItem
-from services.automation_review import audit_image, auto_pass
+from services.automation_review import audit_image, auto_pass, is_helmet_pair
 from services.image_semantics import model_snapshot, validate_snapshots, caption, classify_image, embedding, PREPROCESSING
 from services.annotation_scope import crops_only,eligible_assets,require_annotation_asset
 from services.model_inference import infer,supports_prompt
@@ -587,6 +587,11 @@ async def finish_detection_annotation(db,work,project,asset,result):
         return result
     if work['operation']=='preannotate':
         if 'boxes' in result:
+            # Register both choices before the first crop reaches review, even if it contains only one class.
+            mapping=work['model']['config'].get('label_mapping') or {}
+            selected=[mapping.get(label,label) for label in work['options'].get('labels') or []]
+            if is_helmet_pair(selected):
+                await register_detection_labels(db,project,[{'label':label} for label in selected])
             result.update(await save_crop_source_boxes(db,asset,result.pop('boxes'),work['user_id']))
         return result
     if 'evidence' not in result:
@@ -1196,8 +1201,13 @@ async def process_one(sessions,client):
             elif work['operation']=='ai_review':
                 boxes=work['annotation_data'].get('boxes')
                 req_labels = options.get('labels') or []
-                if not boxes or work['review_state'].get('status')!='pending':
+                if not boxes and is_helmet_pair(req_labels):
+                    result={'reason':'无头部框，无法判断是否佩戴安全帽，需人工审核'}
+                elif not boxes or work['review_state'].get('status')!='pending':
                     result={'reason':'待审核的正样本才执行 AI 审核，负样本由人工审核'}
+                elif (is_helmet_pair(req_labels)
+                      and any(box['label'] not in req_labels for box in boxes)):
+                    result={'reason':'存在佩戴状态以外的标注框，保留原标注并转人工审核'}
                 elif any(label not in labels for label in req_labels) or any(box['label'] not in labels for box in boxes):
                     result={'reason':'审核类别与当前项目类别不匹配，保留人工审核'}
                 else:

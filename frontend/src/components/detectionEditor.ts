@@ -57,6 +57,12 @@ export function zoomView(view: View, point: { x: number; y: number }, factor: nu
   return { x: point.x - (point.x - view.x) * w / view.width, y: point.y - (point.y - view.y) * h / view.height, width: w, height: h };
 }
 
+export function detectionLabel(label: string): string {
+  if (label === 'yolov5head') return '已戴安全帽';
+  if (label === 'yolov5nohead') return '未戴安全帽';
+  return label;
+}
+
 export function labelColor(label: string, labels: string[] = []) {
   const index = labels.indexOf(label);
   if (index >= 0) return `hsl(${index * 137.508 % 360} 90% 60%)`;
