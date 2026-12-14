@@ -227,13 +227,63 @@ def test_template_recovers_from_repeated_refusal_without_changing_chat(client, a
             assert attributes['attribute_templates'][0]['config']['fields'][0]['key']=='helmet'
 
 
-def test_attribute_review_is_not_box_review(client, assistant):
+@pytest.mark.parametrize('explicit_edges', [False, True])
+def test_repeated_box_review_after_attributes_is_repaired(client, assistant, explicit_edges):
     project_id, vision, headers, replies, requests = assistant
-    attr = {'operation':'attributes','model_id':vision}
-    replies.extend([{'action':'apply_workflow','reply':'复核','workflow':{'steps':steps}} for steps in (
-        [attr, {'operation':'ai_review','model_id':vision}], [{**attr,'review_attributes':True}])])
+    steps = [
+        {'node_key':'people', 'operation':'crop', 'labels':['person']},
+        {'node_key':'ppe', 'operation':'attributes', 'model_id':vision, 'attribute_templates':[
+            {'id':'hat','name':'安全帽','config':{'target_label':'person','fields':[{'key':'helmet','name':'安全帽'}]}}]},
+        {'node_key':'check', 'operation':'ai_review', 'model_id':vision},
+    ]
+    graph = {'steps':steps}
+    if explicit_edges:
+        steps.append({'node_key':'next','operation':'img_filter','img_filter_config':{'min_width':32}})
+        graph['edges'] = [{'source':a,'target':b} for a,b in
+                          [('__input__','people'),('people','ppe'),('ppe','check'),('check','next')]]
+    replies.extend([{'action':'apply_workflow','reply':'复核','workflow':graph}] * 2)
     res = client.post(f'/api/projects/{project_id}/workflows/ai/chat', headers=headers, json={
-        'mode':'generate','messages':[{'role':'user','content':'对属性做二次复核'}]})
+        'messages':[{'role':'user','content':'生成流程：先检测人，并把人裁剪出来，再检测有没有戴安全帽，再交由 AI 审核'}]})
     assert res.status_code==200, res.text
-    assert 'review_attributes' in requests[-1][-1]['content']
-    assert res.json()['workflow']['steps'][0]['review_attributes']
+    assert len(requests)==1
+    plan = res.json()['workflow']
+    assert [s['node_key'] for s in plan['steps']]==['people','ppe']+(['next'] if explicit_edges else [])
+    assert plan['steps'][1]['review_attributes'] and plan['steps'][1]['model_id']==vision
+    assert plan['steps'][1]['attribute_templates'][0]['id']=='hat'
+    edges = [(e['source'], e['target']) for e in plan['edges']]
+    assert edges == ([('__input__','people'),('people','ppe'),('ppe','next')] if explicit_edges else [('people','ppe')])
+    assert '属性' in str(plan['warnings'])
+
+
+def test_box_review_after_preannotation_is_preserved(client, assistant):
+    _, vision, headers, replies, _ = assistant
+    replies.append({'steps':[{'operation':'preannotate'}, {'operation':'ai_review','model_id':vision}]})
+    res = client.post('/api/workflow-templates/ai/generate',headers=headers,json={'prompt':'审核检测框'})
+    assert res.status_code==200, res.text
+    assert [s['operation'] for s in res.json()['steps']]==['preannotate','ai_review']
+
+
+def test_helmet_review_without_template_uses_helmet_instead_of_project_color(client, assistant):
+    project_id, vision, headers, replies, _ = assistant
+    replies.append({'action':'apply_workflow','reply':'已生成','workflow':{'steps':[
+        {'operation':'crop','labels':['person']},
+        {'operation':'attributes','model_id':vision},
+        {'operation':'ai_review','model_id':vision},
+    ]}})
+    res = client.post(f'/api/projects/{project_id}/workflows/ai/chat', headers=headers, json={
+        'messages':[{'role':'user','content':'生成流程：检测并裁剪人员，判断是否佩戴安全帽，再由 AI 复核佩戴结果。'}]})
+    assert res.status_code==200, res.text
+    crop, attrs = res.json()['workflow']['steps']
+    assert crop['operation']=='crop' and attrs['review_attributes']
+    assert attrs['attribute_templates'][0]['config']['fields'][0]['key']=='helmet'
+
+
+def test_ambiguous_review_inputs_are_not_silently_merged():
+    from services.workflow_ai import _sanitize_generated_workflow
+    with pytest.raises(ValueError, match='分别处理'):
+        _sanitize_generated_workflow({
+            'steps':[{'node_key':'attrs','operation':'attributes'},
+                     {'node_key':'boxes','operation':'preannotate'},
+                     {'node_key':'review','operation':'ai_review'}],
+            'edges':[{'source':'attrs','target':'review'},{'source':'boxes','target':'review'}],
+        }, set())

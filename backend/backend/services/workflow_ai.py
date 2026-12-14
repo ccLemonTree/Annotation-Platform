@@ -1,6 +1,7 @@
 """AI-assisted workflow DAG orchestration and sandboxed Python script generation."""
 import json
 import re
+from copy import deepcopy
 from types import SimpleNamespace
 from uuid import UUID
 import httpx
@@ -298,6 +299,29 @@ def _sanitize_generated_workflow(raw: dict, valid_model_ids: set[str]) -> dict:
         'edges': cleaned_edges,
     }, context={'ai_draft': True})
     topo_keys, by_key, _, _, resolved_edges = resolve_workflow_dag(validated.steps, validated.edges)
+    # Only fold a box review whose sole input is an attribute result. Both
+    # operations pass the same image downstream, so its outgoing edges survive.
+    folded = set()
+    for key in topo_keys:
+        if by_key[key].operation != 'ai_review':
+            continue
+        sources = {e.source for e in resolved_edges if e.target == key}
+        attributes = [s for s in sources if s in by_key and by_key[s].operation == 'attributes']
+        if not attributes:
+            continue
+        if len(sources) != 1:
+            raise ValueError('请将属性复核与检测框审核分开，分别处理各自的输入')
+        parent = attributes[0]
+        by_key[parent].review_attributes = True
+        folded.add(key)
+        resolved_edges = [
+            e.model_copy(update={'source': parent}) if e.source == key else e
+            for e in resolved_edges if e.target != key
+        ]
+    if folded:
+        edges = {(e.source, e.target, e.source_handle): e for e in resolved_edges}
+        topo_keys, by_key, _, _, resolved_edges = resolve_workflow_dag(
+            [by_key[k] for k in topo_keys if k not in folded], list(edges.values()))
     ordered_steps = []
     for k in topo_keys:
         dumped = by_key[k].model_dump(mode='json', exclude_none=True)
@@ -305,11 +329,13 @@ def _sanitize_generated_workflow(raw: dict, valid_model_ids: set[str]) -> dict:
         ordered_steps.append(dumped)
 
     warnings = raw.get('warnings')
+    warnings = [str(w)[:300] for w in warnings if isinstance(w, (str, int, float))][:5] if isinstance(warnings, list) else []
+    if folded:
+        warnings.insert(0, '已将属性分析后的检测框审核合并为属性二次复核，使用属性节点的模型和判断标准。')
     return {
         'name': validated.name,
         'summary': str(raw.get('summary') or '已根据需求自动编排工作流。').strip()[:1000],
-        'warnings': [str(w)[:300] for w in warnings if isinstance(w, (str, int, float))][:5]
-        if isinstance(warnings, list) else [],
+        'warnings': warnings,
         'steps': ordered_steps,
         'edges': [e.model_dump() for e in resolved_edges],
     }
@@ -419,10 +445,6 @@ def _validate_workflow_models(workflow, models, project, current_workflow):
     prior_steps = current_workflow.get('steps')
     previous = {s['node_key']: s for s in prior_steps if isinstance(s, dict)
                 and isinstance(s.get('node_key'), str)} if isinstance(prior_steps, list) else {}
-    operations = {step['node_key']: step['operation'] for step in workflow['steps']}
-    for edge in workflow['edges']:
-        if operations.get(edge['source']) == 'attributes' and operations[edge['target']] == 'ai_review':
-            raise ValueError('属性复核请在 attributes 设置 review_attributes:true，不要接检测框 ai_review')
     for data in workflow['steps']:
         if data['operation'] not in MODEL_WORKFLOW_OPERATIONS:
             continue
@@ -502,6 +524,11 @@ async def chat_workflow(db, project, request: WorkflowAiChatRequest) -> dict:
     explicit_plan = request.mode == 'auto' and re.match(
         r'^(?:请|帮我|请帮我)?(?:生成|创建|编排|新建)[^?？]*?(?:工作流|流程)\s*(?:[:：]|[。！!]?$)', instruction)
     allow_chat = request.mode == 'chat' or request.mode == 'auto' and not explicit_plan
+    helmet_request = (
+        (explicit_plan or request.mode == 'generate') and '人' in instruction
+        and re.search(r'(?:裁剪|切图).*安全帽.*(?:审核|复核)', instruction, re.S)
+        and not re.search(r'不要|无需|不需要|不用|别再|取消|只咨询', instruction)
+    )
     llm_timeout = min(max(llm_config.timeout_seconds, 120), 180)
     last_error = ''
     async with httpx.AsyncClient(timeout=llm_timeout, follow_redirects=False) as client:
@@ -531,15 +558,20 @@ async def chat_workflow(db, project, request: WorkflowAiChatRequest) -> dict:
                     raise ValueError('AI 未返回有效的 reply')
                 if allow_chat and (action == 'chat' or request.mode == 'chat'):
                     return dict(action='chat', reply=answer.strip(), workflow=None)
-                if (attempt and action == 'chat' and (explicit_plan or request.mode == 'generate')
-                        and re.search(r'人.*(?:裁剪|切图).*安全帽.*(?:审核|复核)', instruction, re.S)
-                        and not re.search(r'不要|无需|不需要|不用|别再|取消|只咨询', instruction)):
+                if attempt and action == 'chat' and helmet_request:
                     plan = _sanitize_generated_workflow(HELMET_EXAMPLE, set(models))
                     _validate_workflow_models(plan, models, project_snapshot, current_workflow)
                     return dict(action='apply_workflow', reply='已应用内置安全帽复核示例，请检查模型和节点设置。', workflow=plan)
                 if action != 'apply_workflow' or not isinstance(parsed.get('workflow'), dict):
                     raise ValueError('请输出 apply_workflow。没有专用模型时考虑开放词汇检测和视觉属性分析，缺少模型用 model_id:null 返回草稿')
                 workflow = _sanitize_generated_workflow(parsed['workflow'], set(models))
+                if helmet_request:
+                    attrs = [s for s in workflow['steps'] if s['operation'] == 'attributes']
+                    if len(attrs) == 1:
+                        attrs[0]['review_attributes'] = True
+                        if not attrs[0].get('attribute_templates'):
+                            attrs[0]['attribute_templates'] = deepcopy(HELMET_EXAMPLE['steps'][1]['attribute_templates'])
+                            workflow['warnings'].append('已补充安全帽佩戴模板，头部不可见时需人工复核。')
                 _validate_workflow_models(workflow, models, project_snapshot, current_workflow)
                 return dict(action='apply_workflow', reply=answer.strip(), workflow=workflow)
             except HTTPException as exc:
