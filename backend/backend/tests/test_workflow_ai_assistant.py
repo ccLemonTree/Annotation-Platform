@@ -186,7 +186,7 @@ async def test_helmet_plan_after_refusal(client, assistant, test_db, detector, e
                     {'key':'helmet','name':'安全帽','options':['已佩戴','未佩戴']}]}}]},
         ]}}])
     res = client.post(f'/api/projects/{project_id}/workflows/ai/chat', headers=headers, json={
-        'messages':[{'role':'user','content':'生成流程：先检测人，把人裁剪出来，再检测有没有戴安全帽，再交由AI审核'}]})
+        'messages':[{'role':'user','content':'生成流程：先检测人，把人裁剪出来，判断是否佩戴安全帽，再复核佩戴属性'}]})
     assert res.status_code == 200, res.text
     assert res.json()['action'] == 'apply_workflow'
     plan = res.json()['workflow']
@@ -221,38 +221,59 @@ def test_template_recovers_from_repeated_refusal_without_changing_chat(client, a
         if mode=='chat':
             assert plan is None
         else:
-            crop, attributes = plan['steps']
+            crop, boxes, review = plan['steps']
             assert crop['model_id'] is None and crop['operation']=='crop'
-            assert attributes['review_attributes'] and attributes['model_id']==vision
-            assert attributes['attribute_templates'][0]['config']['fields'][0]['key']=='helmet'
+            assert boxes['operation']=='preannotate' and boxes['labels']==['helmet']
+            assert review['operation']=='ai_review' and review['model_id']==vision
+            assert '待配置' in str(plan['warnings'])
 
 
-@pytest.mark.parametrize('explicit_edges', [False, True])
-def test_repeated_box_review_after_attributes_is_repaired(client, assistant, explicit_edges):
+@pytest.mark.parametrize('with_review', [False, True])
+def test_helmet_box_review_never_becomes_attribute_check(client, assistant, with_review):
     project_id, vision, headers, replies, requests = assistant
-    steps = [
-        {'node_key':'people', 'operation':'crop', 'labels':['person']},
-        {'node_key':'ppe', 'operation':'attributes', 'model_id':vision, 'attribute_templates':[
-            {'id':'hat','name':'安全帽','config':{'target_label':'person','fields':[{'key':'helmet','name':'安全帽'}]}}]},
-        {'node_key':'check', 'operation':'ai_review', 'model_id':vision},
-    ]
-    graph = {'steps':steps}
-    if explicit_edges:
-        steps.append({'node_key':'next','operation':'img_filter','img_filter_config':{'min_width':32}})
-        graph['edges'] = [{'source':a,'target':b} for a,b in
-                          [('__input__','people'),('people','ppe'),('ppe','check'),('check','next')]]
-    replies.extend([{'action':'apply_workflow','reply':'复核','workflow':graph}] * 2)
+    steps = [{'operation':'crop', 'labels':['person']},
+             {'operation':'attributes', 'model_id':vision, 'review_attributes':True}]
+    if with_review:
+        steps.append({'operation':'ai_review', 'model_id':vision})
+    replies.extend([{'action':'apply_workflow', 'reply':'已合并为属性复核',
+                     'workflow':{'steps':steps, 'summary':'属性复核'}}] * 2)
     res = client.post(f'/api/projects/{project_id}/workflows/ai/chat', headers=headers, json={
         'messages':[{'role':'user','content':'生成流程：先检测人，并把人裁剪出来，再检测有没有戴安全帽，再交由 AI 审核'}]})
     assert res.status_code==200, res.text
-    assert len(requests)==1
     plan = res.json()['workflow']
-    assert [s['node_key'] for s in plan['steps']]==['people','ppe']+(['next'] if explicit_edges else [])
-    assert plan['steps'][1]['review_attributes'] and plan['steps'][1]['model_id']==vision
-    assert plan['steps'][1]['attribute_templates'][0]['id']=='hat'
-    edges = [(e['source'], e['target']) for e in plan['edges']]
-    assert edges == ([('__input__','people'),('people','ppe'),('ppe','next')] if explicit_edges else [('people','ppe')])
-    assert '属性' in str(plan['warnings'])
+    assert [s['operation'] for s in plan['steps']]==['crop','preannotate','ai_review']
+    assert plan['steps'][-1]['model_id']==vision
+    assert not any(s['review_attributes'] for s in plan['steps'])
+    assert '属性复核' not in res.text
+    assert len(requests)==2 and 'ai_review' in requests[-1][-1]['content']
+
+
+@pytest.mark.parametrize('legacy', [False, True])
+def test_both_operations_retry_miswired_review_without_losing_settings(client, assistant, legacy):
+    project_id, vision, headers, replies, requests = assistant
+    steps = [
+        {'node_key':'people','operation':'crop','labels':['person']},
+        {'node_key':'boxes','operation':'preannotate','labels':['helmet']},
+        {'node_key':'attrs','operation':'attributes','model_id':vision},
+        {'node_key':'check','operation':'ai_review','model_id':vision,'auto_approve_confidence':0.95},
+    ]
+    prompt = '检测并裁剪人员，做颜色属性分析，预标注安全帽并执行 AI 审核'
+    for graph in [{'steps':steps}, {'steps':steps, 'edges':[
+            {'source':'people','target':'attrs'}, {'source':'people','target':'boxes'},
+            {'source':'boxes','target':'check'}]}]:
+        replies.append(graph if legacy else {'action':'apply_workflow','reply':'两个分支','workflow':graph})
+    if legacy:
+        res = client.post(f'/api/projects/{project_id}/workflows/ai/generate',headers=headers,json={'prompt':prompt})
+    else:
+        res = client.post(f'/api/projects/{project_id}/workflows/ai/chat',headers=headers,json={
+            'mode':'generate','messages':[{'role':'user','content':prompt}]})
+    assert res.status_code==200, res.text
+    assert len(requests)==2 and 'preannotate' in requests[-1][-1]['content']
+    plan = res.json() if legacy else res.json()['workflow']
+    nodes = {s['node_key']:s for s in plan['steps']}
+    assert not nodes['attrs']['review_attributes'] and not nodes['attrs'].get('attribute_templates')
+    assert nodes['check']['operation']=='ai_review' and nodes['check']['auto_approve_confidence']==0.95
+    assert [e['source'] for e in plan['edges'] if e['target']=='check']==['boxes']
 
 
 def test_box_review_after_preannotation_is_preserved(client, assistant):
@@ -268,7 +289,6 @@ def test_helmet_review_without_template_uses_helmet_instead_of_project_color(cli
     replies.append({'action':'apply_workflow','reply':'已生成','workflow':{'steps':[
         {'operation':'crop','labels':['person']},
         {'operation':'attributes','model_id':vision},
-        {'operation':'ai_review','model_id':vision},
     ]}})
     res = client.post(f'/api/projects/{project_id}/workflows/ai/chat', headers=headers, json={
         'messages':[{'role':'user','content':'生成流程：检测并裁剪人员，判断是否佩戴安全帽，再由 AI 复核佩戴结果。'}]})
@@ -287,3 +307,58 @@ def test_ambiguous_review_inputs_are_not_silently_merged():
                      {'node_key':'review','operation':'ai_review'}],
             'edges':[{'source':'attrs','target':'review'},{'source':'boxes','target':'review'}],
         }, set())
+
+
+@pytest.mark.parametrize('instruction', ['只分析车辆颜色属性', '不需要 AI 审核，只保留属性分析'])
+def test_attribute_only_does_not_enable_review(client, assistant, instruction):
+    project_id, vision, headers, replies, _ = assistant
+    replies.append({'action':'apply_workflow','reply':'分析属性','workflow':{'steps':[
+        {'operation':'attributes','model_id':vision},
+    ]}})
+    res = client.post(f'/api/projects/{project_id}/workflows/ai/chat', headers=headers, json={
+        'mode':'refine','messages':[{'role':'user','content':instruction}]})
+    assert res.status_code == 200, res.text
+    attrs, = res.json()['workflow']['steps']
+    assert attrs['operation']=='attributes' and not attrs['review_attributes']
+
+
+def test_refine_retries_missing_review_preserving_attributes(client, assistant):
+    project_id, vision, headers, replies, requests = assistant
+    attrs = {'node_key':'color','operation':'attributes','model_id':vision,'attribute_prompt':'只看衣服'}
+    boxes = {'node_key':'boxes','operation':'preannotate','labels':['person']}
+    review = {'node_key':'check','operation':'ai_review','model_id':vision}
+    canvas = {'steps':[attrs, boxes], 'edges':[{'source':'__input__','target':k} for k in ('color','boxes')]}
+    replies.extend([{'action':'apply_workflow','reply':'改为二次复核','workflow':{
+        **canvas, 'steps':[{**attrs,'review_attributes':True}, boxes]}},
+        {'action':'apply_workflow','reply':'已单独审核','workflow':{'steps':[attrs,boxes,review],
+         'edges':[*canvas['edges'], {'source':'boxes','target':'check'}]}}])
+    res = client.post(f'/api/projects/{project_id}/workflows/ai/chat',headers=headers,json={
+        'mode':'refine','current_workflow':canvas,
+        'messages':[{'role':'user','content':'保留属性分析，给已有人员预标注加 AI 审核'}]})
+    assert res.status_code == 200, res.text
+    assert len(requests)==2
+    plan = res.json()['workflow']
+    assert [s['operation'] for s in plan['steps']]==['attributes','preannotate','ai_review']
+    assert plan['steps'][0]['attribute_prompt']=='只看衣服' and not plan['steps'][0]['review_attributes']
+
+
+@pytest.mark.asyncio
+async def test_helmet_review_fallback_selects_separate_models(client, assistant, test_db):
+    project_id, vision, headers, replies, _ = assistant
+    def detector(key, label):
+        model = ModelService(tenant_id=1, key=key, name=key, kind='detection', protocol='model_service',
+            base_url='http://model.invalid', endpoint='/detect/'+key, enabled=True, labels=[label])
+        test_db.add(model)
+        return model
+    people = detector('sam3', 'sam3_Person')
+    helmets = detector('helmets', '安全帽')
+    await test_db.commit()
+    replies.extend(['缺少模型'] * 2)
+    res = client.post(f'/api/projects/{project_id}/workflows/ai/chat',headers=headers,json={
+        'messages':[{'role':'user','content':'生成流程：检测并裁剪人员，预标注安全帽检测框，再由 AI 审核检测框。'}]})
+    assert res.status_code == 200, res.text
+    plan = res.json()['workflow']
+    assert [s['model_id'] for s in plan['steps']]==[str(people.id),str(helmets.id),vision]
+    assert plan['steps'][1]['labels']==['安全帽']
+    assert [(e['source'],e['target']) for e in plan['edges']]==[('people','boxes'),('boxes','review')]
+    WorkflowTemplateCreate.model_validate({key:plan[key] for key in ('name','steps','edges')})
