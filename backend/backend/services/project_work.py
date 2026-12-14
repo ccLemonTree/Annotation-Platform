@@ -1183,7 +1183,10 @@ async def process_one(sessions,client):
                 result=await quality_analyze(config,content,options['prompt'],client)
             elif work['operation']=='attributes':
                 result={'attributes':await analyze(config,content,options['attribute_schema'],client,example=reference,
-                    prompt=options.get('prompt',''),attribute_prompt=options.get('attribute_prompt',''))}
+                    prompt=options.get('prompt',''),attribute_prompt=options.get('attribute_prompt',''),
+                    review=options.get('review_attributes',False))}
+                if options.get('review_attributes'):
+                    result['attribute_review']='manual' if any(v['value'] is None for v in result['attributes'].values()) else 'agreed'
                 if attribute_template_id:result['attribute_template_id']=attribute_template_id
             elif work['operation']=='index':
                 vector=await embedding(config,content=content,client=client)

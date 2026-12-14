@@ -211,6 +211,8 @@ async def create(db, project, request, user_id):
             from services.keypoint_preannotation import workflow_keypoint_names
             job.options['project_keypoints'] = workflow_keypoint_names(project, step.keypoint_names, protocol)
         if step.operation == 'attributes':
+            if step.review_attributes and protocol != 'openai_chat':
+                raise HTTPException(400, f'步骤「{step_label}」属性复核需要视觉对话模型')
             if protocol not in ('openai_chat', 'jev_decide'):
                 raise HTTPException(400, f'步骤「{step_label}」请选择视觉对话或 JEV Choice 模型')
             if step.attribute_templates:

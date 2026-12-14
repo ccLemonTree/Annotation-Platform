@@ -100,7 +100,9 @@ def parse_attributes(text,config):
     return values
 
 
-async def analyze(config,content,schema,client,example=None,prompt='',attribute_prompt=''):
+async def analyze(config,content,schema,client,example=None,prompt='',attribute_prompt='',review=False):
+    if review and config.protocol!='openai_chat':
+        raise HTTPException(400,'属性复核需要视觉对话模型')
     if config.protocol=='jev_decide':
         if prompt.strip() or attribute_prompt.strip():raise HTTPException(400,'JEV choice协议不支持自由提示词，请使用属性判断说明和可选值')
         definition=AttributeSchema.model_validate(schema)
@@ -141,7 +143,19 @@ async def analyze(config,content,schema,client,example=None,prompt='',attribute_
         text=choice['message']['content']
         if not isinstance(text,str):raise ValueError()
     except (KeyError,IndexError,TypeError,ValueError):raise HTTPException(502,'属性输出缺失或被截断，请缩小属性配置后重试') from None
-    return parse_attributes(text,schema)
+    values=parse_attributes(text,schema)
+    if review:
+        # The second pass sees the image and criteria, never the first answer.
+        checked=await analyze(config,content,schema,client,example=example,attribute_prompt=attribute_prompt,
+            prompt=prompt+'\n独立复核每项属性。只依据当前目标的可见证据，排除邻近目标干扰，证据不足返回 null。')
+        for key,first in values.items():
+            second=checked[key]
+            agreed=first['value'] is not None and first['value']==second['value']
+            verdict='AI 复核一致' if agreed else '需人工复核'
+            evidence='；'.join(f"{name} {item['value'] or '无法判断'}（{item['reason']}）"[:230]
+                              for name,item in (('初判',first),('复核',second)))
+            values[key]={'value':first['value'] if agreed else None,'reason':f'{verdict}。{evidence}'}
+    return values
 
 
 def validate_choice_schema(definition,example=None):

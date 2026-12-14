@@ -267,10 +267,14 @@ async def run_dry_run(db, project, request: WorkflowDryRunRequest) -> dict:
                                 if not project_attr_def:
                                     raise HTTPException(400, '请先配置目标与属性后再试运行属性分析')
                                 schema = AttributeSchema.model_validate(project_attr_def).model_dump()
-                            attrs = await analyze_attributes(cfg, content, schema, client, prompt=step.prompt, attribute_prompt=step.attribute_prompt)
+                            attrs = await analyze_attributes(cfg, content, schema, client, prompt=step.prompt, attribute_prompt=step.attribute_prompt,
+                                                             review=step.review_attributes)
                             next_sim = {**sim, 'attributes': attrs}
                             routed_outputs.append(({'default'}, [next_sim]))
-                            item_summaries.append({'name': sim['original_name'], 'passed': True, 'reason': f'识别 {len(attrs)} 项属性', 'attributes': attrs})
+                            reason = f'识别 {len(attrs)} 项属性'
+                            if step.review_attributes:
+                                reason += '，需人工复核' if any(v['value'] is None for v in attrs.values()) else '，AI 复核一致'
+                            item_summaries.append({'name': sim['original_name'], 'passed': True, 'reason': reason, 'attributes': attrs})
                         elif op == 'preannotate_keypoints':
                             boxes = sim['boxes']
                             if not boxes and sim.get('crop_target_box'):

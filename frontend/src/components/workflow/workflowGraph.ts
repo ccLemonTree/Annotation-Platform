@@ -274,7 +274,7 @@ export function summarizeStep(step: WorkflowStep, models: ModelService[]): { sub
   const op = step.operation;
   if (MODEL_OPERATIONS.has(op)) {
     const model = models.find(m => m.id === step.model_id);
-    if (!step.model_id) return { subtitle: '未选择推理模型', warning: '请选择模型' };
+    if (!step.model_id) return { subtitle: '未选择推理模型', warning: '待配置模型，点击选择' };
     if (!model) return { subtitle: `模型 ${step.model_id.slice(0, 8)}`, warning: '模型不可用' };
     const extra = op === 'crop'
       ? `外扩 ${Math.round((step.expansion ?? 0.2) * 100)}%`
@@ -283,7 +283,7 @@ export function summarizeStep(step: WorkflowStep, models: ModelService[]): { sub
         : step.prompt
           ? step.prompt.slice(0, 22) + (step.prompt.length > 22 ? '…' : '')
           : '';
-    return { subtitle: [model.name, extra].filter(Boolean).join(' · ') };
+    return { subtitle: [model.name, step.review_attributes && 'AI 二次复核', extra].filter(Boolean).join(' · ') };
   }
   if (op === 'branch') {
     const branches = step.branch_config?.branches || [];

@@ -88,6 +88,7 @@ export interface WorkflowStep {
   model_id?: string | null;
   prompt?: string;
   attribute_prompt?: string;
+  review_attributes?: boolean;
   labels?: string[];
   confidence?: number;
   expansion?: number;
@@ -244,6 +245,7 @@ export interface WorkItem {
     skipped_annotated_count?: number;
     attribute_template_id?: string;
     attribute_skipped?: boolean;
+    attribute_review?: 'agreed' | 'manual';
     attributes?: import('./objectAttributes').AttributeValues;
     detected_count?: number;
     filtered_count?: number;

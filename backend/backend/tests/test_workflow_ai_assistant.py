@@ -154,3 +154,86 @@ def test_chat_request_message_limits(client, assistant, messages):
     response = client.post(f'/api/projects/{project_id}/workflows/ai/chat', headers=headers, json={'messages': messages})
     assert response.status_code == 422
     assert not requests
+
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('detector,expected', [
+    (None, 'person'), ('/detect/sam3', 'sam3_Person'), ('/detect/grounding', 'person'), ('/detect/person', 'person'),
+])
+async def test_helmet_plan_after_refusal(client, assistant, test_db, detector, expected):
+    from pydantic import ValidationError
+    from schemas.project_work import WorkflowCreate, WorkflowDryRunRequest
+    project_id, vision, headers, replies, requests = assistant
+    def add(endpoint, labels, enabled=True):
+        model = ModelService(tenant_id=1, key=endpoint, name=endpoint, kind='detection', protocol='model_service',
+            base_url='http://model.invalid', endpoint=endpoint, enabled=enabled, labels=labels)
+        test_db.add(model)
+        return model
+    add('/detect/offline', ['person'], False)
+    unrelated = add('/detect/fire', ['fire'])
+    if detector == '/detect/person':
+        add('/detect/sam3', ['sam3_Car'])
+    chosen = add(detector, ['person'] if detector == '/detect/person' else ['car']) if detector else None
+    if detector == '/detect/person':
+        chosen.label_mapping = {'person':'人员'}
+    await test_db.commit()
+    replies.extend([{'action':'chat', 'reply':'缺少人员模型，无法生成工作流'}, {
+        'action':'apply_workflow', 'reply':'已编排', 'workflow':{'name':'安全帽', 'steps':[
+            {'operation':'crop', 'labels':['person'], 'model_id':str(unrelated.id)},
+            {'operation':'attributes', 'model_id':vision, 'review_attributes':True, 'attribute_templates':[
+                {'id':'p','name':'安全帽','config':{'target_label':['person'],'fields':[
+                    {'key':'helmet','name':'安全帽','options':['已佩戴','未佩戴']}]}}]},
+        ]}}])
+    res = client.post(f'/api/projects/{project_id}/workflows/ai/chat', headers=headers, json={
+        'messages':[{'role':'user','content':'生成流程：先检测人，把人裁剪出来，再检测有没有戴安全帽，再交由AI审核'}]})
+    assert res.status_code == 200, res.text
+    assert res.json()['action'] == 'apply_workflow'
+    plan = res.json()['workflow']
+    crop, attrs = plan['steps']
+    assert len(requests) == 2 and 'model_id' in requests[-1][-1]['content']
+    assert crop['labels'] == [expected] and attrs['review_attributes']
+    assert crop['prompt'] == ('person' if detector == '/detect/grounding' else '')
+    if detector == '/detect/person':
+        assert attrs['attribute_templates'][0]['config']['target_label'] == ['人员']
+    graph = {key:plan[key] for key in ('steps','edges')}
+    if chosen:
+        assert crop['model_id'] == str(chosen.id)
+        WorkflowCreate.model_validate(graph)
+    else:
+        assert not crop.get('model_id') and '待配置' in str(plan['warnings'])
+        for schema in (WorkflowCreate, WorkflowDryRunRequest, WorkflowTemplateCreate):
+            with pytest.raises(ValidationError, match='需要选择模型'):
+                schema.model_validate({'name':'草稿', **graph} if schema != WorkflowDryRunRequest else graph)
+        crop['model_id'] = str(uuid4())
+        WorkflowCreate.model_validate(graph)
+
+
+def test_template_recovers_from_repeated_refusal_without_changing_chat(client, assistant):
+    _, vision, headers, replies, _ = assistant
+    url = '/api/workflow-templates/ai/chat'
+    text = '生成流程：先检测人，并把人裁剪出来，再检测有没有戴安全帽，再交由AI审核'
+    replies.extend(['没有专用安全帽模型'] * 3)
+    for mode in ('chat', 'auto'):
+        res = client.post(url,headers=headers,json={'mode':mode,'messages':[{'role':'user','content':text}]})
+        assert res.status_code == 200, res.text
+        plan = res.json()['workflow']
+        if mode=='chat':
+            assert plan is None
+        else:
+            crop, attributes = plan['steps']
+            assert crop['model_id'] is None and crop['operation']=='crop'
+            assert attributes['review_attributes'] and attributes['model_id']==vision
+            assert attributes['attribute_templates'][0]['config']['fields'][0]['key']=='helmet'
+
+
+def test_attribute_review_is_not_box_review(client, assistant):
+    project_id, vision, headers, replies, requests = assistant
+    attr = {'operation':'attributes','model_id':vision}
+    replies.extend([{'action':'apply_workflow','reply':'复核','workflow':{'steps':steps}} for steps in (
+        [attr, {'operation':'ai_review','model_id':vision}], [{**attr,'review_attributes':True}])])
+    res = client.post(f'/api/projects/{project_id}/workflows/ai/chat', headers=headers, json={
+        'mode':'generate','messages':[{'role':'user','content':'对属性做二次复核'}]})
+    assert res.status_code==200, res.text
+    assert 'review_attributes' in requests[-1][-1]['content']
+    assert res.json()['workflow']['steps'][0]['review_attributes']

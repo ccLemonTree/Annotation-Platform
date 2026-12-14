@@ -162,6 +162,7 @@ function HistoryConfig({ config }: { config: WorkflowHistoryConfig }) {
                 ...(isModel && (step.prompt || !detection)
                   ? [{ key: 'prompt', label: promptLabel, children: <span style={{ whiteSpace: 'pre-wrap', overflowWrap: 'anywhere' }}>{step.prompt || (step.operation === 'caption' ? '使用模型默认设置' : '未填写')}</span> }]
                   : []),
+                ...(step.review_attributes ? [{key:'review-attributes',label:'属性复核',children:'同一视觉模型独立判断两次'}] : []),
                 ...(step.operation === 'attributes'
                   ? [{ key: 'attribute-prompt', label: '属性核心提示词', children: <span style={{ whiteSpace: 'pre-wrap', overflowWrap: 'anywhere' }}>{step.attribute_prompt || '使用系统默认提示词'}</span> }]
                   : []),
@@ -290,6 +291,7 @@ export default function ProjectProcessingWorkflow({
         model_id: matchedModelId,
         prompt: s.prompt,
         attribute_prompt: s.attribute_prompt,
+        review_attributes: s.review_attributes,
         labels: s.labels ? [...s.labels] : undefined,
         confidence: s.confidence,
         expansion: s.expansion,
@@ -1039,6 +1041,8 @@ export default function ProjectProcessingWorkflow({
                     return (
                       <Space wrap>
                         {template && <Tag color="blue">{template.name}</Tag>}
+                        {item.result.attribute_review === 'manual' && <Tag color="orange">需人工复核</Tag>}
+                        {item.result.attribute_review === 'agreed' && <Tag color="green">AI 复核一致</Tag>}
                         {schema.fields.map(field => {
                           const value = item.result?.attributes?.[field.key];
                           return (

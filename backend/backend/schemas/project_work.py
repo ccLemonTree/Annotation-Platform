@@ -1,7 +1,7 @@
 from collections import deque
 from typing import Literal
 from uuid import UUID
-from pydantic import BaseModel, ConfigDict, Field, StrictInt, model_validator
+from pydantic import BaseModel, ConfigDict, Field, StrictInt, ValidationInfo, model_validator
 from schemas.object_attributes import AttributeSchema
 from schemas.model_service import DEFAULT_DETECTION_CONFIDENCE
 from schemas.automation import FollowUploads
@@ -235,6 +235,7 @@ class WorkflowStep(BaseModel):
     prompt: str = Field(default='', max_length=8000)
     attribute_prompt: str = Field(default='', max_length=8000)
     attribute_templates: list[WorkflowAttributeTemplate] | None = Field(default=None, min_length=1, max_length=30)
+    review_attributes: bool = False
     labels: list[str] = Field(default_factory=list, max_length=100)
     confidence: float = Field(default=DEFAULT_DETECTION_CONFIDENCE, ge=0, le=1)
     expansion: float = Field(default=.2, ge=0, le=1)
@@ -253,11 +254,11 @@ class WorkflowStep(BaseModel):
     script_config: ScriptConfig | None = None
 
     @model_validator(mode='after')
-    def validate_operation(self):
+    def validate_operation(self, info: ValidationInfo):
         if self.node_key and self.node_key == '__input__':
             raise ValueError('节点标识不能使用保留字 __input__')
         if self.operation in MODEL_WORKFLOW_OPERATIONS:
-            if self.model_id is None:
+            if self.model_id is None and not (info.context or {}).get('ai_draft'):
                 raise ValueError(f'步骤「{self.title or OPERATION_TITLES[self.operation]}」需要选择模型')
         else:
             if self.model_id is not None:
@@ -272,8 +273,8 @@ class WorkflowStep(BaseModel):
             if getattr(self, required_field) is None:
                 raise ValueError(f'请完善「{self.title or OPERATION_TITLES[self.operation]}」节点的规则或脚本配置')
 
-        if self.attribute_prompt and self.operation != 'attributes':
-            raise ValueError('属性核心提示词仅适用于目标属性分析')
+        if (self.attribute_prompt or self.review_attributes) and self.operation != 'attributes':
+            raise ValueError('属性核心提示词和属性复核仅适用于目标属性分析')
         if self.attribute_templates:
             if self.operation != 'attributes':
                 raise ValueError('按类别应用模板仅适用于目标属性分析')

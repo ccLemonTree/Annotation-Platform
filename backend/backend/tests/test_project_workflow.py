@@ -820,3 +820,47 @@ async def test_worker_refills_available_slot_while_another_image_is_running(monk
     finally:
         worker.cancel()
         with pytest.raises(asyncio.CancelledError):await worker
+
+
+@pytest.mark.asyncio
+async def test_crop_attribute_review_in_preview_and_worker(client, auth_headers, work_env, monkeypatch):
+    import json
+    from services import model_inference, object_attributes, project_work
+    env = work_env
+    env.models[0].endpoint = '/detect/sam3'
+    await env.db.commit()
+    steps = [
+        dict(operation='crop', model_id=str(env.models[0].id), labels=['sam3_Person']),
+        dict(operation='attributes', model_id=str(env.models[1].id), review_attributes=True,
+             attribute_templates=[dict(id='hat', name='安全帽', config=dict(target_label='person',
+                 fields=[dict(key='helmet', name='安全帽', options=['已佩戴','未佩戴'])]))]),
+    ]
+    calls = []
+    async def respond(client, method, url, **kwargs):
+        if url.endswith('/sam3'):
+            assert 'sam3_Person' in json.loads(kwargs['data']['labels'])
+            return {'detections':[{'class':'sam3_Person','bbox':[1,1,30,36],'score':.98}]}
+        message = json.dumps(kwargs['json']['messages'], ensure_ascii=False)
+        calls.append(message)
+        assert '初判证据' not in message
+        answer = {'helmet':{'value':'未佩戴' if len(calls)==4 else '已佩戴', 'reason':'初判证据'}}
+        return {'choices':[{'message':{'content':json.dumps(answer)}}]}
+    monkeypatch.setattr(model_inference, 'response_json', respond)
+    monkeypatch.setattr(object_attributes, 'response_json', respond)
+    url = f'/api/projects/{env.project.id}/work/workflows'
+    preview = client.post(url+'/dry-run', headers=auth_headers, json={'steps':steps})
+    assert preview.status_code == 200, preview.text
+    attr = preview.json()['nodes'][1]['items'][0]
+    assert 'AI 复核一致' in attr['reason'] and attr['attributes']['helmet']['value']=='已佩戴'
+    assert len(calls)==2 and '独立复核' in calls[1]
+    start = client.post(url, headers=auth_headers, json={'steps':steps})
+    assert start.status_code == 201, start.text
+    async with httpx.AsyncClient() as http:
+        assert await project_work.process_one(env.sessions, http)
+        assert await project_work.process_one(env.sessions, http)
+    async with env.sessions() as db:
+        item = await db.scalar(select(ProjectWorkItem).join(ProjectWorkJob).where(ProjectWorkJob.operation=='attributes'))
+        assert item.status=='completed' and len(calls)==4
+        assert item.result['attribute_review']=='manual'
+        value = item.result['attributes']['helmet']
+        assert value['value'] is None and '未佩戴' in value['reason'] and '已佩戴' in value['reason']

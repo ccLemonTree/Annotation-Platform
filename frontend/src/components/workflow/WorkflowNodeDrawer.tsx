@@ -339,7 +339,10 @@ export default function WorkflowNodeDrawer({
                   if (next?.protocol !== 'openai_chat' && next?.endpoint !== '/detect/grounding' && !requiresPrompt) {
                     nextStep.prompt = '';
                   }
-                  if (next?.protocol === 'jev_decide') nextStep.attribute_prompt = '';
+                  if (next?.protocol === 'jev_decide') {
+                    nextStep.attribute_prompt = '';
+                    nextStep.review_attributes = false;
+                  }
                   onUpdateStep(nextStep);
                 }}
                 options={modelCandidates.map(row => ({
@@ -498,6 +501,15 @@ export default function WorkflowNodeDrawer({
 
             {op === 'attributes' && (
               <>
+                {!jev && <div>
+                  <Checkbox disabled={disabled} checked={!!step.review_attributes}
+                    onChange={e => onUpdateStep({ ...step, review_attributes: e.target.checked })}>
+                    AI 二次复核属性
+                  </Checkbox>
+                  <div><Typography.Text type="secondary">
+                    同一视觉模型对每张图判断两次。结果不一致或看不清的属性保留为空，标记为需人工复核。
+                  </Typography.Text></div>
+                </div>}
                 <div>
                   <Typography.Text style={{ display: 'block', marginBottom: 4 }}>属性模板应用方式</Typography.Text>
                   <Select
