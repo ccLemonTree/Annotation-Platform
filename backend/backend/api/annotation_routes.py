@@ -127,7 +127,7 @@ async def list_annotations(asset_id: UUID | None = None, project_id: UUID | None
     if work_job_id or image_kind!='all':
         if not project:raise HTTPException(422,'按批次或图片类型筛选时需要选择项目')
         from services.project_workflow import dataset_scope
-        conditions.extend(await dataset_scope(db,project,work_job_id,image_kind))
+        conditions.extend(await dataset_scope(db,project,work_job_id,image_kind,pending_review=review_status=='pending'))
     needs_asset_filter = bool(
         (q and q.strip())
         or (project and (work_job_id or image_kind!='all' or scope=='annotation' and (project.label_schema or {}).get('annotation_scope')=='crops'))
@@ -211,6 +211,8 @@ async def delete_annotation(annotation_id: UUID, db: AsyncSession = Depends(get_
 async def review_annotation(annotation_id: UUID, review_data: AnnotationReview,
     db: AsyncSession = Depends(get_db), current_user: User = Depends(get_current_user)):
     annotation, asset = await locked_annotation(db, annotation_id, current_user.tenant_id)
+    if review_data.pending_only and annotation.status_for(review_data.kind) != 'pending':
+        raise HTTPException(409, '此标注已审核，请刷新待审核列表')
     await review(db, annotation, asset, review_data.approved, review_data.review_comment, current_user.id,kind=review_data.kind)
     await db.commit()
     await db.refresh(annotation)

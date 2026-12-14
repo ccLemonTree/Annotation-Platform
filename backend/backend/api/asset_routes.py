@@ -178,7 +178,7 @@ async def asset_conditions(db,project,scope,image_kind,annotation_status=None,la
     if crop_job_id is not None or work_job_id is not None:
         from services.project_workflow import result_job,output_ids
         job=await result_job(db,project,crop_job_id or work_job_id,crop_only=crop_job_id is not None)
-        conditions.append(Asset.id.in_(output_ids(db,job)))
+        conditions.append(Asset.id.in_(output_ids(db,job,pending_review=review_status=='pending')))
     if platform_name is not None or device_name:
         from services.image_library import image_source_condition
         conditions.append(image_source_condition(db,platform_name,device_name,Asset.device_info))
@@ -372,14 +372,21 @@ async def asset_neighbors(asset_id: UUID, response:Response,label:str|None=Query
     if scene:response.headers['X-Asset-Scene-Filter']='1'
     # Compare against the stored timestamp, including SQLite's legacy timestamp representation.
     anchor_created = select(Asset.created_at).where(Asset.id == asset.id).correlate(None).scalar_subquery()
-    ahead = or_(Asset.created_at > anchor_created, and_(Asset.created_at == anchor_created, Asset.id > asset.id))
-    behind = or_(Asset.created_at < anchor_created, and_(Asset.created_at == anchor_created, Asset.id < asset.id))
-    order = select(Asset.id).where(*conditions)
+    # Share one filtered workflow projection between counts and both adjacent lookups.
+    if work_job_id:
+        queue = select(Asset.id, Asset.created_at).where(*conditions).cte('workflow_queue').prefix_with('MATERIALIZED')
+        key, created = queue.c.id, queue.c.created_at
+        conditions = []
+    else:
+        key, created = Asset.id, Asset.created_at
+    ahead = or_(created > anchor_created, and_(created == anchor_created, key > asset.id))
+    behind = or_(created < anchor_created, and_(created == anchor_created, key < asset.id))
+    order = select(key).where(*conditions)
     total, preceding, matched, previous, following = (await db.execute(
-        select(func.count(Asset.id), func.count(Asset.id).filter(ahead),
-            func.count(Asset.id).filter(Asset.id==asset.id),
-            order.where(ahead).order_by(Asset.created_at.asc(),Asset.id.asc()).limit(1).correlate(None).scalar_subquery(),
-            order.where(behind).order_by(*ASSET_ORDER).limit(1).correlate(None).scalar_subquery()).where(*conditions)
+        select(func.count(key), func.count(key).filter(ahead),
+            func.count(key).filter(key==asset.id),
+            order.where(ahead).order_by(created.asc(),key.asc()).limit(1).correlate(None).scalar_subquery(),
+            order.where(behind).order_by(created.desc(),key.desc()).limit(1).correlate(None).scalar_subquery()).where(*conditions)
     )).one()
     if not matched:
         has_filter = bool(review_status or ai_pending or label or crop_label or collection_id or scene or attributes.attribute_key or work_job_id or image_kind != 'all' or keypoint_status != 'all')

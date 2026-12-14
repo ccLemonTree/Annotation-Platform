@@ -43,6 +43,64 @@ def assignments(client,p,ids):
     return client.put(f"/api/projects/{p['project'].id}/assignments",headers=p['admin'],json={'user_ids':ids})
 
 
+@pytest.mark.parametrize('operation,field',[('preannotate_keypoints','annotation_id'),('preannotate','source_annotation_id')])
+async def test_member_reviews_completed_outputs_during_preannotation(client,permissions,test_db,operation,field):
+    from models.project_work import ProjectWorkJob, ProjectWorkItem
+    p=permissions
+    project=p['project']
+    assert assignments(client,p,[3]).status_code==200
+    reviewer=p['peer']
+    job=ProjectWorkJob(project_id=project.id,user_id=1,operation=operation,model={'private':'hidden'},
+        options={'workflow_id':str(uuid4()),'workflow_name':'烟雾根部','workflow_streaming':True,'prompt':'private'})
+    test_db.add(job)
+    await test_db.flush()
+    current=p['annotations'][0]
+    current.annotation_source='auto'
+    test_db.add(ProjectWorkItem(job_id=job.id,asset_id=current.asset_id,status='completed',
+        content_hash='sample',result={field:str(current.id)}))
+    for status in ('running','completed','pending'):
+        asset=Asset(project_id=project.id,original_name=status+'.jpg',blob_path=status+'.jpg',content_hash=status,
+            file_size=10,source_type='upload',width=64,height=48,format='JPEG')
+        test_db.add(asset)
+        await test_db.flush()
+        test_db.add(Annotation(asset_id=asset.id,annotation_data=current.annotation_data,version=1,is_latest=True,review_status='pending'))
+        test_db.add(ProjectWorkItem(job_id=job.id,asset_id=asset.id,status=status,content_hash=status,result={field:str(uuid4())}))
+    await test_db.commit()
+    url=f'/api/projects/{project.id}/preannotation-batches'
+    assert client.get(url,headers=p['user']).status_code==404
+    response=client.get(url,headers=reviewer)
+    assert response.status_code==200 and len(response.json())==1
+    batch=response.json()[0]
+    assert set(batch)=={'id','name','operation','created_at'} and batch['id']==str(job.id)
+    query={'work_job_id':str(job.id),'review_status':'pending'}
+    params={**query,'scope':'annotation','project_id':str(project.id)}
+    assert client.get('/api/annotations',params=params,headers=p['user']).status_code==404
+    rows=client.get('/api/annotations',params=params,headers=reviewer).json()
+    assert rows['total']==1 and rows['items'][0]['id']==str(current.id)
+    assert client.get('/api/assets',params=params,headers=reviewer).json()['total']==1
+    nav=f'/api/assets/{current.asset_id}/neighbors'
+    assert client.get(nav,params=query,headers=reviewer).json()['total']==1
+    review=client.post(f'/api/annotations/{current.id}/review',headers=reviewer,json={'approved':True,'kind':'detection'})
+    assert review.status_code==200,review.text
+    assert client.get(nav,params=query,headers=reviewer).json()['total']==0
+    assert client.get('/api/annotations',params=params,headers=reviewer).json()['total']==0
+    duplicate=client.post(f'/api/annotations/{current.id}/review',headers=reviewer,
+        json={'approved':False,'kind':'detection','pending_only':True})
+    assert duplicate.status_code==409
+    item=await test_db.scalar(select(ProjectWorkItem).where(ProjectWorkItem.job_id==job.id,ProjectWorkItem.status=='running'))
+    written=await test_db.scalar(select(Annotation).where(Annotation.asset_id==item.asset_id))
+    item.status='completed'
+    item.result={field:str(written.id)}
+    await test_db.commit()
+    rows=client.get('/api/annotations',params=params,headers=reviewer).json()
+    assert rows['total']==1 and rows['items'][0]['id']==str(written.id)
+    updated=client.get(nav,params=query,headers=reviewer).json()
+    assert updated['matched'] is False and updated['total']==1
+    assert str(item.asset_id) in (updated['previous_id'],updated['next_id'])
+    assert assignments(client,p,[]).status_code==200
+    assert client.get(url,headers=reviewer).status_code==404
+
+
 @pytest.mark.asyncio
 async def test_project_search_filters_visible_names_before_pagination(client, permissions, test_db):
     p = permissions

@@ -48,6 +48,7 @@ export interface AnnotationUpdate {
 }
 
 export interface AnnotationReview {
+  pending_only?: boolean;
   approved: boolean;
   review_comment?: string;
   kind?: AnnotationKind;

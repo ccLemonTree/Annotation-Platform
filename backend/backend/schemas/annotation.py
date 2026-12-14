@@ -28,6 +28,7 @@ class AnnotationUpdate(BaseModel):
 
 class AnnotationReview(BaseModel):
     """标注审核请求"""
+    pending_only: bool = False
     approved: bool = Field(..., description="是否通过审核")
     review_comment: Optional[str] = Field(None, description="审核意见")
     kind: Literal['detection','image'] | None = None

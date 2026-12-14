@@ -5,7 +5,7 @@ import { Spin } from 'antd';
 import type { TableColumnsType } from 'antd';
 import { annotationReviewStatus, getAnnotations } from '../api/annotations';
 import type { Annotation } from '../api/annotations';
-import { getCachedProject, getProject, getProjects, getAnnotationStats } from '../api/projects';
+import { getCachedProject, getProject, getProjects, getAnnotationStats, getPreannotationBatches, type PreannotationBatch } from '../api/projects';
 import type { Project } from '../api/projects';
 import { getAsset } from '../api/assets';
 import type { WorkflowHistoryConfig } from '../api/projectWork';
@@ -91,6 +91,23 @@ export default function AnnotationsPage() {
   const [importDetails, setImportDetails] = useState<ReviewRow>();
   const [total, setTotal] = useState(0), [loading, setLoading] = useState(true);
   const [error, setError] = useState(''), [reload, setReload] = useState(0);
+  const [batches, setBatches] = useState<PreannotationBatch[]>([]);
+  const [batchError, setBatchError] = useState(false);
+  useEffect(() => {
+    let active = true;
+    setBatches([]); setBatchError(false);
+    if (!projectId || !reviewing || kind !== 'detection') return;
+    getPreannotationBatches(projectId).then(items => { if (active) setBatches(items); })
+      .catch(() => { if (active) setBatchError(true); });
+    return () => { active = false; };
+  }, [projectId, reviewing, kind, reload]);
+  const selectedBatch = batches.find(batch => batch.id === workJobId);
+  const chooseBatch = (id?: string) => {
+    if (!projectId) return;
+    const next = new URLSearchParams({ project_id: projectId, kind: 'detection', review_status: 'pending' });
+    if (id) next.set('work_job_id', id);
+    setParams(next);
+  };
   useEffect(() => {
     let active = true;
     setLoading(true); setError(''); setRows([]); setProject(previous=>projectId?getCachedProject(projectId)??(previous?.id===projectId?previous:undefined):undefined); setProjects([]); setTotal(0);
@@ -100,7 +117,7 @@ export default function AnnotationsPage() {
         if (active) { setProjects(result.items); setTotal(result.total); }
         return;
       }
-      const [current, annotations, currentStats] = await Promise.all([
+      const [current, annotations] = await Promise.all([
         getProject(projectId),
         reviewing ? getAnnotations({
           project_id: projectId,
@@ -116,7 +133,6 @@ export default function AnnotationsPage() {
           page,
           page_size: pageSize,
         }) : undefined,
-        getAnnotationStats(projectId),
       ]);
       const items = await Promise.all((annotations?.items || []).map(async annotation => {
         if (annotation.asset_original_name) {
@@ -126,11 +142,18 @@ export default function AnnotationsPage() {
         if (asset && asset.project_id !== projectId) throw Error('图片不属于当前项目');
         return { ...annotation, display_name: asset?.original_name || annotation.asset_id.slice(0, 8) };
       }));
-      if (active) { setProject(current); setStats(currentStats); setRows(items); setTotal(annotations?.total || 0); }
+      if (active) { setProject(current); setRows(items); setTotal(annotations?.total || 0); }
     })().catch(() => { if (active) setError('读取失败，请重试或返回标注项目重新选择'); })
       .finally(() => { if (active) setLoading(false); });
     return () => { active = false; };
   }, [projectId, reviewing, status, q, label, annotationSource, aiPending, workJobId, imageKind, page, pageSize, reload]);
+  useEffect(() => {
+    let active = true;
+    setStats(undefined);
+    if (projectId) getAnnotationStats(projectId).then(value => { if (active) setStats(value); })
+      .catch(() => { if (active) setStats(undefined); });
+    return () => { active = false; };
+  }, [projectId, reload]);
 
   const update = (next: { page?: number; page_size?: number; review_status?: string; q?: string; label?: string; annotation_source?: string; kind?: string }) => {
     const search = new URLSearchParams(params);
@@ -138,6 +161,12 @@ export default function AnnotationsPage() {
       if (value === undefined || value === '') search.delete(key); else search.set(key, String(value));
     }
     setParams(search);
+  };
+  const reviewUrl = (row: ReviewRow) => {
+    const search = new URLSearchParams(params);
+    search.set('from','review');
+    search.set('kind',kind || (row.annotation_data.boxes ? 'detection' : 'image'));
+    return `/annotate/${row.asset_id}?${search}`;
   };
   const columns: TableColumnsType<ReviewRow> = [
     { title: '预览', width: 88, render: (_, row) => <AssetImage assetId={row.asset_id} width={56} height={56} style={{ objectFit: 'cover', borderRadius: 4 }} /> },
@@ -155,8 +184,7 @@ export default function AnnotationsPage() {
     { title: '标注来源', width: 100, render: (_, row) => row.annotation_source === 'manual' ? '手动' : row.annotation_source === 'auto' ? '自动' : sourceOptions.find(item=>item.value===row.annotation_source)?.label || row.annotation_source || '—' },
     { title: '更新时间', width: 180, render: (_, row) => new Date(row.updated_at).toLocaleString('zh-CN') },
     { title: '操作', width: 150, fixed: 'right', render: (_, row) => {
-      const search=new URLSearchParams(params);search.set('from','review');search.set('kind',kind||(row.annotation_data.boxes?'detection':'image'));
-      return <Link to={`/annotate/${row.asset_id}?${search}`}>打开标注 / 审核</Link>;
+      return <Link to={reviewUrl(row)}>打开标注 / 审核</Link>;
     }},
   ];
   const reviewLink=(ai:boolean)=>{
@@ -230,10 +258,22 @@ export default function AnnotationsPage() {
       {project&&<>
         <div className="page-toolbar">
           <Space wrap>
-            <ContinueAnnotation projectId={project.id} taskType={project.task_type} reviewSearch={annotationSearch.toString()}/>
+            {selectedBatch && status === 'pending'
+              ? rows.length > 0 && <Link to={reviewUrl(rows[0])}><Button type="primary">开始审核本批</Button></Link>
+              : <ContinueAnnotation projectId={project.id} taskType={project.task_type} reviewSearch={annotationSearch.toString()}/>}
             {project.task_type==='vector'&&<Link to={`/annotate/project/${project.id}`}>向量匹配标注</Link>}
             {status!=='pending'&&<Link to={reviewLink(false)}>查看待审核 →</Link>}
             {reviewing&&kind==='detection'&&<Link to={reviewLink(!aiPending)}>{aiPending?'返回全部待审核':'AI转交待审'}</Link>}
+            {reviewing && kind === 'detection' && <>
+              <Select aria-label="AI 预标注批次" placeholder="选择 AI 预标注批次" allowClear showSearch
+                optionFilterProp="label" style={{width:320,maxWidth:'100%'}} value={selectedBatch?.id}
+                onChange={chooseBatch} notFoundContent="暂无 AI 预标注批次"
+                options={batches.map(batch => ({value:batch.id,label:[
+                  batch.name, batch.operation==='preannotate_keypoints'?'关键点预标注':'检测预标注',
+                  new Date(batch.created_at).toLocaleString('zh-CN'),
+                ].filter(Boolean).join(' · ')}))} />
+              <Button loading={loading} onClick={() => setReload(n=>n+1)}>刷新结果</Button>
+            </>}
           </Space>
           {admin&&<Link to={`/analytics?project_id=${project.id}`}>质量与效率</Link>}
         </div>
@@ -255,6 +295,8 @@ export default function AnnotationsPage() {
             onSearch={val => update({ q: val.trim() || undefined, page: 1 })} enterButton="搜索" />
         </div>
       </div>
+      {batchError && <Alert type="warning" title="预标注批次读取失败，请刷新结果" />}
+      {selectedBatch && status === 'pending' && !aiPending && <p>可直接审核本批已生成的标注。后台继续处理，点击「刷新结果」查看新增图片。</p>}
       <Table columns={columns} dataSource={rows} rowKey="id" loading={loading} scroll={{ x: 1080 }}
         locale={{ emptyText: emptyRecords }}
         pagination={{ current: page, pageSize, total, showSizeChanger: true, pageSizeOptions: [20, 50, 100],

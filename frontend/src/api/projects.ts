@@ -1,6 +1,17 @@
 // 项目管理API
 import apiClient from './client';
 
+export interface PreannotationBatch {
+  id: string;
+  name: string | null;
+  operation: 'preannotate' | 'preannotate_keypoints';
+  created_at: string;
+}
+
+export async function getPreannotationBatches(projectId: string) {
+  return (await apiClient.get<PreannotationBatch[]>(`/api/projects/${projectId}/preannotation-batches`)).data;
+}
+
 export type TaskType = 'detection' | 'classification' | 'segmentation' | 'caption' | 'vector';
 export type ProjectStatus = 'draft' | 'active' | 'completed' | 'archived';
 

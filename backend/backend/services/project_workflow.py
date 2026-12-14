@@ -5,7 +5,7 @@ from collections import defaultdict
 from uuid import UUID, uuid4
 
 from fastapi import HTTPException
-from sqlalchemy import Uuid, cast, func, insert, literal, or_, select, union, update
+from sqlalchemy import String, Uuid, cast, func, insert, literal, or_, select, union, update
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 
@@ -53,10 +53,19 @@ def _derived_asset_ids_select(db, base_items):
     return base_items.with_only_columns(output, maintain_column_froms=True)
 
 
-def output_ids(db, job):
+def output_ids(db, job, *, pending_review=False):
     items = select(ProjectWorkItem.asset_id).where(
         ProjectWorkItem.job_id.in_(batch_jobs(job)), ProjectWorkItem.status == 'completed',
     )
+    if pending_review and job.operation in ('preannotate', 'preannotate_keypoints'):
+        # A completed item may have skipped inference or preserved a different annotation version.
+        from models import Annotation
+        field = 'annotation_id' if job.operation == 'preannotate_keypoints' else 'source_annotation_id'
+        written = ProjectWorkItem.result[field].as_string()
+        if db.bind.dialect.name == 'sqlite':
+            written = func.replace(written, '-', '')
+        return items.join(Annotation, Annotation.asset_id == ProjectWorkItem.asset_id).where(
+            Annotation.is_latest.is_(True), cast(Annotation.id, String) == written).correlate(None)
     if job.operation in ('crop', 'detect_attributes', 'img_transform'):
         return _derived_asset_ids_select(db, items)
     if job.operation == 'script':
@@ -88,13 +97,13 @@ async def result_job(db, project, job_id, crop_only=False):
     return job
 
 
-async def dataset_scope(db, project, work_job_id, image_kind):
+async def dataset_scope(db, project, work_job_id, image_kind, *, pending_review=False):
     conditions = []
     if image_kind != 'all':
         conditions.append(Asset.source_type == 'model_crop' if image_kind == 'crops' else Asset.source_type != 'model_crop')
     if work_job_id:
         job = await result_job(db, project, work_job_id)
-        conditions.append(Asset.id.in_(output_ids(db, job)))
+        conditions.append(Asset.id.in_(output_ids(db, job, pending_review=pending_review)))
     return conditions
 
 
