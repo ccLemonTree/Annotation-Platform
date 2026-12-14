@@ -10,7 +10,7 @@ import { AnnotationCropLabelSelect, AnnotationImageKindSelect, AnnotationSourceV
 import useAnnotationImage from '../components/useAnnotationImage';
 import type {ImageView} from '../components/useAnnotationImageView';
 import useFittedImageColumn from '../components/useFittedImageColumn';
-import { draftHistory, changeDraft, undoDraft, redoDraft, duplicatePairs, labelColor, translateKeypoints } from '../components/detectionEditor';
+import { draftHistory, changeDraft, undoDraft, redoDraft, duplicatePairs, labelColor, translateKeypoints, nextMissingKeypoint } from '../components/detectionEditor';
 import type { Box, Draft, DetectionTool } from '../components/detectionEditor';
 import apiClient from '../api/client';
 import { getAssetNeighbors, getAssets, getProjectAssetCollections, readAssetImageKind, readKeypointStatus } from '../api/assets';
@@ -63,9 +63,10 @@ export default function DetectionWorkspace({initial,cropLabels,imageView,setImag
   const [events, setEvents] = useState<Event[]>([]);
   const [draft, setDraft] = useState(() => draftHistory(baseline));
   const { boxes, negative } = draft.present;
-  const [selected, setSelected] = useState(-1);
+  const [selectedIndex, setSelected] = useState(-1);
   const [label, setLabel] = useState('');
-  const [tool, setTool] = useState<DetectionTool>('draw');
+  const [mode, setTool] = useState<DetectionTool | 'focus'>('draw');
+  const tool = mode === 'focus' ? 'keypoint' : mode;
   const [pointName,setPointName]=useState<string>();
   const [keypointInput,setKeypointInput]=useState<string[]>([]);
   const dirty = JSON.stringify(draft.present) !== JSON.stringify(baseline);
@@ -110,7 +111,30 @@ export default function DetectionWorkspace({initial,cropLabels,imageView,setImag
   const width = asset?.width || 1, height = asset?.height || 1;
   const canvasPanels=useFittedImageColumn();
   const keypoints = project?.label_schema?.keypoints ?? [];
-  const activePoint = pointName && keypoints.includes(pointName) ? pointName : keypoints[0];
+  const focusing = mode === 'focus' && !!keypoints.length && !readonly;
+  const automaticTarget = focusing && selectedIndex < 0 ? nextMissingKeypoint(boxes, keypoints) : undefined;
+  const selected = automaticTarget?.index ?? selectedIndex;
+  const activePoint = automaticTarget?.name ?? (pointName && keypoints.includes(pointName) ? pointName : keypoints[0]);
+  const selectBox = (index: number) => {
+    setSelected(index);
+    if (!focusing) return;
+    if (index < 0) setTool('keypoint');
+    else setPointName(nextMissingKeypoint([boxes[index]], keypoints)?.name);
+  };
+  const toggleFocus = (enabled: boolean) => {
+    setTool(enabled ? 'focus' : 'keypoint');
+    if (enabled && !boxes[selected] && !nextMissingKeypoint(boxes, keypoints)) setSelected(0);
+    if (enabled && boxes[selected]) setPointName(nextMissingKeypoint([boxes[selected]], keypoints)?.name);
+  };
+  const changeCanvas = (next: Box[], markedPoint?: string) => {
+    if (readonly) return;
+    setDraft(previous => changeDraft(previous, { boxes: next, negative: false }));
+    if (!focusing || !markedPoint || selected < 0) return;
+    if (boxes[selected].keypoints?.some(point => point.name === markedPoint && point.visibility)) return;
+    const target = nextMissingKeypoint(next, keypoints, selected);
+    setSelected(target?.index ?? selected);
+    setPointName(target?.name ?? markedPoint);
+  };
   const pointDefinitionsChanged = JSON.stringify(keypointInput) !== JSON.stringify(keypoints);
   const declared = project?.label_schema?.labels;
   const labels: string[] = Array.isArray(declared) ? declared.filter((label): label is string => typeof label === 'string' && !!label.trim()) : [];
@@ -457,7 +481,7 @@ export default function DetectionWorkspace({initial,cropLabels,imageView,setImag
         else if (/^[1-9]$/.test(key) && !readonly && labels[Number(key) - 1]) {
           const next = labels[Number(key) - 1]; setLabel(next); if (selected >= 0) edit('label', next);
         }
-        else if (key === 'escape') setSelected(-1);
+        else if (key === 'escape') selectBox(-1);
       }
     };
     window.addEventListener('keydown', keyboard);
@@ -514,7 +538,7 @@ export default function DetectionWorkspace({initial,cropLabels,imageView,setImag
       <Select aria-label="绘图工具" value={activePoint ? tool : tool === 'keypoint' ? 'select' : tool} onChange={setTool} disabled={drawing}
         options={[{ value: 'draw', label: '绘制矩形' }, { value: 'select', label: '选择 / 移动' },
           ...(keypoints.length ? [{value:'keypoint' as const,label:'标注关键点（K）'}] : [])]} />
-      {tool === 'keypoint' && !!activePoint && <Select aria-label="当前关键点" value={activePoint} onChange={setPointName}
+      {tool === 'keypoint' && !!activePoint && <Select aria-label="当前关键点" value={activePoint} onChange={name => {setSelected(selected);setPointName(name);}}
         disabled={drawing || readonly} options={keypoints.map(name=>({value:name,label:name}))} />}
       <Select aria-label="框类别" value={label} onChange={setLabel} options={labels.map(l => ({ value: l, label: l }))} />
       {isAdmin&&!!labels.length&&!pendingCategories&&<Button disabled={!project||readonly||busy||drawing||dirty} onClick={()=>void openLabels()}>设置类别</Button>}
@@ -533,9 +557,9 @@ export default function DetectionWorkspace({initial,cropLabels,imageView,setImag
         {showingSource&&asset?<AnnotationSourceViewer key={asset.id} asset={asset} toolbarExtra={viewSwitcher}/>:image&&asset?.id===assetId?<DetectionCanvas key={asset.id} image={image} width={width} height={height} boxes={boxes} labels={labels}
           toolbarExtra={<>{viewSwitcher}<FullImageStatus image={imageState}/></>} onZoomIn={imageState.loadFull}
           selected={selected} label={label} tool={activePoint ? tool : tool === 'keypoint' ? 'select' : tool}
-          keypoint={activePoint} keypointNames={keypoints} onFocusKeypoints={activePoint ? () => setTool('keypoint') : undefined} disabled={readonly || busy || !labels.length}
-          onSelect={setSelected} onDragging={setDrawing}
-          onChange={next => {if(!readonly)setDraft(previous => changeDraft(previous, { boxes: next, negative: false }));}} />:imageState.previewError&&<>{viewSwitcher}<ImagePreviewError image={imageState}/></>}
+          keypoint={activePoint} keypointNames={keypoints} focusKeypoints={focusing} onFocusKeypoints={activePoint ? toggleFocus : undefined} disabled={readonly || busy || !labels.length}
+          onSelect={selectBox} onDragging={setDrawing}
+          onChange={changeCanvas} />:imageState.previewError&&<>{viewSwitcher}<ImagePreviewError image={imageState}/></>}
         </div>
         <Space wrap><Button onClick={markNegative} disabled={!asset || readonly || busy || drawing || jumping || !labels.length || negative}
           title="清空当前框并标记负样本，可用Ctrl/Cmd+Z撤销">标记负样本（N）</Button>
@@ -574,7 +598,7 @@ export default function DetectionWorkspace({initial,cropLabels,imageView,setImag
           change({...draft.present,boxes:[...boxes,{x:0,y:0,width:Math.min(100,width),height:Math.min(100,height),label}],negative:false});
           setSelected(boxes.length);requestAnimationFrame(()=>document.getElementById('box-coordinate-x')?.focus());
         }} style={{marginBottom:8}}>新增框</Button>
-        {boxes.map((b, i) => <Button key={i} block style={{ marginBottom: 6 }} type={i === selected ? 'primary' : 'default'} onClick={() => setSelected(i)}><span aria-hidden="true" style={{display:'inline-block',width:12,height:12,background:labelColor(b.label, labels),border:'1px solid #333',marginRight:8}}/>{i + 1} · {b.label}{!!keypoints.length && ` · ${b.keypoints?.filter(point => point.visibility && keypoints.includes(point.name)).length ?? 0}/${keypoints.length} 关键点`}</Button>)}
+        {boxes.map((b, i) => <Button key={i} block style={{ marginBottom: 6 }} type={i === selected ? 'primary' : 'default'} onClick={() => selectBox(i)}><span aria-hidden="true" style={{display:'inline-block',width:12,height:12,background:labelColor(b.label, labels),border:'1px solid #333',marginRight:8}}/>{i + 1} · {b.label}{!!keypoints.length && ` · ${b.keypoints?.filter(point => point.visibility && keypoints.includes(point.name)).length ?? 0}/${keypoints.length} 关键点`}</Button>)}
         {selected >= 0 && boxes[selected] && <Space orientation="vertical">
           <Select aria-label="选中框类别" disabled={readonly} value={boxes[selected].yolo_class_id===undefined?boxes[selected].label:undefined} placeholder={boxes[selected].label} onChange={v => edit('label', v)} options={[...new Set([...labels, ...(boxes[selected].yolo_class_id===undefined?[boxes[selected].label]:[])])].map(l => ({ value: l, label: l, disabled: !labels.includes(l) }))} />
           {(['x', 'y', 'width', 'height'] as const).map(k => <label key={k}>{{x:'X',y:'Y',width:'宽',height:'高'}[k]}（px） <InputNumber id={k==='x'?'box-coordinate-x':undefined} aria-label={`框${k}`} disabled={readonly}

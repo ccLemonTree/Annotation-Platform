@@ -1,8 +1,20 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { draftHistory, changeDraft, undoDraft, redoDraft, hitBoxes, duplicatePairs, zoomView, labelColor } from '../src/components/detectionEditor.ts';
+import { draftHistory, changeDraft, undoDraft, redoDraft, hitBoxes, duplicatePairs, zoomView, labelColor, nextMissingKeypoint } from '../src/components/detectionEditor.ts';
 
 const b = { x: 10, y: 10, width: 30, height: 40, label: '车' };
+test('continuous focus completes the current box, skips marked points and wraps once', () => {
+  const names = ['根部', '顶部'];
+  const root = { name: '根部', x: 12, y: 20, visibility: 2 };
+  const top = { name: '顶部', x: 14, y: 12, visibility: 1 };
+  const complete = { ...b, keypoints: [root, top] };
+  const partial = { ...b, keypoints: [root, { ...top, visibility: 0 }] };
+  assert.deepEqual(nextMissingKeypoint([b, partial, complete], names, 1), { index: 1, name: '顶部' });
+  assert.deepEqual(nextMissingKeypoint([b, complete, complete], names, 1), { index: 0, name: '根部' });
+  assert.deepEqual(nextMissingKeypoint([complete, complete, partial], names), { index: 2, name: '顶部' });
+  assert.equal(nextMissingKeypoint([complete], names), undefined);
+  assert.equal(nextMissingKeypoint([], names), undefined);
+});
 test('undo/redo restore move, class, delete and negative state; new edit clears redo', () => {
   let history = draftHistory({ boxes: [b], negative: false });
   history = changeDraft(history, { boxes: [{ ...b, x: 20, label: '人' }], negative: false });

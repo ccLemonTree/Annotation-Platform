@@ -32,6 +32,13 @@ export function hitBoxes(boxes: Box[], point: { x: number; y: number }) {
     point.x >= box.x && point.x <= box.x + box.width && point.y >= box.y && point.y <= box.y + box.height)
     .sort((a, b) => a.box.width * a.box.height - b.box.width * b.box.height || b.i - a.i).map(({ i }) => i);
 }
+export function nextMissingKeypoint(boxes: Box[], names: string[], start = 0) {
+  for (let offset = 0; offset < boxes.length; offset++) {
+    const index = (start + offset) % boxes.length;
+    const name = names.find(name => !boxes[index].keypoints?.some(point => point.name === name && point.visibility));
+    if (name) return { index, name };
+  }
+}
 export function duplicatePairs(boxes: Box[]) {
   const pairs: [number, number][] = [];
   for (let i = 0; i < boxes.length; i++) for (let j = i + 1; j < boxes.length; j++) {

@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useEffectEvent, useLayoutEffect, useRef, useState } from 'react';
 import type { PointerEvent as ReactPointerEvent,ReactNode } from 'react';
 import { Button, Space, Tag } from 'antd';
 import { DetectionKeypoint } from './DetectionBoxOverlay';
@@ -7,17 +7,31 @@ import type { Box, View, DetectionTool } from './detectionEditor';
 
 type Props = {
   image: string; width: number; height: number; boxes: Box[]; selected: number; label: string;
-  tool: DetectionTool; keypoint?: string; keypointNames?: string[]; onFocusKeypoints?: () => void; disabled: boolean; labels?: string[]; ariaLabel?:string; toolbarExtra?:ReactNode; onZoomIn?:()=>void;
-  onSelect: (index: number) => void; onChange: (boxes: Box[]) => void; onDragging: (value: boolean) => void;
+  tool: DetectionTool; keypoint?: string; keypointNames?: string[]; disabled: boolean; labels?: string[]; ariaLabel?:string; toolbarExtra?:ReactNode; onZoomIn?:()=>void;
+  focusKeypoints?: boolean; onFocusKeypoints?: (enabled: boolean) => void;
+  onSelect: (index: number) => void; onChange: (boxes: Box[], markedPoint?: string) => void; onDragging: (value: boolean) => void;
 };
 type Drag = { pointerId: number; mode: 'pan' | 'draw' | 'move' | 'resize' | 'keypoint'; handle: string | null; start: { x: number; y: number }; view: View; pointName?: string; inverse: DOMMatrix; index: number; before: Box[] };
-export default function DetectionCanvas({ image, width, height, boxes, selected, label, tool, keypoint, keypointNames, onFocusKeypoints, disabled, labels, ariaLabel='检测画框区域', toolbarExtra, onZoomIn, onSelect, onChange, onDragging }: Props) {
+export default function DetectionCanvas({ image, width, height, boxes, selected, label, tool, keypoint, keypointNames, focusKeypoints, onFocusKeypoints, disabled, labels, ariaLabel='检测画框区域', toolbarExtra, onZoomIn, onSelect, onChange, onDragging }: Props) {
   const svg = useRef<SVGSVGElement>(null);
   const drag = useRef<Drag | null>(null);
   const preview = useRef<Box[] | null>(null);
   const space = useRef(false);
   const [previewBoxes, setPreviewBoxes] = useState<Box[] | null>(null);
   const [view, setView] = useState<View>({ x: 0, y: 0, width, height });
+  const focusBox = useEffectEvent((index: number) => {
+    const box = boxes[index];
+    if (!box) return;
+    const x = Math.max(0, box.x - box.width * .18), y = Math.max(0, box.y - box.height * .18);
+    setView({ x, y, width: Math.min(width, box.x + box.width * 1.18) - x,
+      height: Math.min(height, box.y + box.height * 1.18) - y });
+    onZoomIn?.();
+  });
+  useLayoutEffect(() => {
+    if (!focusKeypoints) return;
+    focusBox(selected);
+    return () => setView({ x: 0, y: 0, width, height });
+  }, [focusKeypoints, selected, width, height]);
   const point = (x: number, y: number) => {
     const p = svg.current!.createSVGPoint(); p.x = x; p.y = y;
     return p.matrixTransform(svg.current!.getScreenCTM()!.inverse());
@@ -115,7 +129,8 @@ export default function DetectionCanvas({ image, width, height, boxes, selected,
     if (d.mode !== 'pan' && preview.current) {
       const next = d.mode === 'draw' && (preview.current[d.index].width < 1 || preview.current[d.index].height < 1)
         ? preview.current.slice(0, -1) : preview.current;
-      onChange(next); if (d.index >= next.length) onSelect(-1);
+      onChange(next, d.pointName);
+      if (d.index >= next.length) onSelect(-1);
     }
     drag.current = null; preview.current = null; setPreviewBoxes(null); onDragging(false);
     if (svg.current!.hasPointerCapture(event.pointerId)) svg.current!.releasePointerCapture(event.pointerId);
@@ -128,15 +143,17 @@ export default function DetectionCanvas({ image, width, height, boxes, selected,
       <Button aria-label="缩小图片" onClick={() => setView(v => zoomView(v, { x: v.x + v.width / 2, y: v.y + v.height / 2 }, 1 / 1.2, width, height))}>−</Button>
       <Tag aria-label="图片缩放比例" title="相对完整适应标注区的缩放比例">{view.x===0&&view.y===0&&view.width===width&&view.height===height?'适应 · ':''}{Math.round(width / view.width * 100)}%</Tag>
       <Button aria-label="放大图片" onClick={() => {onZoomIn?.();setView(v => zoomView(v, { x: v.x + v.width / 2, y: v.y + v.height / 2 }, 1.2, width, height));}}>+</Button>
-      <Button onClick={() => setView({ x: 0, y: 0, width, height })}>适应图片</Button>
-      {onFocusKeypoints && <Button disabled={!active || disabled || !!drag.current} onClick={() => {
-        if (!active) return;
-        const x = Math.max(0, active.x - active.width * .18), y = Math.max(0, active.y - active.height * .18);
-        setView({ x, y, width: Math.min(width, active.x + active.width * 1.18) - x,
-          height: Math.min(height, active.y + active.height * 1.18) - y });
-        onZoomIn?.();
-        onFocusKeypoints();
-      }}>聚焦此框标注关键点</Button>}
+      <Button onClick={() => {
+        if (focusKeypoints) onFocusKeypoints?.(false);
+        setView({ x: 0, y: 0, width, height });
+      }}>适应图片</Button>
+      {onFocusKeypoints && <Button type={focusKeypoints ? 'primary' : 'default'} aria-pressed={!!focusKeypoints}
+        disabled={disabled || (!boxes.length && !focusKeypoints) || !!drag.current}
+        title="标齐当前框后自动聚焦下一个缺少关键点的框"
+        onClick={() => {
+          onFocusKeypoints(!focusKeypoints);
+          svg.current?.focus({ preventScroll: true });
+        }}>{focusKeypoints ? '退出连续聚焦' : '连续聚焦标注关键点'}</Button>}
       {toolbarExtra}
     </Space>
     <svg ref={svg} className="workspace-canvas" aria-label={ariaLabel} role="img" tabIndex={0}
