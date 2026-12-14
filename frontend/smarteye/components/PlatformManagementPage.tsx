@@ -1,6 +1,7 @@
 import {useEffect,useState} from 'react';
 import {Alert,Button,Form,Input,Modal,Popconfirm,Progress,Select,Space,Table,Tag} from 'antd';
 import {appMessage} from '../../src/ui/appFeedback';
+import CaptchaModelButton from './CaptchaModelButton';
 import {managementApi,type ManagedPlatform,type PlatformCheckTask} from '../managementApi';
 
 export default function PlatformManagementPage(){
@@ -53,6 +54,7 @@ export default function PlatformManagementPage(){
           <p>一键检测会检查全部平台的连接和登录，包括停用平台。</p>
         </div>
         <Space wrap>
+          <CaptchaModelButton />
           <Button onClick={load} loading={loading}>刷新平台</Button>
           <Button onClick={()=>checkAll()} loading={checking||busy==='check-all'} disabled={!!busy||checking}>一键检测所有平台</Button>
           <Button type="primary" disabled={!!busy||checking} onClick={()=>edit()}>新增平台</Button>

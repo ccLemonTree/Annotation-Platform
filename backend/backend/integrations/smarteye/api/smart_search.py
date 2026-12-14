@@ -20,8 +20,7 @@ from integrations.smarteye.runtime import ContextExecutor as ThreadPoolExecutor
 from typing import Dict, Any, List
 
 from integrations.smarteye.api.utils import logger
-from integrations.smarteye.api.login_utils import recognize_captcha
-from integrations.smarteye.api.config import CAPTCHA_MODEL_API, CAPTCHA_MODEL_NAME
+from integrations.smarteye.api.login_utils import recognize_captcha, valid_login
 
 # 本模块请求内网地址，强制关闭系统代理，防止代理拦截
 
@@ -37,10 +36,10 @@ def login_platform(platform: dict) -> dict:
     对单个平台执行验证码登录，返回 token 信息。
     platform 包含: base_url, username, password, login_url, platform_name
     """
-    base_url = platform["base_url"]
+    base_url = platform["base_url"].rstrip("/")
     username = platform.get("username", "")
     password = platform.get("password", "")
-    login_url_path = platform.get("login_url", "/api/oauth/anyTenant/login")
+    login_url_path = platform.get("login_url") or "/api/oauth/anyTenant/login"
     plat_name = platform.get("platform_name", base_url)
 
     max_retries = 3
@@ -98,7 +97,7 @@ def login_platform(platform: dict) -> dict:
                 continue
             login_rsp.raise_for_status()
 
-            if result.get("code") == 0 and result.get("data", {}).get("token"):
+            if valid_login(result):
                 data = result["data"]
                 expire_time = (datetime.now() + timedelta(seconds=7200)).strftime(
                     "%Y-%m-%d %H:%M:%S"
@@ -111,8 +110,8 @@ def login_platform(platform: dict) -> dict:
                 }
             else:
                 error_kind = 'authentication'
-                msg = result.get("msg", "未知错误")
-                logger.warning(f"[{plat_name}] 登录返回错误: {msg} (尝试 {attempt + 1}/{max_retries})")
+                logger.warning(f"[{plat_name}] 登录未返回有效身份")
+                return {"success": False, "msg": "登录失败，请检查账号或权限", "error_kind": error_kind}
 
         except requests.exceptions.Timeout:
             error_kind = 'timeout'
@@ -122,7 +121,7 @@ def login_platform(platform: dict) -> dict:
             logger.warning(f"[{plat_name}] 连接被拒绝 (尝试 {attempt + 1}/{max_retries})")
         except Exception as e:
             error_kind = 'response'
-            logger.warning(f"[{plat_name}] 登录异常: {str(e)[:50]} (尝试 {attempt + 1}/{max_retries})")
+            logger.warning(f"[{plat_name}] 登录异常: {type(e).__name__} (尝试 {attempt + 1}/{max_retries})")
 
     return {"success": False, "msg": f"登录失败（已重试{max_retries}次）", "error_kind": error_kind}
 

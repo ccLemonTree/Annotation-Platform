@@ -5,7 +5,7 @@ from urllib.parse import quote, urljoin, urlsplit
 
 import requests
 
-from integrations.smarteye.management import _cancelled, _SyncCancelled, now
+from integrations.smarteye.management import _cancelled, _PlatformLoginError, _SyncCancelled, now, sync_query
 from integrations.smarteye.runtime import execution, get_runtime, response_bytes
 
 
@@ -19,21 +19,14 @@ def ensure_representative(platform, token, device):
     changes = {'representative_blob': None, 'representative_url': None,
                'representative_checked_at': now()}
     try:
-        from integrations.smarteye.api.ledger_image_downloader import _post_with_token, _TOKEN_EXPIRED
-        from integrations.smarteye.management import login_platform
         payload = {'current': 1, 'size': 1, 'model': {'deviceId': device['device_id'],
             'startTime': None, 'endTime': None, 'success': True},
             'sort': 'id', 'order': 'descending', 'searchCount': True}
-        if _cancelled():raise _SyncCancelled()
-        response = _post_with_token(platform['base_url'], '/api/schedule/capture/stat/v1/log', payload, token)
-        if response is _TOKEN_EXPIRED:
-            fresh = login_platform(platform)
-            if not fresh.get('success'):raise ValueError('平台登录已过期，未取得代表图')
-            token.clear();token.update(fresh)
-            if _cancelled():raise _SyncCancelled()
-            response = _post_with_token(platform['base_url'], '/api/schedule/capture/stat/v1/log', payload, token)
-        if not isinstance(response, dict) or str(response.get('code')) != '0':
-            raise ValueError('抓图记录查询失败，未取得代表图')
+        response = sync_query(platform, token, '/api/schedule/capture/stat/v1/log', payload)
+        if not isinstance(response, dict):
+            raise ValueError('抓图记录接口未返回有效响应，请检查平台连接')
+        if str(response.get('code')) != '0':
+            raise ValueError('平台未接受抓图记录查询，请检查抓图查询权限或服务状态')
         data = response.get('data')
         if not isinstance(data, dict) or not isinstance(data.get('records'), list):
             raise ValueError('抓图记录格式无效，未取得代表图')
@@ -65,14 +58,14 @@ def ensure_representative(platform, token, device):
         return {**changes, 'representative_blob': key, 'representative_status': 'ready',
                 'representative_error': None, 'representative_url': '/api/smarteye/devices/' +
                 quote(device['plat_id'], safe='') + '/' + quote(device['device_id'], safe='') + '/preview'}, False
-    except _SyncCancelled:
+    except (_SyncCancelled, _PlatformLoginError):
         raise
     except Exception as exc:
         if _cancelled():raise _SyncCancelled() from None
         message = '代表图下载或校验失败，将按设备名称分类'
         if isinstance(exc, requests.Timeout):message = '代表图请求超时，将按设备名称分类'
         elif isinstance(exc, ValueError) and str(exc) in (
-                '平台登录已过期，未取得代表图', '抓图记录查询失败，未取得代表图',
+                '抓图记录接口未返回有效响应，请检查平台连接', '平台未接受抓图记录查询，请检查抓图查询权限或服务状态',
                 '抓图记录格式无效，未取得代表图', '抓图记录不完整，未取得代表图',
                 '抓图记录与设备不匹配，未取得代表图', '最近抓图缺少图片地址，未取得代表图',
                 '最近抓图地址无效，未取得代表图'):

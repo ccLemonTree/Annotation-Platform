@@ -7,6 +7,7 @@ import {type Project} from '../../src/api/projects';
 import {AuthImage} from '../network';
 import CreateProjectDialog from './CreateProjectDialog';
 import DeviceSceneSettings from './DeviceSceneSettings';
+import CaptchaModelButton from './CaptchaModelButton';
 import ImagePreview from './ImagePreview';
 import {openProjectAutomation,withCreatedProjects} from '../projectActions';
 import {allProjects,deviceKey,managementApi,sceneStatuses,taskKinds,taskStatuses,type CaptureSchedule,type Device,type ManagedPlatform,type ManagementTask} from '../managementApi';
@@ -150,6 +151,7 @@ export default function DeviceCapturePage(){
           {vectorTest && <p>所选设备的最新抓图将用于当前项目的向量检索测试。</p>}
         </div>
         <Space wrap>
+          {!vectorTest&&<CaptchaModelButton />}
           {!vectorTest&&<Button loading={busy} disabled={emptyPlatformScope} onClick={()=>execute('/devices/sync','POST',{platform_ids:syncPlatformIds})}>{filters.platform_id?'同步当前平台设备':onlineOnly?'同步在线平台设备':'同步全部启用平台设备'}</Button>}
           <Button loading={loading} onClick={()=>{void Promise.all([loadDevices(),loadPlatforms()]).catch(report);}}>刷新设备</Button>
         </Space>

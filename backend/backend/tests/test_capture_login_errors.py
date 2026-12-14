@@ -4,7 +4,7 @@ from unittest.mock import Mock
 import pytest
 
 from tests.test_device_capture import capture_client,schedule
-from tests.test_smarteye_login import _response
+from tests.test_smarteye_login import _response, captcha_image
 
 
 def test_multiplatform_http400_captcha_rejection_is_not_generic_response_error(monkeypatch):
@@ -18,12 +18,23 @@ def test_multiplatform_http400_captcha_rejection_is_not_generic_response_error(m
     assert post.call_count==3
 
 
-@pytest.mark.parametrize('content',['9 - 7 = 2','答案是2','<think>2</think>',''])
+@pytest.mark.parametrize('content',['9 - 7 = 2','答案是2','<think>2</think>','',None,'１２'])
 def test_non_numeric_captcha_model_output_is_not_sent_as_login_code(monkeypatch,content):
     from integrations.smarteye.api import login_utils
     monkeypatch.setattr(login_utils.requests,'post',Mock(return_value=SimpleNamespace(
         raise_for_status=lambda:None,json=lambda:{'choices':[{'message':{'content':content}}]})))
-    assert login_utils.recognize_captcha(b'captcha')==''
+    assert login_utils.recognize_captcha(captcha_image())==''
+
+
+def test_platform_login_accepts_string_success_only_with_valid_token(monkeypatch):
+    from integrations.smarteye.api import smart_search
+    monkeypatch.setattr(smart_search.requests, 'get', Mock(return_value=Mock(content=b'fixture')))
+    monkeypatch.setattr(smart_search, 'recognize_captcha', lambda _: '5')
+    post = Mock(return_value=_response(200, {'code':'0', 'data':{'token':'test-token'}}))
+    monkeypatch.setattr(smart_search.requests, 'post', post)
+    assert smart_search.login_platform({'base_url':'http://fixture.test'})['success']
+    post.return_value = _response(200, {'code':0, 'data':{'token':' '}})
+    assert not smart_search.login_platform({'base_url':'http://fixture.test'})['success']
 
 
 @pytest.mark.parametrize('kind,reason',[('captcha','验证码'),('timeout','超时'),

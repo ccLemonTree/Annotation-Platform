@@ -456,7 +456,7 @@ def _relogin(platform: dict, plat_name: str) -> Optional[dict]:
 def query_alarm_type_labels(base_url: str, token_info: dict, alarm_type_id: str) -> List[str]:
     t = round(time.time() * 1000)
     rsp = _get_with_token(base_url, f"/api/alarm/admin/alarmType/label/config?alarmTypeId={alarm_type_id}&_t={t}", token_info)
-    if not rsp or rsp is _TOKEN_EXPIRED or rsp.get("code") != 0:
+    if not isinstance(rsp, dict) or str(rsp.get("code")) != "0":
         return []
     return [item.get("algorithmLabel", "") for item in rsp.get("data", []) if item.get("algorithmLabel")]
 
@@ -476,7 +476,7 @@ def query_devices_by_alarm_type(base_url: str, token_info: dict, alarm_type_id: 
         rsp = _post_with_token(base_url, "/api/alarm/device/device/config/page", payload, token_info)
         if rsp is _TOKEN_EXPIRED:
             return []  # 调用方会处理重登录
-        if not rsp or rsp.get("code") != 0:
+        if not isinstance(rsp, dict) or str(rsp.get("code")) != "0":
             break
         records = rsp.get("data", {}).get("records", [])
         if not records:
@@ -505,8 +505,8 @@ def query_ledger_record_page(base_url: str, token_info: dict,
     rsp = _post_with_token(base_url, "/api/schedule/capture/stat/v1/log", payload, token_info)
     if rsp is _TOKEN_EXPIRED:
         return _TOKEN_EXPIRED
-    if not rsp or rsp.get("code") != 0:
-        raise RuntimeError(f"台账查询失败: {rsp.get('msg', '未知错误') if rsp else '请求失败或超时'}")
+    if not isinstance(rsp, dict) or str(rsp.get("code")) != "0":
+        raise RuntimeError("台账查询失败，请检查平台连接或抓图查询权限")
     data = rsp.get("data", {})
     return data.get("records", []) or [], int(data.get("total", 0))
 
@@ -582,7 +582,7 @@ def fetch_and_save_devices(platforms: list) -> dict:
                 "size": page_size, "sort": "createdTime", "total": 0,
             }
             rsp = _post_with_token(base_url, "/api/alarm/device/device/config/page", payload, token_info)
-            if rsp is _TOKEN_EXPIRED or not rsp or rsp.get("code") != 0:
+            if not isinstance(rsp, dict) or str(rsp.get("code")) != "0":
                 break
             records = rsp.get("data", {}).get("records", [])
             if not records:

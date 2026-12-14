@@ -1,29 +1,49 @@
 """Captcha model requests stay compatible with the deployed Qwen service."""
 import base64
 import json
+from io import BytesIO
 from types import SimpleNamespace
 from unittest.mock import Mock
 
 import pytest
 import requests
+from PIL import Image
 
 from integrations.smarteye.api import login_utils
 
 
-def test_captcha_uses_qwen_without_thinking(monkeypatch):
+def captcha_image(size=(135, 40)):
+    output = BytesIO()
+    Image.new("RGB", size, "white").save(output, format="PNG")
+    return output.getvalue()
+
+
+@pytest.mark.parametrize("size,expected", [((135, 40), (540, 160)), ((512, 80), (512, 80))])
+def test_captcha_uses_qwen_without_thinking(monkeypatch, size, expected):
     response = Mock()
     response.json.return_value = {"choices": [{"message": {"content": " 10\n"}}]}
     post = Mock(return_value=response)
     monkeypatch.setattr(login_utils.requests, "post", post)
 
-    assert login_utils.recognize_captcha(b"captcha-image") == "10"
+    assert login_utils.recognize_captcha(captcha_image(size)) == "10"
 
     assert post.call_args.args == ("http://10.11.12.123:31030/v1/chat/completions",)
     payload = post.call_args.kwargs["json"]
     assert payload["model"] == "Qwen3.8-27B"
     assert payload["chat_template_kwargs"] == {"enable_thinking": False}
     image = payload["messages"][0]["content"][1]["image_url"]["url"]
-    assert base64.b64decode(image.split(",", 1)[1]) == b"captcha-image"
+    with Image.open(BytesIO(base64.b64decode(image.split(",", 1)[1]))) as sent:
+        assert sent.size == expected and sent.format == "PNG"
+    assert payload["max_tokens"] == 64
+    assert post.call_args.kwargs["allow_redirects"] is False
+
+
+def test_invalid_image_is_not_sent_to_model(monkeypatch):
+    post = Mock()
+    monkeypatch.setattr(login_utils.requests, "post", post)
+    assert login_utils.recognize_captcha(b"<html>gateway error</html>") == ""
+    assert login_utils.recognize_captcha(captcha_image((500, 500))) == ""
+    post.assert_not_called()
 
 
 @pytest.mark.parametrize('saved', [False, True])
@@ -40,7 +60,8 @@ def test_captcha_uses_selected_model_address_and_bearer(monkeypatch, saved):
     response.json.return_value = {'choices':[{'message':{'content':'4'}}]}
     post = Mock(return_value=response)
     monkeypatch.setattr(login_utils.requests, 'post', post)
-    assert login_utils.recognize_captcha(b'fixture') == '4'
+    assert login_utils.recognize_captcha(captcha_image()) == '4'
+    assert post.call_args.kwargs['json']['max_tokens'] == 64
     assert post.call_args.args == ('http://vision.test/v1/chat/completions',)
     assert post.call_args.kwargs['headers'] == {
         'Authorization': 'Bearer saved-fixture-key' if saved else 'Bearer fixture-only'}
@@ -52,6 +73,41 @@ def _response(status, payload):
     response.status_code = status
     response._content = json.dumps(payload).encode()
     return response
+
+
+def test_string_expiry_code_triggers_token_refresh():
+    assert login_utils.is_token_invalid_response(_response(200, {"code": "40005"}))
+    assert not login_utils.is_token_invalid_response(_response(200, {"code": "0"}))
+
+
+@pytest.mark.parametrize("content", [None, "1"])
+def test_truncated_model_answer_never_reaches_login(monkeypatch, content):
+    response = _response(200, {"choices": [{"finish_reason": "length", "message": {"content": content}}]})
+    monkeypatch.setattr(login_utils.requests, "post", Mock(return_value=response))
+    assert login_utils.recognize_captcha(captcha_image()) == ""
+
+
+def test_login_and_latest_capture_with_string_status(monkeypatch):
+    from contextlib import nullcontext
+    from integrations.smarteye.api import ledger_image_downloader as ledger, smart_search
+
+    platform = {"base_url": "https://fixture.test/", "username": "fixture", "password": "fixture"}
+    monkeypatch.setattr(requests, "get", Mock(return_value=Mock(content=captcha_image())))
+    post = Mock(side_effect=[
+        _response(200, {"choices": [{"message": {"content": "12"}}]}),
+        _response(200, {"code": "0", "data": {"token": "fixture", "tenantId": "one"}}),
+    ])
+    monkeypatch.setattr(requests, "post", post)
+    session = Mock()
+    records = [{"deviceId": "cam", "success": True}]
+    session.post.return_value = _response(200, {"code": "0", "data": {"records": records, "total": 1}})
+    monkeypatch.setattr(ledger, "_make_no_proxy_session", lambda: nullcontext(session))
+    token = smart_search.login_platform(platform)
+    assert token["success"] and post.call_args.args[0] == "https://fixture.test/api/oauth/anyTenant/login"
+    assert post.call_args.kwargs["json"]["code"] == "12"
+    assert ledger.query_ledger_record_page(platform["base_url"], token, "cam", None, None, 1, latest_only=True) == (records, 1)
+    assert session.post.call_args.kwargs["headers"]["tenantid"] == "one"
+    assert session.post.call_args.kwargs["headers"]["token"] == "fixture"
 
 
 @pytest.fixture

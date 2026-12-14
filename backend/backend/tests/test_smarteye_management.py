@@ -157,6 +157,48 @@ def test_connection_errors_are_safe_and_device_identity_is_platform_scoped(manag
     assert module.get_device(1,'b','same')['device_name']=='B'
 
 
+def test_sync_reports_login_reason_without_exposing_upstream_details(managed,monkeypatch):
+    module,_,rows=managed
+    rows['a']={'plat_id':'a','platform_name':'A','base_url':'http://fixture.test','state':'1'}
+    monkeypatch.setattr(module,'login_platform',lambda p:{'success':False,'error_kind':'captcha','msg':'private'})
+    runtime.get_runtime().create('sync','device-sync',{'status':'pending'},runtime.actor.get())
+    runtime.tracked_run(module.run_device_sync,'sync',['a'])
+    result=runtime.get_runtime().get('sync')['platform_results'][0]
+    assert result['status']=='failed' and '验证码' in result['error']
+    assert 'private' not in str(result)
+
+
+@pytest.mark.parametrize('expire_at', ['device', 'capture', 'rejected'])
+def test_sync_retries_only_expired_request_and_reuses_new_session(managed,monkeypatch,expire_at):
+    from integrations.smarteye.api import ledger_image_downloader as ledger
+    module,_,rows=managed
+    rows['a']={'plat_id':'a','platform_name':'A','base_url':'http://fixture.test','state':'1'}
+    logins=[]; calls=[]
+    def login(platform):
+        logins.append(platform['plat_id'])
+        return {'success':True,'token':f'private-{len(logins)}'}
+    def post(base,path,payload,token):
+        stage='capture' if path.endswith('/log') else 'device'
+        calls.append((stage,token['token']))
+        if stage==('device' if expire_at=='device' else 'capture') and (expire_at=='rejected' or token['token']=='private-1'):
+            return ledger._TOKEN_EXPIRED
+        records=[{'deviceId':'one'},{'deviceId':'two'}] if stage=='device' else []
+        return {'code':'0','data':{'total':len(records),'records':records}}
+    monkeypatch.setattr(module,'login_platform',login)
+    monkeypatch.setattr(ledger,'_post_with_token',post)
+    runtime.get_runtime().create('sync','device-sync',{'status':'pending'},runtime.actor.get())
+    runtime.tracked_run(module.run_device_sync,'sync',['a'])
+    result=runtime.get_runtime().get('sync')['platform_results'][0]
+    assert logins==['a','a'] and 'private-' not in str(result)
+    if expire_at=='rejected':
+        assert result['status']=='failed' and '身份失效' in result['error']
+        assert module.get_device(1,'a','one')['representative_status']=='failed'
+        assert len(calls)==3
+    else:
+        assert result['status']=='completed' and result['count']==2
+        assert len(calls)==4 and calls[-2:]==[('capture','private-2')]*2
+
+
 def test_sync_retains_platform_errors_and_manual_scene(managed,monkeypatch):
     module,_,rows=managed
     for key in ('a','b'):rows[key]={'plat_id':key,'platform_name':key,'base_url':'http://local.test','state':'1'}
@@ -176,7 +218,7 @@ def test_sync_retains_platform_errors_and_manual_scene(managed,monkeypatch):
     assert module.get_device(1,'a','same')['scene_labels']==['工厂']
 
 
-@pytest.mark.parametrize('outcome',['image','empty','error','cancel','bad_image','wrong_device','bad_url'])
+@pytest.mark.parametrize('outcome',['image','empty','error','cancel','bad_image','wrong_device','bad_url','no_response','denied'])
 def test_sync_fetches_one_representative_before_queueing_classification(managed,monkeypatch,outcome):
     from io import BytesIO
     from PIL import Image
@@ -200,6 +242,8 @@ def test_sync_fetches_one_representative_before_queueing_classification(managed,
         key=payload['model']['deviceId'];queries.append(key)
         assert module.get_device(1,'a',key)['scene_status']!='pending'
         if outcome=='error':raise requests.Timeout('private failure')
+        if outcome=='no_response':return None
+        if outcome=='denied':return {'code':403,'msg':'private failure'}
         return {'code':0,'data':{'total':0 if outcome=='empty' else 10000,'records':[] if outcome=='empty' else [{'deviceId':'wrong' if outcome=='wrong_device' else key,'success':True,'backPath':'file:///private' if outcome=='bad_url' else '/capture.jpg'}]}}
     monkeypatch.setattr(ledger,'_post_with_token',post)
     content=BytesIO();Image.new('RGB',(12,12),'red').save(content,format='PNG')
@@ -232,6 +276,10 @@ def test_sync_fetches_one_representative_before_queueing_classification(managed,
         assert device['scene_status']=='pending'
         assert device['representative_status']==('ready' if outcome=='image' else 'missing' if outcome=='empty' else 'failed')
         assert bool(device.get('representative_blob'))==(outcome=='image')
+        if outcome=='no_response':assert '接口未返回有效响应' in device['representative_error']
+        if outcome=='denied':
+            assert '查询权限' in device['representative_error']
+            assert 'private' not in device['representative_error']
     if outcome=='image':
         assert len(downloads)==2 and len(list((r.root/'images').rglob('*.png')))==1
         calls=len(queries);runtime.tracked_run(module.run_device_sync,'sync-representatives',['a'])

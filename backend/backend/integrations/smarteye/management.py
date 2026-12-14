@@ -22,7 +22,7 @@ _check_batch_slots=threading.BoundedSemaphore(1)
 _connection_slots=threading.BoundedSemaphore(2)
 PLATFORM_FIELDS=('plat_id','platform_name','base_url','username','login_url','state')
 ERRORS={'timeout':'连接超时，请检查网络或平台服务', 'connection':'无法连接，请检查地址和平台服务',
-        'captcha':'验证码识别或校验失败，请重试或检查识别结果', 'authentication':'登录失败，请检查账号或权限',
+        'captcha':'验证码识别或校验失败，请检查验证码模型后重试', 'authentication':'登录失败，请检查账号或权限',
         'response':'平台响应异常，请检查服务配置'}
 
 
@@ -206,19 +206,40 @@ def _platform_in_use(platform):
     return False
 
 
-def fetch_platform_devices(platform,token=None):
+class _PlatformLoginError(ValueError):pass
+
+
+def _sync_login(platform, token=None):
+    if token is None:token=login_platform(platform)
+    if not token.get('success'):
+        raise _PlatformLoginError(ERRORS.get(token.get('error_kind'),'平台登录失败，请检查连接或账号配置'))
+    return token
+
+
+def sync_query(platform,token,path,payload):
     from integrations.smarteye.api.ledger_image_downloader import _post_with_token,_TOKEN_EXPIRED
-    token=token if token is not None else login_platform(platform)
-    if not token.get('success'):raise ValueError(ERRORS.get(token.get('error_kind'),'平台登录失败，请检查连接或账号配置'))
+    if _cancelled():raise _SyncCancelled()
+    response=_post_with_token(platform['base_url'],path,payload,token)
+    if response is _TOKEN_EXPIRED:
+        if _cancelled():raise _SyncCancelled()
+        fresh=_sync_login(platform)
+        token.clear();token.update(fresh)
+        if _cancelled():raise _SyncCancelled()
+        response=_post_with_token(platform['base_url'],path,payload,token)
+        if response is _TOKEN_EXPIRED:raise _PlatformLoginError('重新登录后平台仍提示身份失效，请检查账号和登录配置')
+    return response
+
+
+def fetch_platform_devices(platform,token=None):
+    token=_sync_login(platform,token)
     result=[];current=1;expected_total=None;seen=set()
     while True:
-        if _cancelled():raise _SyncCancelled()
         payload={'current':current,'size':100,'extra':{},'model':{'alarmTypeId':'','scene':None,
             'deviceId':'','deviceName':None,'areaCode':None,'lastSnapTime':None,'alarmNumStatus':False,
             'startTime':None,'endTime':None,'captureType':None,'activeStatus':1,'orderByTime':True},
             'order':'descending','searchCount':True,'sort':'createdTime','total':0}
-        response=_post_with_token(platform['base_url'],'/api/alarm/device/device/config/page',payload,token)
-        if response is _TOKEN_EXPIRED or not response or str(response.get('code'))!='0':
+        response=sync_query(platform,token,'/api/alarm/device/device/config/page',payload)
+        if not isinstance(response,dict) or str(response.get('code'))!='0':
             raise ValueError('设备查询失败，请检查平台连接或账号权限')
         data=response.get('data',{})
         if not isinstance(data,dict):raise ValueError('设备分页响应格式无效')
@@ -254,8 +275,7 @@ def run_device_sync(task_id,platform_ids=None):
                 if _cancelled():return None
             try:
                 if _cancelled():return None
-                token=login_platform(platform)
-                if not token.get('success'):raise ValueError('平台登录失败')
+                token=_sync_login(platform)
                 rows=fetch_platform_devices(platform,token)
                 result['device_total']=len(rows)
                 for row in rows:
@@ -264,7 +284,15 @@ def run_device_sync(task_id,platform_ids=None):
                         registered=update_device(owner['tenant_id'],platform['plat_id'],row['device_id'],{
                             **row,'platform_name':platform['platform_name'],'updated_at':now(),
                             'representative_status':'fetching','representative_error':None,'representative_task_id':task_id},defer_classification=True)
-                    image,reused=ensure_representative(platform,token,registered)
+                    try:
+                        image,reused=ensure_representative(platform,token,registered)
+                    except _PlatformLoginError as exc:
+                        with get_runtime().lock:
+                            if _cancelled():return None
+                            update_device(owner['tenant_id'],platform['plat_id'],row['device_id'],{
+                                'representative_status':'failed','representative_error':str(exc)})
+                            result['image_failed_count']+=1
+                        raise
                     with get_runtime().lock:
                         if _cancelled():return None
                         update_device(owner['tenant_id'],platform['plat_id'],row['device_id'],{**image,'device_name':row['device_name']})
@@ -280,8 +308,8 @@ def run_device_sync(task_id,platform_ids=None):
             _status(owner['tenant_id'],platform['plat_id'],{'connection_status':'online','connection_error':None,'checked_at':now()})
             with get_runtime().lock:result['status']='completed'
         except _SyncCancelled:return None
-        except Exception:
-            message='设备同步失败，请检查平台连接、登录配置或设备查询权限'
+        except Exception as exc:
+            message=str(exc) if isinstance(exc,_PlatformLoginError) else '设备同步失败，请检查平台连接或设备查询权限'
             _status(owner['tenant_id'],platform['plat_id'],{'connection_status':'error','connection_error':message,'checked_at':now()})
             with get_runtime().lock:result.update(status='failed',error=message)
     from concurrent.futures import as_completed

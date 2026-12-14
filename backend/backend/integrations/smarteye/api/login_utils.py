@@ -1,6 +1,7 @@
 from integrations.smarteye.configuration import get_env
 # -*- coding: utf-8 -*-
-import os
+from io import BytesIO
+from PIL import Image
 import time
 import base64
 import logging
@@ -47,8 +48,16 @@ def recognize_captcha(captcha_binary: bytes) -> str:
     CAPTCHA_PROMPT = "请精准识别这张验证码图片中的数字，并帮我计算结果。要求：只返回计算的结果，不要添加任何解释。"
     try:
         from services.model_inference import headers
+        output = BytesIO()
+        with Image.open(BytesIO(captcha_binary)) as image:
+            scale = 4 if image.width < 512 else 1
+            if image.width * image.height * scale ** 2 > 2_000_000:
+                return ""
+            if scale > 1:
+                image = image.resize((image.width * scale, image.height * scale), Image.Resampling.LANCZOS)
+            image.convert("RGB").save(output, format="PNG")
         model = selected_captcha_model()
-        base64_captcha = base64.b64encode(captcha_binary).decode('utf-8')
+        base64_captcha = base64.b64encode(output.getvalue()).decode('ascii')
         payload = {
             "model": model.model_name if model else CAPTCHA_MODEL_NAME,
             "messages": [
@@ -60,24 +69,28 @@ def recognize_captcha(captcha_binary: bytes) -> str:
                     ]
                 }
             ],
-            "max_tokens": 20,
+            "max_tokens": 64,
             "temperature": 0.0
         }
         if model is None or 'qwen' in model.model_name.casefold():
             payload["chat_template_kwargs"] = {"enable_thinking": False}
-        if model:
-            auth = headers(model)
-            response = requests.post(model.base_url + model.endpoint, json=payload, timeout=model.timeout_seconds,
-                                     headers=auth, allow_redirects=False)
-        else:
-            auth = {}
-            response = requests.post(CAPTCHA_MODEL_API, json=payload, timeout=60)
+        url = model.base_url + model.endpoint if model else CAPTCHA_MODEL_API
+        auth = headers(model) if model else {}
+        response = requests.post(url, json=payload, timeout=model.timeout_seconds if model else 60,
+                                 headers=auth, allow_redirects=False)
         response.raise_for_status()
-        code = response.json()["choices"][0]["message"]["content"].strip()
+        choice = response.json()["choices"][0]
+        content = choice["message"].get("content")
+        if choice.get("finish_reason") == "length":
+            logger.warning('验证码模型输出被截断')
+            return ""
+        if not isinstance(content, str):
+            return ""
+        code = content.strip()
         token = auth.get('Authorization', '').removeprefix('Bearer ')
         if token and token in code:
             return ""
-        return code if re.fullmatch(r"-?\d+", code) else ""
+        return code if re.fullmatch(r"-?[0-9]+", code) else ""
     except Exception as e:
         logger.warning('验证码识别异常: %s', type(e).__name__)
         return ""
@@ -169,13 +182,13 @@ def get_token_by_login() -> Dict[str, Any]:
 
             login_rsp = requests.post(login_url, headers=login_headers, json=login_data, timeout=5)
             res = login_rsp.json()
-            if res.get("code") == -9:
+            if str(res.get("code")) == "-9":
                 last_error = res.get("msg", "验证码不正确")
                 continue
             login_rsp.raise_for_status()
 
             # 5. 解析结果
-            if res.get("code") == 0 and res.get("data"):
+            if valid_login(res):
                 data = res["data"]
                 # 记录过期时间（通常为2小时）
                 expire_time = (datetime.now() + timedelta(seconds=7100)).strftime("%Y-%m-%d %H:%M:%S")
@@ -194,6 +207,12 @@ def get_token_by_login() -> Dict[str, Any]:
         return {"success": False, "msg": f"登录流程异常: {str(e)}"}
 
 
+def valid_login(result: dict) -> bool:
+    data = result.get("data")
+    token = data.get("token") if isinstance(data, dict) else None
+    return str(result.get("code")) == "0" and isinstance(token, str) and bool(token.strip())
+
+
 def is_token_invalid_response(response: requests.Response) -> bool:
     """
     根据你提供的返回特征判断 Token 是否失效
@@ -201,7 +220,7 @@ def is_token_invalid_response(response: requests.Response) -> bool:
     """
     try:
         res_json = response.json()
-        if res_json.get("code") == 40005:
+        if str(res_json.get("code")) == "40005":
             return True
         if "解析用户身份错误" in res_json.get("msg", ""):
             return True
