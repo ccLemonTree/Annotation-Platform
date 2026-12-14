@@ -232,10 +232,12 @@ async def review(db, annotation, asset, approved, comment, user_id, source='manu
     negative=kind=='detection' and annotation.annotation_data.get('boxes')==[]
     queued=await db.scalar(select(AutomationItem.id).where(AutomationItem.annotation_id==annotation.id,
         AutomationItem.annotation_version==annotation.version,AutomationItem.status=='needs_review').limit(1))
-    if negative or queued and kind!='image':
+    if negative and source!='manual':
+        raise HTTPException(403,'负样本必须由人工审核')
+    if queued and kind!='image' and not negative:
         actor=await db.get(User,user_id)
         if source=='ai' or actor is None or actor.role!='admin':
-            raise HTTPException(403,'负样本及AI转人工条目必须由管理员最终审核')
+            raise HTTPException(403,'AI转管理员的非负样本必须由管理员最终审核')
     status = 'approved' if approved else 'rejected'
     if len(kinds)>1 or annotation.review_by_kind:
         statuses={item:(status if item==kind else annotation.status_for(item) or 'pending') for item in kinds}

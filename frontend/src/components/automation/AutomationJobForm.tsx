@@ -125,7 +125,7 @@ export default function AutomationJobForm({ projects, models, projectId, fixedPr
         </Form.Item>
       </Space>
       <p>外扩按框宽高计算，每边默认 20%。所有框置信度均严格高于自动通过阈值，并经审核模型整图完整性检查、外扩框确认通过后，才可自动通过。低分或不确定项送管理员待审。</p></>}
-      <Alert type="warning" showIcon title="负样本全部由管理员最终审核；零框不自动作为负样本通过。" style={{ marginBottom: 16 }} />
+      <Alert type="warning" showIcon title="负样本须由人工审核。管理员和已分配项目的普通用户均可审核，模型未检出目标时不会自动通过。" style={{ marginBottom: 16 }} />
       <Form.Item name="labels" label={detectionExample?'预标注类别':kind === 'review' ? '审核类别' : '检测类别 / 提示'} extra={detectionExample?'只检测这些项目类别，留空使用全部项目类别。':kind === 'review' ? '仅检查所选类别是否漏标；留空检查全部项目类别。未选类别无需补标，所有已有框仍逐框核验。历史审核结论不会自动更新。' : '留空使用模型默认类别。模型输出的新类别自动加入项目，首批新类别的框进入人工审核。'}
         rules={[{ validator: async (_, labels: string[]) => { if (labels?.some(label => !label.trim() || label.length > 100)) throw Error('每个类别须为 1–100 个字符'); } }]}>
         <Select aria-label={detectionExample?'预标注类别':kind === 'review' ? '审核类别' : '检测类别 / 提示'} mode={kind === 'review'||detectionExample ? 'multiple' : 'tags'} options={kind === 'review'||detectionExample ? projectLabels(selectedProjectId).map(value => ({value,label:value})) : undefined} tokenSeparators={[',', '，']} maxCount={100} allowClear />

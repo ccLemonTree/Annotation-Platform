@@ -226,7 +226,7 @@ async def test_preannotation_registers_model_classes_in_empty_project(client,aut
 
 
 @pytest.mark.asyncio
-async def test_negative_always_requires_admin_and_keeps_evidence(client,auth_headers,ready,test_engine,monkeypatch):
+async def test_negative_always_requires_human_review_and_keeps_evidence(client,auth_headers,ready,test_engine,monkeypatch):
     from services import automation
     async def detect(*args,**kwargs):return dict(boxes=[],warnings=[])
     async def audit(*args,**kwargs):return dict(boxes=[],completeness='pass',negative='pass',reason='没有项目目标')
@@ -274,7 +274,7 @@ async def test_manual_review_does_not_change_boxes_and_stale_admin_resolution_is
 
 
 @pytest.mark.asyncio
-async def test_qwen_unavailable_goes_to_admin_and_nonadmin_cannot_approve_negative(client,auth_headers,ready,test_engine,test_db,test_user,monkeypatch):
+async def test_member_can_review_queued_negative_when_qwen_unavailable(client,auth_headers,ready,test_engine,test_db,test_user,monkeypatch):
     from services import automation
     from services.auth import create_access_token
     async def detect(*args,**kwargs):return dict(boxes=[],warnings=[])
@@ -291,7 +291,7 @@ async def test_qwen_unavailable_goes_to_admin_and_nonadmin_cannot_approve_negati
     await test_db.commit()
     token=create_access_token({'user_id':test_user.id,'tenant_id':test_user.tenant_id})
     headers={'Authorization':'Bearer '+token}
-    assert client.post('/api/annotations/'+item['annotation_id']+'/review',headers=headers,json={'approved':True}).status_code==403
+    assert client.post('/api/annotations/'+item['annotation_id']+'/review',headers=headers,json={'approved':True}).status_code==200
 
 
 @pytest.mark.asyncio

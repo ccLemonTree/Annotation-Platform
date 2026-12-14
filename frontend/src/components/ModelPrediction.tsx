@@ -48,14 +48,14 @@ export function PredictionResultView({ result, assetId, imageId, labels }: { res
   </Space>;
 }
 
-export interface ModelPredictionProps { assetId: string; projectId: string; labels: string[]; disabled: boolean; keypointBoxes?: Box[]; allowDetection?: boolean; onApply: (boxes: Box[], project?: Project) => void }
+export interface ModelPredictionProps { assetId: string; projectId: string; labels: string[]; disabled: boolean; keypointBoxes?: Box[]; onApply: (boxes: Box[], project?: Project) => void }
 
-export default function ModelPrediction({ assetId, projectId, labels, disabled, keypointBoxes, allowDetection = true, onApply }: ModelPredictionProps) {
+export default function ModelPrediction({ assetId, projectId, labels, disabled, keypointBoxes, onApply }: ModelPredictionProps) {
   const [models, setModels] = useState<ModelService[]>([]);
   const [modelId, setModelId] = useState<string>();
   const [predictPoints, setPredictPoints] = useState(false);
   const [mode, setMode] = useState<KeypointMode>('crop_first');
-  const isKeypoint = !!keypointBoxes && (predictPoints || !allowDetection);
+  const isKeypoint = !!keypointBoxes && predictPoints;
   const pointInput = isKeypoint ? keypointBoxes : undefined;
   const [prompt, setPrompt] = useState('');
   const [loading, setLoading] = useState(false), [busy, setBusy] = useState(false);
@@ -112,7 +112,7 @@ export default function ModelPrediction({ assetId, projectId, labels, disabled, 
     finally { if (current === request.current) setBusy(false); }
   };
   return <Space orientation="vertical" size="small" style={{ width: '100%' }}>
-    {!!keypointBoxes && allowDetection && <Select aria-label="预测内容" value={isKeypoint ? 'keypoints' : 'standard'}
+    {!!keypointBoxes && <Select aria-label="预测内容" value={isKeypoint ? 'keypoints' : 'standard'}
       disabled={disabled || busy} onChange={value => {setPredictPoints(value === 'keypoints');setModelId(undefined);setPrompt('');}}
       options={[{value:'standard',label:'检测 / 描述'},{value:'keypoints',label:'关键点预标注'}]} />}
     {isKeypoint && <Select aria-label="关键点定位方式" value={mode} onChange={setMode} disabled={disabled || busy}

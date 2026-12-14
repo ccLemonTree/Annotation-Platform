@@ -109,7 +109,6 @@ export default function DetectionWorkspace({initial,cropLabels,imageView,setImag
   const historical=!!viewed&&!viewed.is_latest;
   const pendingBatch = !!workJobId && reviewStatus === 'pending';
   const readonly = loading || historical || (pendingBatch && neighbors?.matched === false);
-  const negativeReviewRestricted = (dirty ? boxes.length === 0 && negative : latest?.annotation_data.boxes?.length === 0) && !isAdmin;
   const width = asset?.width || 1, height = asset?.height || 1;
   const canvasPanels=useFittedImageColumn();
   const keypoints = project?.label_schema?.keypoints ?? [];
@@ -333,7 +332,7 @@ export default function DetectionWorkspace({initial,cropLabels,imageView,setImag
     } catch { setError('保存失败；若版本冲突，请先记录当前修改，再重新加载最新版本'); return false; }
     finally { saving.current = false; setBusy(false); }
   }
-  const canApprove = !readonly && !busy && !drawing && !jumping && !pendingCategories && !invalidLabels && !negativeReviewRestricted
+  const canApprove = !readonly && !busy && !drawing && !jumping && !pendingCategories && !invalidLabels
     && !((annotationLabel || reviewStatus || collectionId) && !neighbors)
     && (dirty ? (!!asset && !!labels.length && (boxes.length > 0 || negative)) : (!!latest && hasDetection));
   // Run once for each blocked navigation; draft/progress renders must not resubmit.
@@ -356,7 +355,7 @@ export default function DetectionWorkspace({initial,cropLabels,imageView,setImag
 
   const review = async (approved: boolean, commentText?: string) => {
     if (saving.current || ((annotationLabel || reviewStatus || collectionId) && !neighbors)) return;
-    if (approved ? !canApprove : (!latest || !hasDetection || dirty || readonly || negativeReviewRestricted || busy || drawing || jumping)) return;
+    if (approved ? !canApprove : (!latest || !hasDetection || dirty || readonly || busy || drawing || jumping)) return;
     saving.current = true; setBusy(true); setError('');
     let savedAnn: Annotation | undefined;
     let reviewed = false;
@@ -513,7 +512,6 @@ export default function DetectionWorkspace({initial,cropLabels,imageView,setImag
     {invalidLabels && <Alert type="warning" showIcon title="部分框的类别已不在项目配置中，请修改或删除这些框后保存；历史版本和冻结包不会自动改名。" style={{ marginBottom: 12 }} />}
     {duplicates.length > 0 && <Alert type="warning" showIcon title={`可能重复的同类框：${duplicates.map(([a, b]) => `${a + 1} / ${b + 1}`).join('、')}。真实遮挡允许重叠，请自行核对，不会自动删框。`} style={{ marginBottom: 12 }} />}
     {error && <Alert type="error" showIcon title={error} style={{ marginBottom: 12 }} />}
-    {negativeReviewRestricted && <Alert type="info" showIcon title="负样本须由管理员最终审核，当前账号无法通过或驳回。" style={{ marginBottom: 12 }} />}
     {pendingBatch && neighbors?.matched===false && <Alert type="info" showIcon title="当前图片已不在本批待审核范围内"
       action={<Button size="small" onClick={() => setNavigationReload(value => value + 1)}>刷新待审核队列</Button>} />}
     {navigationError && <Alert type="error" showIcon title={navigationError} style={{ marginBottom: 12 }}
@@ -557,7 +555,7 @@ export default function DetectionWorkspace({initial,cropLabels,imageView,setImag
       {isAdmin&&!!labels.length&&!pendingCategories&&<Button disabled={!project||readonly||busy||drawing||dirty} onClick={()=>void openLabels()}>设置类别</Button>}
       <Button type={dirty ? 'default' : 'primary'} loading={busy} disabled={!asset || readonly || !dirty || drawing || !labels.length || invalidLabels} onClick={save}>保存标注</Button>
       <Button type={dirty && canApprove ? 'primary' : 'default'} aria-label="审核通过" aria-keyshortcuts="R" loading={busy && canApprove} disabled={!canApprove} onClick={() => void review(true)}>{dirty ? '保存并通过（R）' : '审核通过（R）'}</Button>
-      <Button danger disabled={!hasDetection || dirty || readonly || busy || drawing || negativeReviewRestricted} onClick={() => { setRejectComment(''); setRejectOpen(true); }}>驳回</Button>
+      <Button danger disabled={!hasDetection || dirty || readonly || busy || drawing} onClick={() => { setRejectComment(''); setRejectOpen(true); }}>驳回</Button>
       <Button aria-label="撤销标注操作" disabled={!draft.past.length || readonly || busy || drawing} onClick={undo}>撤销</Button>
       <Button aria-label="重做标注操作" disabled={!draft.future.length || readonly || busy || drawing} onClick={redo}>重做</Button>
       {historical ? <Tag color="warning">v{viewed.version} · 当前为历史版本，只读。</Tag> :
@@ -602,10 +600,10 @@ export default function DetectionWorkspace({initial,cropLabels,imageView,setImag
               setRemovalPreview(undefined); setRemovalError(''); setRemovalOpen(true);
             }}>批量删除类别框</Button>}
         </Space>
-        {asset && (isAdmin || activePoint && boxes.some(box => box.yolo_class_id === undefined)) &&
-          <ModelPrediction assetId={asset.id} projectId={asset.project_id} labels={labels} allowDetection={isAdmin}
+        {asset && isAdmin &&
+          <ModelPrediction assetId={asset.id} projectId={asset.project_id} labels={labels}
           keypointBoxes={activePoint && !showingSource && boxes.some(box => box.yolo_class_id === undefined) ? boxes : undefined}
-          disabled={readonly || busy || drawing || jumping || (!isAdmin && showingSource)}
+          disabled={readonly || busy || drawing || jumping}
           onApply={(next, updated) => { if(updated){setProject(updated);if(!label)setLabel(next[0].label);} change({ boxes: next, negative: false }); setSelected(-1); }} />}
         <h3>框列表（{boxes.length}）</h3>
         <Button disabled={!asset||readonly||busy||drawing||jumping||showingSource||!label||!labels.length} onClick={()=>{
@@ -711,7 +709,7 @@ export default function DetectionWorkspace({initial,cropLabels,imageView,setImag
       <Space wrap style={{marginTop:16}}><Select aria-label="待删除框类别" value={removalLabel} options={labels.map(value=>({value,label:value}))} style={{minWidth:180}} disabled={busy}
         onChange={value=>{setRemovalLabel(value);setRemovalPreview(undefined);setRemovalError('');}}/><Button disabled={busy||!removalLabel} loading={removalPhase==='preview'} onClick={()=>void previewRemoval()}>预览影响</Button></Space>
       {removalPreview&&<><p>将从 <strong>{removalPreview.affected_images}</strong> 张图片中删除 <strong>{removalPreview.removed_boxes}</strong> 个 <strong>{removalPreview.label}</strong> 框。</p>
-        <p>其中 {removalPreview.empty_images} 张将变为空标注（负样本）；{removalPreview.reviewed_images} 张当前已通过审核。所有受影响图片会建立新版本并重新待审核，负样本须由管理员审核。</p>
+        <p>其中 {removalPreview.empty_images} 张将变为空标注（负样本）；{removalPreview.reviewed_images} 张当前已通过审核。所有受影响图片会建立新版本并重新待审核，负样本须由人工审核。</p>
         {!removalPreview.affected_images&&<Alert type="info" title="当前项目没有此类别的框，无需删除"/>}</>}
       <p>图片、其他类别框、历史版本及冻结导出包保留；项目类别配置和图库原始导入标注不变。</p>
       {removalError&&<Alert type="error" showIcon title={removalError}/>}
@@ -746,7 +744,7 @@ export default function DetectionWorkspace({initial,cropLabels,imageView,setImag
           ['切换重叠框（默认选小框）', 'Alt + 点击'],
         ].map(([action, keys]) => <div key={action}><dt>{action}</dt><dd><kbd>{keys}</kbd></dd></div>)}
       </dl>
-      <p className="workspace-help">切图前自动保存，保存失败时留在当前图片。负样本需管理员审核。</p>
+      <p className="workspace-help">切图前自动保存，保存失败时留在当前图片。审核负样本时，请确认整张图片都没有项目目标。</p>
       <p className="workspace-help">本地撤销保留最近 100 步；保存、重新加载、查看历史或切图会重置撤销记录。</p>
     </Modal>
   </Card>;

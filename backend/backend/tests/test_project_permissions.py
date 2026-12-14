@@ -157,6 +157,7 @@ def test_assignments_validate_atomically_and_empty_means_admin_only(client,permi
     ('GET','/api/image-semantics/jobs'),('POST','/api/image-semantics/search'),
     ('POST','/api/images/batch-upload'),('DELETE','/api/annotations/{annotation}'),
     ('POST','/api/batch/annotations/delete'),('GET','/api/model-previews/config'),
+    ('GET','/api/model-services'),('POST','/api/model-services/{random}/predict-keypoints'),
 ])
 def test_ordinary_user_management_api_default_deny(client,permissions,method,path):
     p=permissions
@@ -210,14 +211,34 @@ async def test_unassigned_objects_and_mixed_batch_cannot_be_accessed(client,perm
     assert client.get('/api/images',headers=p['user'],params={'source_project_id':str(p['hidden'].id)}).status_code==404
 
 
-def test_member_negative_review_still_needs_admin(client,permissions):
+@pytest.mark.parametrize('approved',[True,False])
+@pytest.mark.parametrize('batch',[True,False])
+def test_assigned_member_can_review_negative(client,permissions,approved,batch):
     p=permissions;assert assignments(client,p,[2]).status_code==200
     result=client.put('/api/annotations/'+str(p['annotations'][0].id),headers=p['user'],json={
         'base_version':1,'annotation_data':{'boxes':[]}})
     assert result.status_code==200
-    path='/api/annotations/'+result.json()['id']+'/review'
-    assert client.post(path,headers=p['user'],json={'approved':True}).status_code==403
-    assert client.post(path,headers=p['admin'],json={'approved':True}).status_code==200
+    annotation_id=result.json()['id']
+    path='/api/annotations/'+annotation_id
+    url='/api/batch/annotations/'+('approve' if approved else 'reject') if batch else path+'/review'
+    payload=[annotation_id] if batch else {'approved':approved,'kind':'detection'}
+    assert client.post(url,headers=p['peer'],json=payload).status_code==404
+    assert client.post(url,headers=p['user'],json=payload).status_code==200
+    saved=client.get(path,headers=p['user']).json()
+    assert saved['review_status']==('approved' if approved else 'rejected')
+    assert saved['reviewer_id']==2
+
+
+@pytest.mark.asyncio
+async def test_ai_cannot_approve_negative_even_for_admin(permissions,test_db):
+    from fastapi import HTTPException
+    from services.annotations import review
+    annotation=permissions['annotations'][0]
+    annotation.annotation_data={'boxes':[],'negative':True}
+    with pytest.raises(HTTPException) as error:
+        await review(test_db,annotation,permissions['asset'],True,None,1,source='ai',kind='detection')
+    assert error.value.status_code==403
+    assert annotation.review_status=='pending'
 
 
 def test_migration_can_deploy_without_unrelated_device_or_model_changes():

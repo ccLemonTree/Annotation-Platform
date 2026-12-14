@@ -151,7 +151,7 @@ async def process_one(sessions):
             'reason':'检测框置信度未全部严格超过自动通过阈值' if policy.auto_review else '此任务未启用大模型审核'}
         approved=not unknown and auto_pass(boxes,evidence,policy.auto_approve_confidence,job.kind=='preannotate')
         reason=evidence.get('reason','等待管理员审核')
-        if not boxes:reason='候选负样本必须由管理员最终审核；'+reason
+        if not boxes:reason='候选负样本必须由人工审核；'+reason
         if result.get('warnings'):
             approved=False;reason='检测结果含警告，请管理员核对；'+reason
     except asyncio.CancelledError:raise
