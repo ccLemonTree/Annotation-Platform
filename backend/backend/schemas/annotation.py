@@ -5,6 +5,8 @@ from pydantic import BaseModel, Field, ConfigDict, StrictInt, field_serializer
 from typing import Optional, Dict, Any, Literal
 from datetime import datetime, timezone
 from uuid import UUID
+from schemas.object_attributes import AttributeFilters
+from schemas.project_work import KeypointStatus
 
 
 class AnnotationBase(BaseModel):
@@ -37,7 +39,24 @@ class AnnotationUpdate(ReviewGuard):
     kind: Literal['detection','image'] | None = None
 
 
+class Queue(AttributeFilters):
+    preview: bool = False
+    project_id: UUID
+    preferred_id: UUID | None = None
+    exact: bool = False
+    work_job_id: UUID | None = None
+    collection_id: UUID | None = None
+    label: str | None = Field(None, max_length=100)
+    q: str | None = Field(None, max_length=255)
+    annotation_source: str | None = Field(None, max_length=50)
+    image_kind: Literal['all', 'originals', 'crops'] = 'all'
+    crop_label: list[str] = Field(default_factory=list, max_length=100)
+    keypoint_status: KeypointStatus = 'all'
+    ai_pending: bool = False
+
+
 class AnnotationReview(ReviewGuard):
+    next_queue: Queue | None = None
     """标注审核请求"""
     pending_only: bool = False
     approved: bool = Field(..., description="是否通过审核")
@@ -78,3 +97,7 @@ class AnnotationResponse(BaseModel):
     @field_serializer('created_at', 'updated_at', 'reviewed_at')
     def utc_datetime(self, value):
         return value.replace(tzinfo=timezone.utc) if value is not None and value.tzinfo is None else value
+
+
+class ReviewResult(AnnotationResponse):
+    next_claim: dict | None = None

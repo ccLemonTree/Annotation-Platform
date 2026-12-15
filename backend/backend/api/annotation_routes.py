@@ -1,4 +1,5 @@
 """Scoped annotation versions, review and business history."""
+import logging
 from uuid import UUID
 from datetime import timezone
 from fastapi import APIRouter, Depends, Query
@@ -10,7 +11,9 @@ from api.deps import get_current_user
 from api.asset_routes import scoped_asset
 from schemas.annotation import AnnotationCreate, AnnotationUpdate, AnnotationReview, AnnotationResponse
 from schemas.common import PaginatedResponse, PaginationParams
-from api.review_claim_routes import router as claims_router
+from api.review_claim_routes import router as claims_router, reserve
+from schemas.annotation import ReviewResult
+from services.project_work import prioritize_review
 from services.annotations import check_claim, locked_annotation, save_annotation, review, remove
 from services.annotation_scope import eligible_assets
 from services.project_access import project_condition
@@ -216,15 +219,27 @@ async def delete_annotation(annotation_id: UUID, db: AsyncSession = Depends(get_
     await remove(db, annotation, asset, current_user.id)
     await db.commit()
 
-@router.post('/{annotation_id}/review', response_model=AnnotationResponse)
+@router.post('/{annotation_id}/review', response_model=ReviewResult, response_model_exclude_unset=True)
 async def review_annotation(annotation_id: UUID, review_data: AnnotationReview,
     db: AsyncSession = Depends(get_db), current_user: User = Depends(get_current_user)):
     annotation, asset = await locked_annotation(db, annotation_id, current_user.tenant_id)
-    if review_data.pending_only and annotation.status_for(review_data.kind) != 'pending':
+    queue = review_data.next_queue
+    if queue and (not review_data.claim_token or queue.project_id != asset.project_id):
+        raise HTTPException(400, '连续审核必须使用当前项目的领取凭证')
+    prioritize_review()
+    if (queue or review_data.pending_only) and annotation.status_for(review_data.kind) != 'pending':
         raise HTTPException(409, '此标注已审核，请刷新待审核列表')
     await review(db, annotation, asset, review_data.approved, review_data.review_comment, current_user.id,kind=review_data.kind,
                  claim_token=review_data.claim_token,expected_status=review_data.expected_status,
                  work_session=review_data.work_session)
     await db.commit()
     await db.refresh(annotation)
-    return annotation
+    result = ReviewResult.model_validate(annotation)
+    if queue:
+        # The decision is durable; a failed hand-off must only retry acquisition.
+        try:
+            result.next_claim = await reserve(db, current_user, queue, with_history=True)
+        except Exception as exc:
+            await db.rollback()
+            logging.getLogger(__name__).warning('Next review reservation failed (%s)', type(exc).__name__)
+    return result

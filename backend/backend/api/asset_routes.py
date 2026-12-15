@@ -18,7 +18,7 @@ from fastapi import APIRouter, Depends, File, HTTPException, Query, UploadFile, 
 from fastapi.responses import FileResponse, StreamingResponse
 from PIL import Image, UnidentifiedImageError
 from pydantic import StringConstraints
-from sqlalchemy import and_, select, update, func, case, cast, or_, String
+from sqlalchemy import tuple_, and_, select, update, func, case, cast, or_, String
 from sqlalchemy.ext.asyncio import AsyncSession
 from starlette.background import BackgroundTask
 from starlette.concurrency import run_in_threadpool
@@ -188,8 +188,12 @@ async def asset_conditions(db,project,scope,image_kind,annotation_status=None,la
         conditions.append(Asset.annotation_status == annotation_status)
     conditions.extend(annotation_conditions(db,project,annotation_filter,label,keypoint_status))
     if review_status or ai_pending:
-        latest=select(1).where(Annotation.asset_id==Asset.id,Annotation.is_latest.is_(True))
-        if annotation_kind:latest=latest.where(Annotation.has_kind(annotation_kind))
+        latest=select(1).where(Annotation.project_id==project.id,Annotation.asset_id==Asset.id,Annotation.is_latest.is_(True))
+        if annotation_kind=='detection' and db.get_bind().dialect.name=='postgresql':
+            # Test presence without serializing every box and keypoint as text for queue counts.
+            latest=latest.where(func.jsonb_typeof(Annotation.annotation_data['boxes'])!='null')
+        elif annotation_kind:
+            latest=latest.where(Annotation.has_kind(annotation_kind))
         if review_status:
             state=Annotation.status_for_query(annotation_kind) if annotation_kind else Annotation.review_status
             latest=latest.where(state==review_status)
@@ -353,8 +357,10 @@ async def asset_neighbors(asset_id: UUID, response:Response,label:str|None=Query
         conditions = []
     else:
         key, created = Asset.id, Asset.created_at
-    ahead = or_(created > anchor_created, and_(created == anchor_created, key > asset.id))
-    behind = or_(created < anchor_created, and_(created == anchor_created, key < asset.id))
+    # Match the composite ordering index, including ties on the creation timestamp.
+    anchor = tuple_(anchor_created, asset.id)
+    ahead = tuple_(created, key) > anchor
+    behind = tuple_(created, key) < anchor
     order = select(key).where(*conditions)
     total, preceding, matched, previous, following = (await db.execute(
         select(func.count(key), func.count(key).filter(ahead),

@@ -468,3 +468,60 @@ async def test_review_expiry_stale_tab_and_assignment_revocation(client,permissi
     assert client.post(url+'renew',headers=p['peer'],json=other).status_code==404
     assert client.post(url+'release',headers=p['peer'],json=other).status_code==200
     assert acquire('user').json()['asset_id']==str(p['asset'].id)
+
+
+async def test_review_and_next_respects_scope_and_returns_fresh_history(client, permissions, test_db):
+    p=permissions
+    assert assignments(client,p,[2,3]).status_code==200
+    project=str(p['project'].id)
+    first=p['annotations'][0]
+    headers=p['user']
+    for label in ('person','other'):
+        asset=Asset(project_id=p['project'].id,original_name=label+'.jpg',blob_path='b',content_hash=label,
+                    file_size=1,source_type='upload',width=64,height=48)
+        test_db.add(asset)
+        await test_db.flush()
+        test_db.add(Annotation(asset_id=asset.id,annotation_data={'boxes':[{'label':label}]},version=1,
+                               annotation_source='auto',is_latest=True,review_status='pending'))
+        if label=='person':
+            expected=str(asset.id)
+    await test_db.commit()
+    url='/api/annotations/review-claims/acquire'
+    scope={'project_id':project,'label':'person','image_kind':'originals'}
+    token=client.post(url,headers=headers,json={**scope,'preferred_id':str(first.asset_id)}).json()['token']
+    path=f'/api/annotations/{first.id}/review'
+    body={'approved':True,'claim_token':token,'kind':'detection','pending_only':True,'next_queue':scope}
+    assert client.post(path,headers=headers,json={**body,'next_queue':{'project_id':str(p['hidden'].id)}}).status_code==400
+    response=client.post(path,headers=headers,json=body)
+    assert response.status_code==200,response.text
+    result=response.json()
+    assert result['review_status']=='approved'
+    nxt=result['next_claim']
+    assert nxt['asset_id']==expected and nxt['history'][0]['asset_id']==expected
+    assert nxt['history'][0]['is_latest']
+    assert client.post(url,headers=p['peer'],json=scope).json()=={'asset_id':None}
+    repeat=client.post(path,headers=headers,json=body)
+    assert repeat.status_code==409
+    r=client.post('/api/annotations/'+nxt['history'][0]['id']+'/review',headers=headers,
+        json={**body,'claim_token':nxt['token'],'approved':False})
+    assert r.json()['next_claim']=={'asset_id':None}
+    assert r.json()['review_status']=='rejected'
+
+
+async def test_review_survives_next_claim_failure(client, permissions, monkeypatch):
+    from api import annotation_routes
+    p=permissions
+    assert assignments(client,p,[2]).status_code == 200
+    current=p['annotations'][0]
+    queue={'project_id':str(p['project'].id),'preview':True}
+    claim=client.post('/api/annotations/review-claims/acquire',headers=p['user'],json=queue).json()
+    assert claim['asset_id']==str(current.asset_id)
+    async def unavailable(*args,**kwargs):
+        raise TimeoutError()
+    monkeypatch.setattr(annotation_routes,'reserve',unavailable)
+    path=f'/api/annotations/{current.id}'
+    response=client.post(path+'/review',headers=p['user'],json={'approved':True,'kind':'detection',
+        'claim_token':claim['token'],'next_queue':queue})
+    assert response.status_code==200
+    assert response.json()['review_status']=='approved' and 'next_claim' not in response.json()
+    assert client.get(path,headers=p['user']).json()['review_status']=='approved'

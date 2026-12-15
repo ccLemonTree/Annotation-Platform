@@ -1,40 +1,26 @@
 """Short, renewable reservations for the existing project review queue."""
 from datetime import datetime, timedelta
-from typing import Literal
 from uuid import UUID, uuid4
 
 from fastapi import APIRouter, Depends, HTTPException
-from pydantic import BaseModel, Field
-from sqlalchemy import and_, delete, func, select, update
+from pydantic import BaseModel
+from sqlalchemy import tuple_, and_, delete, func, select, update
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from api.asset_routes import asset_conditions, scoped_asset, scoped_project, KeypointStatus
+from api.asset_routes import asset_conditions, scoped_asset, scoped_project
 from api.deps import get_current_user
 from database import get_db_session
 from models import Annotation, Asset, User
 from models.annotation import ReviewClaim
 from schemas.object_attributes import AttributeFilters
+from schemas.annotation import Queue, AnnotationResponse
+from services.project_work import prioritize_review
 from services.annotation_scope import eligible_assets
 
 router = APIRouter(prefix='/review-claims')
 TTL = timedelta(minutes=5)
-
-
-class Queue(AttributeFilters):
-    project_id: UUID
-    preferred_id: UUID | None = None
-    exact: bool = False
-    work_job_id: UUID | None = None
-    collection_id: UUID | None = None
-    label: str | None = Field(None, max_length=100)
-    q: str | None = Field(None, max_length=255)
-    annotation_source: str | None = Field(None, max_length=50)
-    image_kind: Literal['all', 'originals', 'crops'] = 'all'
-    crop_label: list[str] = Field(default_factory=list, max_length=100)
-    keypoint_status: KeypointStatus = 'all'
-    ai_pending: bool = False
 
 
 class Reservation(BaseModel):
@@ -44,20 +30,29 @@ class Reservation(BaseModel):
 
 @router.post('/acquire')
 async def acquire(data: Queue, db: AsyncSession = Depends(get_db_session), user: User = Depends(get_current_user)):
+    return await reserve(db, user, data)
+
+
+async def reserve(db, user, data: Queue, *, with_history=False):
     project = await scoped_project(db, data.project_id, user.tenant_id)
+    prioritize_review()
     kind = 'detection' if project.task_type == 'detection' else 'image'
     attrs = AttributeFilters(attribute_key=data.attribute_key, attribute_state=data.attribute_state, attribute_value=data.attribute_value)
     conditions = await asset_conditions(db, project, 'annotation', data.image_kind, label=data.label, q=data.q,
         review_status='pending', annotation_kind=kind, work_job_id=data.work_job_id, ai_pending=data.ai_pending,
         collection_id=data.collection_id, include_source_collections=True, attributes=attrs,
         crop_label=data.crop_label, keypoint_status=data.keypoint_status)
-    current = select(1).where(Annotation.asset_id == Asset.id, Annotation.is_latest.is_(True),
-        Annotation.has_project_format(project.task_type))
-    if data.annotation_source:
-        current = current.where(Annotation.annotation_source == data.annotation_source)
+    # For detection the pending filter already requires a latest detection version.
+    if data.annotation_source or kind != 'detection':
+        current = select(1).where(Annotation.asset_id == Asset.id, Annotation.is_latest.is_(True),
+                                  Annotation.has_project_format(project.task_type))
+        if data.annotation_source:
+            current = current.where(Annotation.annotation_source == data.annotation_source)
+        conditions.append(current.exists())
     now = datetime.utcnow()
     busy = select(1).where(ReviewClaim.asset_id == Asset.id, ReviewClaim.expires_at > now)
-    candidates = select(Asset.id).where(*conditions, current.exists(), ~busy.exists()).limit(1).with_for_update(skip_locked=True)
+    available = select(Asset.id).where(*conditions, ~busy.exists()).limit(1)
+    candidates = available.with_for_update(skip_locked=True)
     insert = pg_insert if db.get_bind().dialect.name == 'postgresql' else sqlite_insert
     for attempt in range(3):
         asset_id = None
@@ -74,8 +69,21 @@ async def acquire(data: Queue, db: AsyncSession = Depends(get_db_session), user:
         take = insert(ReviewClaim).values(asset_id=asset_id, **values).on_conflict_do_update(
             index_elements=[ReviewClaim.asset_id], set_=values, where=ReviewClaim.expires_at <= now)
         if await db.scalar(take.returning(ReviewClaim.asset_id)):
+            result = {'asset_id': asset_id, 'token': values['token']}
+            if data.preview:
+                # A hint for image prefetch only. Never reserve or lock a second image.
+                created = select(Asset.created_at).where(Asset.id == asset_id).correlate(None).scalar_subquery()
+                result['preview_id'] = await db.scalar(available.where(
+                    tuple_(Asset.created_at, Asset.id) < tuple_(created, asset_id)
+                ).order_by(Asset.created_at.desc(), Asset.id.desc()))
+            if with_history:
+                # Read after acquiring the asset lock. Never serve annotations from an unclaimed preview.
+                rows = await db.scalars(select(Annotation).where(Annotation.asset_id == asset_id,
+                    Annotation.project_id == project.id).order_by(Annotation.created_at.desc(),
+                    Annotation.version.desc(), Annotation.id).limit(100))
+                result['history'] = [AnnotationResponse.model_validate(row) for row in rows]
             await db.commit()
-            return {'asset_id': asset_id, 'token': values['token']}
+            return result
     return {'asset_id': None}
 
 

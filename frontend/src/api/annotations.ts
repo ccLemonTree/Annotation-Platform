@@ -54,7 +54,10 @@ export interface AnnotationUpdate extends ReviewGuard {
   kind?: AnnotationKind;
 }
 
+export type Reservation = {asset_id:string; token:string; preview_id?:string|null; history?:Annotation[]};
+export type NextClaim = Reservation | {asset_id:null};
 export interface AnnotationReview extends ReviewGuard {
+  next_queue?: Record<string,unknown>;
   pending_only?: boolean;
   approved: boolean;
   review_comment?: string;
@@ -152,7 +155,7 @@ export const deleteAnnotation = async (annotationId: string): Promise<void> => {
 export const reviewAnnotation = async (
   annotationId: string,
   data: AnnotationReview
-): Promise<Annotation> => {
+): Promise<Annotation & {next_claim?: NextClaim}> => {
   const response = await apiClient.post(
     `/api/annotations/${annotationId}/review`,
     data

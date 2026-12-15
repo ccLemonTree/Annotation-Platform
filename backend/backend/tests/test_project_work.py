@@ -496,3 +496,87 @@ async def test_index_search_and_pair_export(work_env,monkeypatch):
     with stream,zipfile.ZipFile(stream) as archive:
         pair=json.loads(archive.read('queries.jsonl').decode())
         assert pair['query']['text']=='黑色衣服' and len(pair['negatives'])==1 and not pair['positives']
+
+
+@pytest.mark.asyncio
+async def test_review_priority_temporarily_limits_background_work(monkeypatch):
+    from services import project_work as worker
+    entered=[]
+    unblock=asyncio.Event()
+    async def process(*args):
+        entered.append(True)
+        await unblock.wait()
+        return True
+    monkeypatch.setattr(worker,'process_one',process)
+    monkeypatch.setattr(worker.settings,'PROJECT_WORK_CONCURRENCY',6)
+    monkeypatch.setattr(worker,'_review_until',0.)
+    monkeypatch.setattr(worker,'_worker',True)
+    worker.prioritize_review()
+    task=asyncio.create_task(worker.run_worker(None))
+    try:
+        for _ in range(100):
+            if len(entered)>=2:break
+            await asyncio.sleep(.02)
+        assert len(entered)==2
+        worker._review_until=0
+        for _ in range(100):
+            if len(entered)==6:break
+            await asyncio.sleep(.02)
+        assert len(entered)==6
+    finally:
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):await task
+
+
+@pytest.mark.asyncio
+async def test_phash_cache_is_per_job_and_reloads_on_restart(work_env,test_engine):
+    from sqlalchemy import event
+    from schemas.project_work import WorkflowCreate
+    from services import project_work as worker, project_workflow
+    from models import Asset, ProjectWorkItem
+    env=work_env
+    from services.storage import get_storage
+    for i in range(2):
+        data=BytesIO()
+        Image.new('RGB',(64,48),(255,0,i+1)).save(data,'PNG')
+        raw=data.getvalue()
+        path=f'filter-{i}.png'
+        await get_storage().save_file(BytesIO(raw),path)
+        env.db.add(Asset(project_id=env.project.id,original_name=path,blob_path=path,
+            content_hash=hashlib.sha256(raw).hexdigest(),file_size=len(raw),width=64,
+            height=48,source_type='upload'))
+    await env.db.commit()
+    statements=[]
+    def capture(conn,cursor,stmt,params,ctx,many):
+        if 'project_work_items.result' in stmt and 'phash' in str(params) and 'LIMIT' in stmt:
+            statements.append(stmt)
+    event.listen(test_engine.sync_engine,'before_cursor_execute',capture)
+    try:
+        async with httpx.AsyncClient() as http:
+            for i in range(2):
+                job,=await project_workflow.create(env.db,env.project,WorkflowCreate(
+                    steps=[{'operation':'img_filter','img_filter_config':{'dedup_phash_distance':4}}]),env.user.id)
+                assert await worker.process_one(env.sessions,http)
+                if i:worker._filter_history.cache_clear()
+                assert await worker.process_one(env.sessions,http)
+                assert await worker.process_one(env.sessions,http)
+                async with env.sessions() as db:
+                    rows=(await db.scalars(select(ProjectWorkItem).where(ProjectWorkItem.job_id==job.id))).all()
+                    assert all(r.status=='completed' for r in rows)
+                    assert sum(r.result['passed'] for r in rows)==1
+                assert len(statements)==(3 if i else 1)
+    finally:
+        event.remove(test_engine.sync_engine,'before_cursor_execute',capture)
+
+
+def test_filter_hash_distance_matches_original_threshold():
+    from services.workflow_builtins import execute_img_filter
+    data=BytesIO()
+    Image.new('RGB',(64,48),'red').save(data,'PNG')
+    config={'dedup_phash_distance':4}
+    current=int(execute_img_filter(data.getvalue(),config)['phash'],16)
+    for changed in (0,4,5,16):
+        candidate=current ^ ((1 << changed)-1)
+        cached=execute_img_filter(data.getvalue(),config,[candidate])
+        assert cached==execute_img_filter(data.getvalue(),config,[f'{candidate:016x}'])
+        assert cached['passed']==(changed>4)

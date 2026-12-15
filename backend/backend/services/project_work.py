@@ -8,7 +8,8 @@ from collections import OrderedDict, defaultdict
 from copy import deepcopy
 from datetime import datetime, timezone
 from io import BytesIO
-from time import time
+from functools import lru_cache
+from time import monotonic, time
 from uuid import UUID
 import httpx
 from PIL import Image,PngImagePlugin
@@ -38,6 +39,51 @@ from services.preannotation_examples import manual_example,validate_example,read
 from config.settings import settings
 
 _worker=None
+_review_until = 0.0
+
+
+def prioritize_review():
+    global _review_until
+    if _worker is not None:
+        _review_until = monotonic() + 30
+
+
+class _FilterHistory:
+    def __init__(self):
+        self.lock = asyncio.Lock()
+        self.hashes = None
+
+
+@lru_cache(maxsize=16)
+def _filter_history(job_id):
+    return _FilterHistory()
+
+
+async def _deduplicate_image(sessions, work, content, config):
+    from services.workflow_builtins import execute_img_filter
+    history = _filter_history(work['job_id'])
+    # Single worker process. Serialize comparisons per job through commit so two
+    # identical images cannot both pass. No DB connection is held while waiting.
+    async with history.lock:
+        if history.hashes is None:
+            phash = ProjectWorkItem.result['phash'].as_string()
+            async with sessions() as db:
+                values = (await db.scalars(select(phash).where(
+                    ProjectWorkItem.job_id == work['job_id'], ProjectWorkItem.status == 'completed',
+                    ProjectWorkItem.result['passed'].as_boolean().is_(True), phash.is_not(None),
+                ).limit(5000))).all()
+            history.hashes = []
+            for value in values:
+                if value and len(value)==16:
+                    try:
+                        history.hashes.append(int(value,16))
+                    except ValueError:
+                        continue
+        result = await asyncio.to_thread(execute_img_filter, content, config, history.hashes)
+        if await finish(sessions,work,result,None) and result['passed'] and len(history.hashes)<5000:
+            history.hashes.append(int(result['phash'],16))
+
+
 logger=logging.getLogger(__name__)
 MAX_AUTO_RETRY_ATTEMPTS = 5
 # Bound vision review separately from the higher-throughput detection workers.
@@ -928,6 +974,7 @@ async def finish(sessions,work,result,error):
                 from services.project_workflow import forward
                 await forward(db,work,result)
             await db.commit()
+            return True
         except (HTTPException,DBAPIError) as exc:
             if isinstance(exc,DBAPIError):
                 if not work['options'].get('workflow_id') or getattr(exc.orig,'sqlstate',None) not in ('40P01','40001'):
@@ -1162,13 +1209,6 @@ async def process_one(sessions,client):
                         content = await read_content(asset)
                         width, height = asset.width, asset.height
                     asset_meta = dict(original_name=asset.original_name, source_type=asset.source_type, crop_label=crop_label(asset))
-                    existing_phashes = []
-                    if work['operation'] == 'img_filter' and (options.get('img_filter_config') or {}).get('dedup_phash_distance') is not None:
-                        phash_col = ProjectWorkItem.result['phash'].as_string()
-                        existing_phashes = list((await db.scalars(select(phash_col).where(
-                            ProjectWorkItem.job_id == work['job_id'], ProjectWorkItem.status == 'completed',
-                            ProjectWorkItem.result['passed'].as_boolean().is_(True), phash_col.is_not(None),
-                        ).limit(5000))).all())
                 configs=await validate_snapshots(db,work['tenant_id'],[work['model'],work['options'].get('attribute_model')],lock=False)
                 if work['options'].get('attribute_schema') and not work['options'].get('workflow_attribute_override') and work['options']['attribute_schema']!=((await db.get(Project,work['project_id'])).label_schema or {}).get('object_attributes'):
                     raise HTTPException(409,'属性配置已变更，请新建批次')
@@ -1190,7 +1230,11 @@ async def process_one(sessions,client):
                                                      boxes=boxes, attributes=attrs, config=options['branch_config'],
                                                      classification_labels=ann_data.get('labels') or [])
                 elif work['operation'] == 'img_filter':
-                    result = await asyncio.to_thread(builtins.execute_img_filter, content, options['img_filter_config'], existing_phashes)
+                    config = options['img_filter_config']
+                    if config.get('dedup_phash_distance') is not None:
+                        await _deduplicate_image(sessions, work, content, config)
+                        return True
+                    result = await asyncio.to_thread(builtins.execute_img_filter, content, config)
                 elif work['operation'] == 'box_clean':
                     result = builtins.execute_box_clean(boxes, width, height, options['box_clean_config'])
                 elif work['operation'] == 'img_transform':
@@ -1450,7 +1494,13 @@ async def run_worker(sessions):
                 async with gate:
                     if needs_recovery and in_flight == 0:
                         await _run_recovery_locked()
-                    in_flight += 1
+                    # Let existing jobs finish. Limit new starts while reviewers are active.
+                    throttled = in_flight >= 2 and monotonic() < _review_until
+                    if not throttled:
+                        in_flight += 1
+                if throttled:
+                    await asyncio.sleep(.25)
+                    continue
                 busy = False
                 failed = False
                 try:
@@ -1481,6 +1531,7 @@ async def start_worker():
     # shortcut: one backend process; use leases before running multiple workers.
     await resume_waiting_workflows(AsyncSessionLocal)
     await recover_running(AsyncSessionLocal)
+    _filter_history.cache_clear()
     _worker=asyncio.gather(run_worker(AsyncSessionLocal), run_workflow_initializer(AsyncSessionLocal))
 
 

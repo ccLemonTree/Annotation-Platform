@@ -29,7 +29,7 @@ def compute_image_metrics(image: Image.Image, need_sharpness: bool, need_brightn
     return metrics
 
 
-def execute_img_filter(content: bytes, config: dict, existing_phashes: list[str] | None = None) -> dict:
+def execute_img_filter(content: bytes, config: dict, existing_phashes: list[str | int] | None = None) -> dict:
     with Image.open(BytesIO(content)) as opened:
         image = opened.convert('RGB')
         width, height = image.size
@@ -64,12 +64,19 @@ def execute_img_filter(content: bytes, config: dict, existing_phashes: list[str]
     if config.get('max_brightness') is not None and metrics['brightness'] > config['max_brightness']:
         reasons.append(f'平均亮度 {metrics["brightness"]} > {config["max_brightness"]}')
     if not reasons and dedup_dist is not None and existing_phashes:
-        current_hash = imagehash.hex_to_hash(metrics['phash'])
+        # pHash is a fixed-width 64-bit hex string. XOR counts exactly the differing pixels.
+        current_hash = int(metrics['phash'], 16)
         for prev in existing_phashes:
-            try:
-                dist = current_hash - imagehash.hex_to_hash(prev)
-            except Exception:
+            if isinstance(prev, str):
+                if len(prev) != 16:
+                    continue
+                try:
+                    prev = int(prev, 16)
+                except ValueError:
+                    continue
+            if not isinstance(prev, int) or not 0 <= prev < 1 << 64:
                 continue
+            dist = (current_hash ^ prev).bit_count()
             if dist <= dedup_dist:
                 reasons.append(f'pHash 近似重复（距离 {dist} <= {dedup_dist}）')
                 break

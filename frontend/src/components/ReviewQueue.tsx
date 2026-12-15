@@ -3,10 +3,16 @@ import { Alert, Button, Space, Spin, Tag, Typography } from 'antd';
 import { Link, useNavigate, useSearchParams } from 'react-router-dom';
 import apiClient, { API_BASE_URL } from '../api/client';
 
+import type { Annotation, NextClaim, Reservation } from '../api/annotations';
+import { preloadAsset } from '../api/assets';
+import { preloadImageBlob } from '../utils/imageBlobCache';
+
 const url = '/api/annotations/review-claims';
-type Reservation = { asset_id: string; token: string };
 type Progress = { remaining: number; claimed: number; reviewers: { username: string; count: number }[] };
-const Session = createContext<{ token?: string; paused?: boolean; next?: () => void }>({});
+const Session = createContext<{
+  token?:string; paused?:boolean; history?:Annotation[];
+  nextQueue?:Record<string,unknown>; next?:(claim?:NextClaim)=>void;
+}>({});
 export const useReviewQueue = () => useContext(Session);
 
 export function ReviewProgress({projectId,revision}: {projectId: string;revision?: string}) {
@@ -39,7 +45,7 @@ function release(claim: Reservation) {
   if (!auth) return;
   void fetch(API_BASE_URL + url + '/release', { method:'POST', keepalive:true,
     headers:{ 'Content-Type':'application/json', Authorization:'Bearer ' + auth },
-    body: JSON.stringify(claim) }).catch(() => {});
+    body: JSON.stringify({asset_id:claim.asset_id,token:claim.token}) }).catch(() => {});
 }
 
 function filters(search: string) {
@@ -58,6 +64,7 @@ export default function ReviewQueue({assetId,projectId,children}: {assetId:strin
   const search=params.toString();
   const navigate=useNavigate();
   const current=useRef<Reservation | null>(null);
+  const handoff=useRef<NextClaim|undefined>(undefined);
   const [claim,setClaim]=useState<Reservation | null>(null);
   const [message,setMessage]=useState('');
   const [paused,setPaused]=useState(false);
@@ -70,6 +77,8 @@ export default function ReviewQueue({assetId,projectId,children}: {assetId:strin
   useEffect(() => {
     const leave=() => {
       if (current.current) release(current.current);
+      if (handoff.current?.asset_id) release(handoff.current);
+      handoff.current=undefined;
       current.current=null;
     };
     const hide=() => { leave(); setPaused(true); };
@@ -86,8 +95,10 @@ export default function ReviewQueue({assetId,projectId,children}: {assetId:strin
       setMessage('');
       const exact=reclaim.current;
       try {
-        const {data}=await apiClient.post<Reservation | {asset_id:null}>(url+'/acquire',
-          {...filters(search), project_id:projectId, preferred_id:assetId, exact}, {skipErrorToast:true});
+        // Consume a hand-off only after the previous editor (and dirty-draft blocker) has unmounted.
+        const data=handoff.current ?? (await apiClient.post<NextClaim>(url+'/acquire',
+          {...filters(search), project_id:projectId, preferred_id:assetId, exact, preview:true}, {skipErrorToast:true})).data;
+        handoff.current=undefined;
         if (!active) {
           if (data.asset_id) release(data);
           return;
@@ -131,7 +142,7 @@ export default function ReviewQueue({assetId,projectId,children}: {assetId:strin
       if (Date.now()-lastRenewal<60000 || lastActivity<=lastRenewal) return;
       renewing=true;
       try {
-        await apiClient.post(url+'/renew',claim,{skipErrorToast:true});
+        await apiClient.post(url+'/renew',{asset_id:claim.asset_id,token:claim.token},{skipErrorToast:true});
         lastRenewal=Date.now();
       } catch { pause(); }
       finally { renewing=false; }
@@ -139,7 +150,19 @@ export default function ReviewQueue({assetId,projectId,children}: {assetId:strin
     return () => { clearInterval(timer); events.forEach(event=>window.removeEventListener(event,touch)); };
   },[assetId,claim,paused]);
 
-  const next=() => {
+  useEffect(()=>{
+    const id=claim?.preview_id;
+    if(!id||paused)return;
+    preloadImageBlob(`/api/assets/${id}/content?preview=true`);
+    preloadAsset(id);
+  },[claim,paused]);
+
+  const next=(reserved?:NextClaim) => {
+    if(current.current!==claim){
+      if(reserved?.asset_id)release(reserved);
+      return;
+    }
+    handoff.current=reserved;
     current.current=null;
     setClaim(null);
     setReload(n=>n+1);
@@ -147,14 +170,15 @@ export default function ReviewQueue({assetId,projectId,children}: {assetId:strin
   return <>
     <Space wrap style={{marginBottom:8}}>
       <Tag color="blue">协同审核</Tag>
-      <ReviewProgress projectId={projectId} revision={paused ? 'paused' : claim?.token}/>
+      <ReviewProgress projectId={projectId} revision={paused ? 'paused' : message ? 'stopped' : 'active'}/>
       <Typography.Text type="secondary">空闲 5 分钟自动释放</Typography.Text>
       <Link to={'/annotations?'+back}>返回待审核列表</Link>
     </Space>
     {(paused || message) && <Alert type="warning" showIcon title={message || '审核占用已失效，重新领取后可继续。'}
       action={<Button size="small" onClick={()=>{reclaim.current=paused;setReload(n=>n+1);}}>重新领取</Button>} />}
     {claim?.asset_id===assetId
-      ? <Session.Provider value={{token:claim.token,paused,next}}>{children}</Session.Provider>
+      ? <Session.Provider value={{token:claim.token,paused,next,history:claim.history,
+        nextQueue:{...filters(search),project_id:projectId,preferred_id:claim.preview_id??undefined,preview:true}}}>{children}</Session.Provider>
       : !message && <Spin tip="正在领取待审核图片"><div style={{minHeight:120}}/></Spin>}
   </>;
 }

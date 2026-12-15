@@ -263,7 +263,10 @@ export default function DetectionWorkspace({initial,cropLabels,imageView,setImag
     const configured = Array.isArray(p.label_schema?.labels) ? p.label_schema.labels as string[] : [];
     setLabel(previous => configured.includes(previous) ? previous : configured[0] || '');
     const controller = new AbortController();
-    readAnnotationHistory(assetId,controller.signal).then(records=>{
+    const history=session.history;
+    const initialRead=!readAttempt && history?.some(a=>a.asset_id===assetId && a.is_latest)
+      ? Promise.resolve({items:history}) : readAnnotationHistory(assetId,controller.signal);
+    initialRead.then(records=>{
       if(controller.signal.aborted)return;
       const current=records.items.find(a=>a.is_latest);
       setHistory(records.items); setLatest(current); accept(current);
@@ -288,10 +291,11 @@ export default function DetectionWorkspace({initial,cropLabels,imageView,setImag
   useEffect(() => {
     let active = true;
     setNeighbors(undefined); setNavigationError(''); setJumpPosition(null);
-    getAssetNeighbors(assetId,annotationLabel,reviewStatus,collectionId,{work_job_id:workJobId,image_kind:imageKind,crop_label:cropLabel,annotation_kind:'detection',annotation_filter:annotationFilter,keypoint_status:keypointStatus,ai_pending:aiPending||undefined}).then(result => { if (active) { setNeighbors(result); setJumpPosition(result.matched===false?null:result.position); } })
+    const timer=window.setTimeout(()=>{void getAssetNeighbors(assetId,annotationLabel,reviewStatus,collectionId,{work_job_id:workJobId,image_kind:imageKind,crop_label:cropLabel,annotation_kind:'detection',annotation_filter:annotationFilter,keypoint_status:keypointStatus,ai_pending:aiPending||undefined}).then(result => { if (active) { setNeighbors(result); setJumpPosition(result.matched===false?null:result.position); } })
       .catch(() => { if (active) setNavigationError(reviewStatus?'审核筛选队列读取失败，请重试并确认后台支持审核状态筛选':'图片顺序读取失败，请重试'); });
-    return () => { active = false; };
-  }, [assetId, annotationLabel, cropLabel, reviewStatus, collectionId, workJobId, imageKind, aiPending, annotationFilter, keypointStatus, navigationReload]);
+    },session.token&&!pendingBatch?650:0);
+    return () => { active = false; clearTimeout(timer); };
+  }, [assetId, session.token, pendingBatch, annotationLabel, cropLabel, reviewStatus, collectionId, workJobId, imageKind, aiPending, annotationFilter, keypointStatus, navigationReload]);
   useEffect(() => {
     if (asset && !rememberAnnotationProgress(asset)) notice.warning('浏览器存储不可用，无法记住本次标注位置');
   }, [asset, notice]);
@@ -354,8 +358,10 @@ export default function DetectionWorkspace({initial,cropLabels,imageView,setImag
     } catch { setError('保存失败；若版本冲突，请先记录当前修改，再重新加载最新版本'); return false; }
     finally { saving.current = false; setBusy(false); }
   }
+  const waitingForQueue = session.token ? readyImage!==assetId || (pendingBatch && !neighbors)
+    : !!(annotationLabel || reviewStatus || collectionId) && !neighbors;
   const canApprove = !readonly && !busy && !drawing && !jumping && !pendingCategories && !invalidLabels
-    && !((annotationLabel || reviewStatus || collectionId) && !neighbors)
+    && !waitingForQueue
     && (dirty ? (!!asset && !!labels.length && (boxes.length > 0 || negative)) : (!!latest && hasDetection));
   // Run once for each blocked navigation; draft/progress renders must not resubmit.
   useEffect(() => {
@@ -376,7 +382,7 @@ export default function DetectionWorkspace({initial,cropLabels,imageView,setImag
   }, [blocker.state]);
 
   const review = async (approved: boolean, commentText?: string) => {
-    if (saving.current || ((annotationLabel || reviewStatus || collectionId) && !neighbors)) return;
+    if (saving.current || waitingForQueue) return;
     if (approved ? !canApprove : (!latest || !hasDetection || dirty || readonly || busy || drawing || jumping)) return;
     const work_session=finishWork.current?.();
     saving.current = true; setBusy(true); setError('');
@@ -393,7 +399,7 @@ export default function DetectionWorkspace({initial,cropLabels,imageView,setImag
       }
       if (!target) return;
       const comment = approved ? '人工核对通过' : (commentText?.trim() || '需要修改');
-      const updated = await reviewAnnotation(target.id, { kind: 'detection', approved, review_comment: comment, pending_only: !!session.token, work_session, claim_token:session.token, expected_status:annotationReviewStatus(target,'detection') });
+      const updated = await reviewAnnotation(target.id, { kind: 'detection', approved, review_comment: comment, pending_only: !!session.token, next_queue:session.nextQueue, work_session, claim_token:session.token, expected_status:annotationReviewStatus(target,'detection') });
       reviewed = true;
       if (!approved) {
         setRejectOpen(false);
@@ -402,7 +408,7 @@ export default function DetectionWorkspace({initial,cropLabels,imageView,setImag
       setLatest(updated);
       setHistory(prev => savedAnn ? [updated, ...prev.map(a => ({ ...a, is_latest: false }))] : prev.map(a => a.id === updated.id ? updated : a));
       accept(updated);
-      if (session.next) { session.next(); return; }
+      if (session.next) { session.next(updated.next_claim); return; }
       const shouldAdvance = approved || fromReview || !!reviewStatus;
       if (shouldAdvance) {
         try {

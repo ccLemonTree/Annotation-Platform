@@ -62,7 +62,7 @@ export default function AnnotationWorkspace(){
       <DetectionWorkspace initial={data} cropLabels={cropLabels} imageView={detectionView} setImageView={setDetectionView}
         mode={detectionMode} setTool={setTool} pointName={pointName} setPointName={setPointName}/>}</>;
   if (data && assetId && params.get('review_status')==='pending' && taskType!=='segmentation' && error?.id!==assetId) {
-    content=<ReviewQueue assetId={assetId} projectId={data.project.id}>{content}</ReviewQueue>;
+    content=<ReviewQueue assetId={assetId} projectId={data.project.id}>{data.asset.id===assetId?content:<Spin/>}</ReviewQueue>;
   }
   return <AnnotationStage>{content}</AnnotationStage>;
 }
