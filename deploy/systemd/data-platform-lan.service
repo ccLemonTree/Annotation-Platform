@@ -1,0 +1,12 @@
+[Unit]
+Description=Restrict image data platform port 3000 to loopback and private IPv4
+After=nftables.service
+Before=data-platform-frontend.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/sbin/nft -f /etc/data-platform-web/lan.nft
+RemainAfterExit=yes
+
+[Install]
+WantedBy=multi-user.target

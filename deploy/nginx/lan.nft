@@ -1,0 +1,8 @@
+table inet data_platform_lan {
+    chain input {
+        type filter hook input priority -10; policy accept;
+        iifname "lo" return
+        tcp dport 3000 ip saddr { 10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16 } counter return
+        tcp dport 3000 counter reject with tcp reset
+    }
+}

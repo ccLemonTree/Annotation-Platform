@@ -1,16 +1,18 @@
 [Unit]
-Description=Data platform frontend development server
-After=data-platform-backend.service
+Description=Data platform static frontend and API proxy (Nginx)
+Requires=data-platform-lan.service docker.service
+After=data-platform-lan.service docker.service data-platform-backend.service
 Wants=data-platform-backend.service
 
 [Service]
 Type=simple
-WorkingDirectory=/ai/chen/code/workspace/数据管理平台/frontend
-Environment=PLATFORM_API_TARGET=http://127.0.0.1:18000
-ExecStart=/usr/bin/npm run dev
-Restart=on-failure
+ExecStartPre=/usr/bin/docker run --rm --pull=never --network=host --user=101:101 --ulimit=nofile=16384:16384 --read-only --cap-drop=ALL --security-opt=no-new-privileges --pids-limit=64 --tmpfs=/tmp:rw,noexec,nosuid,nodev,size=128m,mode=1777 --mount=type=bind,source=/srv/data-platform-web,target=/srv/www,readonly --mount=type=bind,source=/etc/data-platform-web/nginx.conf,target=/etc/nginx/nginx.conf,readonly --entrypoint=/usr/sbin/nginx nginx@sha256:83cc137be6094da4a311e2882a048eb15d463ff06250f4c05dd611d27468bdce -t
+ExecStart=/usr/bin/docker run --rm --name data-platform-web --pull=never --network=host --user=101:101 --ulimit=nofile=16384:16384 --read-only --cap-drop=ALL --security-opt=no-new-privileges --pids-limit=64 --tmpfs=/tmp:rw,noexec,nosuid,nodev,size=128m,mode=1777 --mount=type=bind,source=/srv/data-platform-web,target=/srv/www,readonly --mount=type=bind,source=/etc/data-platform-web/nginx.conf,target=/etc/nginx/nginx.conf,readonly --entrypoint=/usr/sbin/nginx nginx@sha256:83cc137be6094da4a311e2882a048eb15d463ff06250f4c05dd611d27468bdce -g "daemon off;"
+ExecReload=/usr/bin/docker kill --signal HUP data-platform-web
+ExecStop=/usr/bin/docker stop --time 30 data-platform-web
+Restart=always
 RestartSec=3
-TimeoutStopSec=30
+TimeoutStopSec=45
 
 [Install]
 WantedBy=multi-user.target
