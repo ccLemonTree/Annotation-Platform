@@ -25,7 +25,7 @@ export default function ContinueAnnotation({ projectId, taskType, reviewSearch =
       const explicit=search.has('image_kind');
       const preferred=explicit?readAssetImageKind(search.get('image_kind')):defaultAnnotationImageKind(mode);
       let asset;
-      if(progress){
+      if(progress&&!search.has('annotation_filter')){
         try{const previous=await getAsset(progress.assetId,true);
           if(previous.project_id===projectId){
             const neighbors=await getAssetNeighbors(previous.id,undefined,undefined,undefined,{work_job_id:workJobId});

@@ -1,7 +1,19 @@
+import { annotationFilters, type AnnotationFilter, type KeypointStatus } from './assets';
 import apiClient from './client';
 import type { AttributeSchema, AttributeTemplate } from './objectAttributes';
 import type { KeypointMode } from './modelServices';
 import type { Box } from '../components/detectionEditor';
+
+export type WorkflowInputFilter = {status?:AnnotationFilter; label?:string; keypoint_status?:KeypointStatus};
+export type WorkflowInput = {input_filter?:WorkflowInputFilter; image_kind?:'originals'|'crops'|'all'};
+export const inputQuery=(filter?:WorkflowInputFilter)=>({
+  annotation_filter:filter?.status,label:filter?.label,keypoint_status:filter?.keypoint_status,
+});
+export function inputDescription(filter?:WorkflowInputFilter) {
+  return [filter?.status && filter.status!=='all' && annotationFilters[filter.status],filter?.label,
+    filter?.keypoint_status==='missing_keypoints'?'缺少关键点':filter?.keypoint_status==='with_keypoints'?'关键点已标齐':null]
+    .filter(Boolean).join(' · ');
+}
 
 export type Operation = 'crop' | 'caption' | 'index' | 'detect_attributes' | 'attributes' | 'quality';
 export type ModelWorkflowOperation = 'crop' | 'detect' | 'preannotate' | 'preannotate_keypoints' | 'ai_review' | 'filter' | 'quality' | 'caption' | 'classify' | 'attributes';
@@ -110,6 +122,7 @@ export interface WorkflowStep {
 
 export interface WorkflowRun { id: string; name: string; steps: WorkJob[] }
 export interface WorkflowHistoryConfig {
+  input_filter?: WorkflowInputFilter;
   name: string;
   created_at: string;
   image_kind?: 'originals' | 'crops' | 'all' | 'uploads' | null;
@@ -120,6 +133,7 @@ export interface WorkflowHistoryConfig {
   steps: (Omit<WorkflowStep, 'model_id'> & { id: string; model_name?: string; model_revision?: number; default_prompt?: string | null; attribute_schema?: AttributeSchema })[];
 }
 export interface WorkflowConfig {
+  input_filter?: WorkflowInputFilter;
   name: string;
   steps: WorkflowStep[];
   edges?: WorkflowEdge[];
@@ -161,7 +175,7 @@ export interface WorkflowDryRunResult {
   nodes: WorkflowDryRunNodeReport[];
 }
 
-export interface WorkflowAiPlan {
+export interface WorkflowAiPlan extends WorkflowInput {
   name: string;
   summary: string;
   warnings: string[];
@@ -297,7 +311,7 @@ export const aiGenerateWorkflow = async (
 
 export const aiChatWorkflow = async (
   projectId: string | undefined,
-  input: { messages: WorkflowAiChatMessage[]; model_id?: string | null; current_workflow?: WorkflowConfig; mode: WorkflowAiChatMode },
+  input: { messages: WorkflowAiChatMessage[]; model_id?: string | null; current_workflow?: WorkflowConfig & {image_kind?:string}; mode: WorkflowAiChatMode },
   signal?: AbortSignal,
 ): Promise<WorkflowAiChatResult> => {
   const url = projectId ? `${base(projectId)}/workflows/ai/chat` : '/api/workflow-templates/ai/chat';

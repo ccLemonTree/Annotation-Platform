@@ -1,3 +1,4 @@
+import {canSupplement, annotationFilters, readAnnotationFilter, noBoxes, type AnnotationFilter} from '../api/assets';
 import {preloadImageBlob} from '../utils/imageBlobCache';
 import {preloadAsset} from '../api/assets';
 import { useEffect, useMemo, useRef, useState } from 'react';
@@ -37,15 +38,16 @@ export default function DetectionWorkspace({initial,cropLabels,imageView,setImag
   const { assetId = '' } = useParams();
   const navigate = useNavigate();
   const [params,setParams] = useSearchParams();
+  const annotationFilter=readAnnotationFilter(params.get('annotation_filter'));
   const annotationLabel=params.get('label')||undefined;
   const cropLabel=useMemo(()=>params.getAll('crop_label'),[params]);
   const collectionId=params.get('collection_id')||undefined;
   const workJobId=params.get('work_job_id')||undefined;
   const keypointStatus=readKeypointStatus(params.get('keypoint_status'));
   const reviewValue=params.get('review_status');
-  const reviewStatus=['pending','approved','rejected'].includes(reviewValue||'')?reviewValue as Annotation['review_status']:undefined;
+  const reviewStatus=annotationFilter==='all'&&['pending','approved','rejected'].includes(reviewValue||'')?reviewValue as Annotation['review_status']:undefined;
   const fromAutomationReview=params.get('from')==='automation-review';
-  const aiPending=params.get('ai_pending')==='1';
+  const aiPending=annotationFilter==='all'&&params.get('ai_pending')==='1';
   const fromReview = params.get('from') === 'review'||fromAutomationReview;
   const fromAnnotation = params.get('from') === 'annotation';
   const isAdmin = useCurrentUser()?.role === 'admin';
@@ -286,10 +288,10 @@ export default function DetectionWorkspace({initial,cropLabels,imageView,setImag
   useEffect(() => {
     let active = true;
     setNeighbors(undefined); setNavigationError(''); setJumpPosition(null);
-    getAssetNeighbors(assetId,annotationLabel,reviewStatus,collectionId,{work_job_id:workJobId,image_kind:imageKind,crop_label:cropLabel,annotation_kind:'detection',keypoint_status:keypointStatus,ai_pending:aiPending||undefined}).then(result => { if (active) { setNeighbors(result); setJumpPosition(result.matched===false?null:result.position); } })
+    getAssetNeighbors(assetId,annotationLabel,reviewStatus,collectionId,{work_job_id:workJobId,image_kind:imageKind,crop_label:cropLabel,annotation_kind:'detection',annotation_filter:annotationFilter,keypoint_status:keypointStatus,ai_pending:aiPending||undefined}).then(result => { if (active) { setNeighbors(result); setJumpPosition(result.matched===false?null:result.position); } })
       .catch(() => { if (active) setNavigationError(reviewStatus?'审核筛选队列读取失败，请重试并确认后台支持审核状态筛选':'图片顺序读取失败，请重试'); });
     return () => { active = false; };
-  }, [assetId, annotationLabel, cropLabel, reviewStatus, collectionId, workJobId, imageKind, aiPending, keypointStatus, navigationReload]);
+  }, [assetId, annotationLabel, cropLabel, reviewStatus, collectionId, workJobId, imageKind, aiPending, annotationFilter, keypointStatus, navigationReload]);
   useEffect(() => {
     if (asset && !rememberAnnotationProgress(asset)) notice.warning('浏览器存储不可用，无法记住本次标注位置');
   }, [asset, notice]);
@@ -404,7 +406,7 @@ export default function DetectionWorkspace({initial,cropLabels,imageView,setImag
       const shouldAdvance = approved || fromReview || !!reviewStatus;
       if (shouldAdvance) {
         try {
-          const queue = neighbors && (!pendingBatch || neighbors.next_id) ? neighbors : await getAssetNeighbors(assetId, annotationLabel, reviewStatus, collectionId, { work_job_id: workJobId, image_kind: imageKind, crop_label: cropLabel, annotation_kind: 'detection', keypoint_status:keypointStatus, ai_pending: aiPending || undefined });
+          const queue = neighbors && (!pendingBatch || neighbors.next_id) ? neighbors : await getAssetNeighbors(assetId, annotationLabel, reviewStatus, collectionId, { work_job_id: workJobId, image_kind: imageKind, crop_label: cropLabel, annotation_kind: 'detection', annotation_filter:annotationFilter, keypoint_status:keypointStatus, ai_pending: aiPending || undefined });
           const destination = queue.next_id || (pendingBatch ? queue.previous_id : null);
           if (destination) { setReviewDestination({from:assetId,to:destination}); return; }
           notice.info(approved ? (savedAnn ? '标注已保存并通过审核，当前筛选没有下一张图片' : '审核已通过，当前筛选没有下一张图片') : '已驳回，当前筛选没有下一张图片');
@@ -453,9 +455,12 @@ export default function DetectionWorkspace({initial,cropLabels,imageView,setImag
   };
   if (asset) returnParams.set('project_id', asset.project_id);
   const go = (id: string,query=params) => navigate(`/annotate/${id}${query.size ? `?${query.toString()}` : ''}`);
-  const filterQueue=async(nextLabel?:string,nextReview?:Annotation['review_status'],nextCollection?:string,nextImageKind:AssetImageKind=imageKind,nextCropLabel=cropLabel,nextKeypointStatus:KeypointStatus=keypointStatus)=>{
+  const filterQueue=async(nextLabel?:string,nextReview?:Annotation['review_status'],nextCollection?:string,nextImageKind:AssetImageKind=imageKind,nextCropLabel=cropLabel,nextKeypointStatus:KeypointStatus=keypointStatus,nextFilter:AnnotationFilter=annotationFilter)=>{
     if(!asset||loading||dirty||busy||drawing||jumping)return;
     const query=new URLSearchParams(params);
+    if(nextFilter!==annotationFilter)query.delete('page');
+    if(nextFilter==='all')query.delete('annotation_filter');else query.set('annotation_filter',nextFilter);
+    if(noBoxes(nextFilter)){nextLabel=undefined;nextKeypointStatus='all';}
     const cropCategory=nextImageKind==='originals'?[]:nextCropLabel;
     if(nextLabel!==annotationLabel||nextReview!==reviewStatus||nextCollection!==collectionId||nextImageKind!==imageKind||cropCategory!==cropLabel||nextKeypointStatus!==keypointStatus)query.delete('page');
     if(nextLabel)query.set('label',nextLabel);else query.delete('label');
@@ -466,12 +471,12 @@ export default function DetectionWorkspace({initial,cropLabels,imageView,setImag
     if(nextCollection)query.set('collection_id',nextCollection);else query.delete('collection_id');
     if(nextKeypointStatus==='all')query.delete('keypoint_status');else query.set('keypoint_status',nextKeypointStatus);
     if(nextImageKind==='all')query.delete('image_kind');else query.set('image_kind',nextImageKind);
-    if(!nextLabel&&!cropCategory.length&&!nextReview&&!nextCollection&&nextImageKind==='all'&&nextKeypointStatus==='all'){setParams(query);return;}
+    if(nextFilter==='all'&&!nextLabel&&!cropCategory.length&&!nextReview&&!nextCollection&&nextImageKind==='all'&&nextKeypointStatus==='all'){setParams(query);return;}
     const request=++jumpRequest.current;setJumping(true);
     try{
-      const result=await getAssets({project_id:asset.project_id,work_job_id:workJobId,scope:'annotation', annotation_kind:'detection',keypoint_status:nextKeypointStatus,ai_pending:query.get('ai_pending')==='1'||undefined,image_kind:nextImageKind,label:nextLabel,crop_label:cropCategory,review_status:nextReview,collection_id:nextCollection,page:1,page_size:1});
+      const result=await getAssets({project_id:asset.project_id,work_job_id:workJobId,scope:'annotation', annotation_kind:'detection',annotation_filter:nextFilter,keypoint_status:nextKeypointStatus,ai_pending:query.get('ai_pending')==='1'||undefined,image_kind:nextImageKind,label:nextLabel,crop_label:cropCategory,review_status:nextReview,collection_id:nextCollection,page:1,page_size:1});
       if(request!==jumpRequest.current)return;
-      if(!result.items[0]){notice.info(nextCollection?'当前图片集与其他筛选条件没有匹配图片':'当前筛选没有匹配图片');return;}
+      if(!result.items[0]){notice.info(nextFilter==='unannotated'?'没有未标注图片。若要换模型复查空框，请选择「AI 未检出（待审核）」。':nextCollection?'当前图片集与其他筛选条件没有匹配图片':'当前筛选没有匹配图片');return;}
       go(result.items[0].id,query);
     }catch{if(request===jumpRequest.current)notice.error('筛选失败，当前图片已保留，请重试并确认后台支持所选筛选');}
     finally{setJumping(false);}
@@ -486,7 +491,7 @@ export default function DetectionWorkspace({initial,cropLabels,imageView,setImag
     setJumpPosition(neighbors.position);
     setJumping(true);
     try {
-      const result = await getAssets({ project_id: asset.project_id, work_job_id:workJobId, scope: 'annotation', annotation_kind:'detection', keypoint_status:keypointStatus, ai_pending:aiPending||undefined, image_kind:imageKind,label:annotationLabel,crop_label:cropLabel,review_status:reviewStatus,collection_id:collectionId,page: jumpPosition, page_size: 1 });
+      const result = await getAssets({ project_id: asset.project_id, work_job_id:workJobId, scope: 'annotation', annotation_kind:'detection', annotation_filter:annotationFilter, keypoint_status:keypointStatus, ai_pending:aiPending||undefined, image_kind:imageKind,label:annotationLabel,crop_label:cropLabel,review_status:reviewStatus,collection_id:collectionId,page: jumpPosition, page_size: 1 });
       if (request !== jumpRequest.current) return;
       if (!result.items[0]) { notice.warning('此序号已不存在，请重试切图读取'); return; }
       go(result.items[0].id);
@@ -554,13 +559,21 @@ export default function DetectionWorkspace({initial,cropLabels,imageView,setImag
         onChange={value=>void filterQueue(annotationLabel,reviewStatus,value)} options={collections.map(group=>({value:group.id,label:group.name}))} style={{minWidth:148}}
         disabled={!asset||loading||dirty||busy||drawing||jumping} title={dirty?'请先保存修改再筛选':'按当前项目关联的图片集筛选图片'}/>
       <AnnotationLabelFilter schema={project?.label_schema} value={annotationLabel}
-        onChange={value=>void filterQueue(value,reviewStatus,collectionId)} disabled={!asset||loading||dirty||busy||drawing||jumping}/>
-      <Select<Annotation['review_status']|''> aria-label="筛选审核状态" prefix="审核：" value={reviewStatus||''} style={{minWidth:148}} title="按最新已保存标注的审核状态筛选"
-        options={[{value:'',label:'全部状态'},{value:'pending',label:'待审核'},{value:'approved',label:'已通过'},{value:'rejected',label:'已驳回'}]}
-        onChange={value=>void filterQueue(annotationLabel,value||undefined,collectionId)} disabled={!asset||loading||dirty||busy||drawing||jumping}/>
+        onChange={value=>void filterQueue(value,reviewStatus,collectionId)} disabled={noBoxes(annotationFilter)||!asset||loading||dirty||busy||drawing||jumping}/>
+      <Select<AnnotationFilter> aria-label="筛选审核状态" prefix="标注：" value={reviewStatus||annotationFilter} style={{minWidth:160}} title="按最新标注与审核状态筛选"
+        options={Object.entries(annotationFilters).map(([value,label])=>({value:value as AnnotationFilter,label}))}
+        onChange={value=>{
+          const review=value==='pending'||value==='approved'||value==='rejected'?value:undefined;
+          void filterQueue(annotationLabel,review,collectionId,imageKind,cropLabel,keypointStatus,review?'all':value);
+        }} disabled={!asset||loading||dirty||busy||drawing||jumping}/>
+      {isAdmin && project && canSupplement(annotationFilter) && !workJobId && !collectionId && !cropLabel.length &&
+        <Button disabled={dirty||drawing||busy||jumping||loading} onClick={()=>navigate('/annotations?'+new URLSearchParams({
+          project_id:project.id,prepare:'1',supplement:annotationFilter,
+          image_kind:project.label_schema?.annotation_scope==='crops'?'crops':imageKind,
+        }))}>换模型补标</Button>}
       {!!keypoints.length && <Select aria-label="关键点标注状态" value={keypointStatus}
         options={[{value:'all',label:'全部关键点状态'},{value:'with_keypoints',label:'关键点已标齐'},
-          {value:'missing_keypoints',label:'缺少关键点'}]} disabled={loading||dirty||busy||drawing||jumping}
+          {value:'missing_keypoints',label:'缺少关键点'}]} disabled={noBoxes(annotationFilter)||loading||dirty||busy||drawing||jumping}
         onChange={value=>void filterQueue(annotationLabel,reviewStatus,collectionId,imageKind,cropLabel,value)} />}
       <Button disabled={!asset || loading || !neighbors?.previous_id || busy || drawing || jumping} onClick={() => neighbors?.previous_id && go(neighbors.previous_id)}>上一张</Button>
       {neighbors ? <Space size={6}>

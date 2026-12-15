@@ -2,7 +2,7 @@ import { useState, type ReactNode } from 'react';
 import type { ModelService } from '../../api/modelServices';
 import type { AttributeSchema } from '../../api/objectAttributes';
 import type {
-  WorkflowAiPlan,
+  WorkflowAiPlan, WorkflowInputFilter,
   WorkflowDryRunNodeReport,
   WorkflowEdge,
   WorkflowOperation,
@@ -21,7 +21,7 @@ export default function WorkflowGraphBuilder({
   steps,
   edges,
   models,
-  inputLabel,
+  inputLabel, inputFilter, inputSource, followUploads,
   attributeDefault,
   qualityDefault,
   attributes,
@@ -40,6 +40,7 @@ export default function WorkflowGraphBuilder({
   edges: WorkflowEdge[];
   models: ModelService[];
   inputLabel: string;
+  inputFilter?: WorkflowInputFilter; inputSource?:string; followUploads?:boolean;
   attributeDefault?: string;
   qualityDefault?: string;
   attributes?: AttributeSchema;
@@ -48,10 +49,10 @@ export default function WorkflowGraphBuilder({
   attributeAction?: (stepIndex: number, category: boolean) => ReactNode;
   dryRunByNode?: Map<string, WorkflowDryRunNodeReport>;
   disabled?: boolean;
-  onChangeGraph: (next: { name?: string; steps: WorkflowStep[]; edges: WorkflowEdge[] }) => void;
+  onChangeGraph: (next: { name?: string; inputFilter?:WorkflowInputFilter; inputSource?:string; followUploads?:boolean; steps: WorkflowStep[]; edges: WorkflowEdge[] }) => void;
 }) {
   const [selectedKey, setSelectedKey] = useState<string>();
-  const [undoSnapshot, setUndoSnapshot] = useState<{ name: string; steps: WorkflowStep[]; edges: WorkflowEdge[] }>();
+  const [undoSnapshot, setUndoSnapshot] = useState<{ name: string; inputFilter?:WorkflowInputFilter; inputSource?:string; followUploads?:boolean; steps: WorkflowStep[]; edges: WorkflowEdge[] }>();
 
   const selectedIndex = steps.findIndex(s => s.node_key === selectedKey);
   const selectedStep = selectedIndex >= 0 ? steps[selectedIndex] : undefined;
@@ -147,10 +148,10 @@ export default function WorkflowGraphBuilder({
   };
 
   const applyAiResult = (result: WorkflowAiPlan) => {
-    setUndoSnapshot({ name: workflowName, steps: structuredClone(steps), edges: structuredClone(edges) });
+    setUndoSnapshot({ name: workflowName, inputFilter, inputSource, followUploads, steps: structuredClone(steps), edges: structuredClone(edges) });
     const norm = normalizeGraph(result.steps, result.edges);
     setSelectedKey(undefined);
-    onChangeGraph({ name: result.name, steps: norm.steps, edges: norm.edges });
+    onChangeGraph({ name: result.name, inputFilter:result.input_filter, inputSource:result.image_kind, steps: norm.steps, edges: norm.edges });
   };
 
   const undoAi = () => {
@@ -166,7 +167,8 @@ export default function WorkflowGraphBuilder({
         key={projectId}
         projectId={projectId}
         models={models}
-        currentWorkflow={{ name: workflowName, steps, edges, attribute_schema: attributes }}
+        currentWorkflow={{ name: workflowName, steps, edges, attribute_schema: attributes,
+          input_filter:inputFilter, image_kind:inputSource && !['originals','crops','all','uploads'].includes(inputSource)?'task':inputSource }}
         disabled={disabled}
         canUndo={!!undoSnapshot}
         onApply={applyAiResult}

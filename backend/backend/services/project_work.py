@@ -28,6 +28,7 @@ from services.annotation_scope import crops_only,eligible_assets,require_annotat
 from services.model_inference import infer,supports_prompt
 from services.milvus import Milvus, space_key
 from services.storage import get_storage
+from services.annotation_inputs import pending_model_negative
 from services.automation import review_state
 from services.upload_follow import accepts_uploaded_crop_entry,crop_accepts_originals,set_follow_uploads
 from services.project_access import image_condition,project_condition
@@ -594,7 +595,18 @@ async def finish_detection_annotation(db,work,project,asset,result):
             selected=[mapping.get(label,label) for label in work['options'].get('labels') or []]
             if is_helmet_pair(selected):
                 await register_detection_labels(db,project,[{'label':label} for label in selected])
-            result.update(await save_crop_source_boxes(db,asset,result.pop('boxes'),work['user_id']))
+            boxes = result.pop('boxes')
+            if work.get('retry_model_negative'):
+                if not pending_model_negative(current) or await active_claim(db,asset.id):
+                    return {'reason':'标注已变化或正在人工审核，保留当前结果','source_annotation_preserved':True}
+                if not boxes:
+                    return {'detected_count':0,'reason':'仍未检出目标，保留原候选负样本','source_annotation_preserved':True}
+                await register_detection_labels(db,project,boxes)
+                annotation=await save_annotation(db,asset,{'boxes':boxes,'negative':False},work['base_version'],
+                                                 work['user_id'],source='auto',kind='detection')
+                result['source_annotation_id']=str(annotation.id)
+            else:
+                result.update(await save_crop_source_boxes(db,asset,boxes,work['user_id']))
         return result
     if 'evidence' not in result:
         return result
@@ -1080,6 +1092,10 @@ async def process_one(sessions,client):
             work.update(base_version=previous.version if previous else 0,review_state=review_state(previous))
             if job.operation in ('preannotate','preannotate_keypoints','ai_review','classify','branch','box_clean','img_transform','script'):
                 work['annotation_data']=deepcopy(previous.annotation_data) if previous else {}
+                if (job.operation=='preannotate' and (job.options.get('workflow_input_filter') or {}).get('status')
+                        in ('ai_empty','unannotated_or_ai_empty') and pending_model_negative(previous)
+                        and not await active_claim(db,item.asset_id)):
+                    work['retry_model_negative']=True
                 if (job.operation=='preannotate_keypoints' and 'boxes' not in work['annotation_data']
                         and (item.result or {}).get('upstream_boxes')):
                     work['annotation_data']['boxes'] = item.result['upstream_boxes']
@@ -1249,7 +1265,7 @@ async def process_one(sessions,client):
                         'reason': '无待补标的目标框或关键点'}
                     await finish(sessions, work, result, None)
                     return True
-                if work['operation']=='preannotate' and 'boxes' in work['annotation_data']:
+                if work['operation']=='preannotate' and 'boxes' in work['annotation_data'] and not work.get('retry_model_negative'):
                     await finish(sessions,work,{'reason':'已保留已有检测框或负样本'},None)
                     return True
                 req_labels = options.get('labels') or []

@@ -3,6 +3,15 @@ import apiClient from './client';
 import type {AttributeFilters} from './objectAttributes';
 import type { AnnotationKind } from './annotations';
 export type AssetAttributeFilters=Pick<AttributeFilters,'attribute_key'|'attribute_value'|'attribute_state'>;
+export const annotationFilters = {
+  all:'全部状态', unannotated:'未标注', unannotated_or_ai_empty:'未标注 + AI 未检出', ai_empty:'AI 未检出（待审核）',
+  annotated:'已标注', pending:'待审核', approved:'已通过', rejected:'已驳回', negative:'负样本',
+};
+export type AnnotationFilter = keyof typeof annotationFilters;
+export const readAnnotationFilter=(value:string|null):AnnotationFilter =>
+  value && Object.hasOwn(annotationFilters,value)?value as AnnotationFilter:'all';
+export const canSupplement=(value:AnnotationFilter)=>['unannotated','unannotated_or_ai_empty','ai_empty'].includes(value);
+export const noBoxes=(value:AnnotationFilter)=>canSupplement(value)||value==='negative';
 export type KeypointStatus = 'all' | 'with_keypoints' | 'missing_keypoints';
 export const readKeypointStatus = (value: string | null): KeypointStatus =>
   value === 'with_keypoints' || value === 'missing_keypoints' ? value : 'all';
@@ -49,6 +58,7 @@ export interface AssetUploadResponse {
 export const getAssets = async (params?: {
   project_id?: string;
   annotation_status?: string;
+  annotation_filter?: AnnotationFilter;
   review_status?: 'pending'|'approved'|'rejected';
   annotation_kind?: 'detection'|'image';
   keypoint_status?: KeypointStatus;
@@ -69,6 +79,7 @@ export const getAssets = async (params?: {
 }&AssetAttributeFilters, signal?:AbortSignal): Promise<PaginatedResponse<Asset>> => {
   const response = await apiClient.get('/api/assets', { params,paramsSerializer:{indexes:null},signal,skipErrorToast:!!signal });
   // Older backends ignore unknown query parameters; never present an unfiltered queue as filtered.
+  if(params?.annotation_filter && params.annotation_filter!=='all' && response.headers['x-annotation-input-filter']!=='1')throw Error('后台尚未启用标注筛选');
   if(params?.label&&response.headers['x-annotation-label-filter']!=='1')throw Error('后台尚未启用标签筛选');
   if(params?.crop_label?.length&&response.headers['x-asset-crop-label-filter']!=='1')throw Error('后台尚未启用切图标签筛选');
   if(params?.scene&&response.headers['x-asset-scene-filter']!=='1')throw Error('后台尚未启用场景筛选');
@@ -92,7 +103,7 @@ export async function firstAnnotationImage(projectId:string,search:URLSearchPara
   }:{};
   return (await getAssets({project_id:projectId,scope:'annotation',image_kind:imageKind,work_job_id:search.get('work_job_id')||undefined,
     collection_id:search.get('collection_id')||undefined,label:search.get('label')||undefined,crop_label:search.getAll('crop_label'),
-    keypoint_status:readKeypointStatus(search.get('keypoint_status')),
+    annotation_filter:readAnnotationFilter(search.get('annotation_filter')),keypoint_status:readKeypointStatus(search.get('keypoint_status')),
     review_status:status==='pending'||status==='approved'||status==='rejected'?status:undefined,...attributes,page:1,page_size:1})).items[0];
 }
 
@@ -170,8 +181,9 @@ export interface AssetNeighbors {
   matched?:boolean;
 }
 
-export const getAssetNeighbors = async (assetId: string,label?:string,review_status?:'pending'|'approved'|'rejected',collection_id?:string,attributes:AssetAttributeFilters&{work_job_id?:string;image_kind?:AssetImageKind;annotation_kind?:'detection'|'image';ai_pending?:boolean;crop_label?:string[];keypoint_status?:KeypointStatus}={}): Promise<AssetNeighbors> => {
+export const getAssetNeighbors = async (assetId: string,label?:string,review_status?:'pending'|'approved'|'rejected',collection_id?:string,attributes:AssetAttributeFilters&{annotation_filter?:AnnotationFilter;work_job_id?:string;image_kind?:AssetImageKind;annotation_kind?:'detection'|'image';ai_pending?:boolean;crop_label?:string[];keypoint_status?:KeypointStatus}={}): Promise<AssetNeighbors> => {
   const response=await apiClient.get(`/api/assets/${assetId}/neighbors`,{params:{label,review_status,collection_id,...attributes},paramsSerializer:{indexes:null}});
+  if(attributes.annotation_filter&&attributes.annotation_filter!=='all'&&response.headers['x-annotation-input-filter']!=='1')throw Error('后台尚未启用标注筛选');
   if(review_status&&response.headers['x-annotation-review-filter']!=='1')throw Error('后台尚未启用审核状态筛选');
   if(collection_id&&response.headers['x-asset-collection-filter']!=='1')throw Error('后台尚未启用图片集筛选');
   if(attributes.work_job_id&&response.headers['x-asset-work-filter']!=='1')throw Error('后台尚未启用处理结果筛选');

@@ -391,7 +391,27 @@ def resolve_workflow_dag(steps: list[WorkflowStep], edges: list[WorkflowEdge] | 
     return topo_keys, by_key, adj, entry_keys, resolved_edges
 
 
+AnnotationFilter = Literal['all','unannotated','annotated','pending','approved','rejected','negative',
+                           'ai_empty','unannotated_or_ai_empty']
+KeypointStatus = Literal['all','with_keypoints','missing_keypoints']
+
+
+class WorkflowInputFilter(BaseModel):
+    model_config = ConfigDict(extra='forbid', str_strip_whitespace=True)
+    status: AnnotationFilter = 'all'
+    label: str | None = Field(default=None, min_length=1, max_length=100)
+    keypoint_status: KeypointStatus = 'all'
+
+    @model_validator(mode='after')
+    def compatible(self):
+        if self.status in ('unannotated','ai_empty','unannotated_or_ai_empty','negative') and (
+                self.label or self.keypoint_status != 'all'):
+            raise ValueError('无框图片不能同时筛选已有标注类别或关键点状态')
+        return self
+
+
 class WorkflowTemplateCreate(BaseModel):
+    input_filter: WorkflowInputFilter | None = None
     model_config = ConfigDict(extra='forbid', str_strip_whitespace=True)
     name: str = Field(min_length=1, max_length=100)
     steps: list[WorkflowStep] = Field(min_length=1, max_length=30)
@@ -421,6 +441,7 @@ class WorkflowCreate(WorkflowTemplateCreate):
 
 
 class WorkflowDryRunRequest(BaseModel):
+    input_filter: WorkflowInputFilter | None = None
     model_config = ConfigDict(extra='forbid', str_strip_whitespace=True)
     steps: list[WorkflowStep] = Field(min_length=1, max_length=30)
     edges: list[WorkflowEdge] | None = None

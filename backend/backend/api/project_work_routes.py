@@ -176,6 +176,8 @@ async def workflow_config(workflow_id:UUID,ctx=Depends(context)):
         if root.created_at.tzinfo is None else root.created_at,image_kind=root.options.get('workflow_image_kind'),
         follow_uploads=root.options.get('workflow_can_follow'),uploaded_crop_job_id=root.options.get('uploaded_crop_job_id'),
         edges=root.options.get('workflow_edges'),steps=[])
+    if root.options.get('workflow_input_filter'):
+        result['input_filter'] = root.options['workflow_input_filter']
     if 'workflow_source_job_id' in root.options:
         result['source_job_id']=root.options['workflow_source_job_id']
     fields=(WorkflowStep.model_fields.keys()-{'model_id','operation'})|{'attribute_schema'}

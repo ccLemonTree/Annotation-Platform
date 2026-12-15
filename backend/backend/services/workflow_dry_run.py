@@ -20,7 +20,8 @@ from services.keypoint_preannotation import crop_target_box, predict_keypoints, 
 from services.model_inference import infer
 from services.object_attributes import analyze as analyze_attributes
 from services.project_work import crop_attribute_template, crop_label, crop_region, read_content
-from services.project_workflow import output_ids, result_job
+from services.project_workflow import dataset_scope
+from services.annotation_inputs import pending_model_negative, workflow_conditions
 from services.script_sandbox import run_script
 
 MAX_STAGE_ITEMS = 6
@@ -38,26 +39,18 @@ def _preview_data_url(content: bytes, max_side: int = 280) -> str:
 async def run_dry_run(db, project, request: WorkflowDryRunRequest) -> dict:
     topo_keys, by_key, adj, entry_keys, resolved_edges = resolve_workflow_dag(request.steps, request.edges)
 
+    conds = await dataset_scope(db, project, request.source_job_id, 'all' if request.source_job_id else request.image_kind)
+    conds.extend(workflow_conditions(db, project, request.input_filter.model_dump() if request.input_filter else {}))
+    query = select(Asset).where(Asset.project_id == project.id, *conds).order_by(Asset.created_at.desc(), Asset.id)
     if request.sample_asset_ids:
         unique_ids = list(dict.fromkeys(request.sample_asset_ids))[:3]
-        assets = list((await db.scalars(
-            select(Asset).where(Asset.project_id == project.id, Asset.id.in_(unique_ids)).order_by(Asset.created_at.desc())
-        )).all())
+        assets = list((await db.scalars(query.where(Asset.id.in_(unique_ids)))).all())
         if len(assets) != len(unique_ids):
-            raise HTTPException(404, '所选试运行样本图片不存在或不属于当前项目')
+            raise HTTPException(404, '所选试运行样本图片不存在或不属于当前项目，或已不符合输入筛选条件')
     else:
-        if request.source_job_id:
-            source = await result_job(db, project, request.source_job_id)
-            conds = [Asset.id.in_(output_ids(db, source))]
-        else:
-            conds = [] if request.image_kind == 'all' else [
-                Asset.source_type == 'model_crop' if request.image_kind == 'crops' else Asset.source_type != 'model_crop'
-            ]
-        assets = list((await db.scalars(
-            select(Asset).where(Asset.project_id == project.id, *conds).order_by(Asset.created_at.desc(), Asset.id).limit(2)
-        )).all())
+        assets = list((await db.scalars(query.limit(2))).all())
         if not assets:
-            raise HTTPException(400, '当前输入范围暂无图片可供试运行，请先向项目添加图片')
+            raise HTTPException(400, '当前输入范围没有匹配图片，请调整筛选条件')
 
     annotations = {
         ann.asset_id: ann for ann in (await db.scalars(
@@ -104,6 +97,8 @@ async def run_dry_run(db, project, request: WorkflowDryRunRequest) -> dict:
             'description': str(data.get('description') or ''),
             'classification_labels': data.get('labels') or [],
             'has_annotation': ann is not None,
+            'preserve_boxes': 'boxes' in data and not (request.input_filter and request.input_filter.status in
+                ('ai_empty','unannotated_or_ai_empty') and pending_model_negative(ann)),
             'annotation_source': ann.annotation_source if ann else None,
         })
 
@@ -275,6 +270,9 @@ async def run_dry_run(db, project, request: WorkflowDryRunRequest) -> dict:
                             if step.review_attributes:
                                 reason += '，需人工复核' if any(v['value'] is None for v in attrs.values()) else '，AI 复核一致'
                             item_summaries.append({'name': sim['original_name'], 'passed': True, 'reason': reason, 'attributes': attrs})
+                        elif op == 'preannotate' and sim.get('preserve_boxes'):
+                            routed_outputs.append(({'default'}, [sim]))
+                            item_summaries.append({'name':sim['original_name'],'passed':True,'reason':'已保留已有检测框或负样本'})
                         elif op == 'preannotate_keypoints':
                             boxes = sim['boxes']
                             if not boxes and sim.get('crop_target_box'):

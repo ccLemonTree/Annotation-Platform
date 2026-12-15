@@ -1,3 +1,6 @@
+import WorkflowInputFields from './workflow/WorkflowInputFields';
+import { canSupplement, getAssets, readAnnotationFilter, readAssetImageKind } from '../api/assets';
+import { inputDescription, inputQuery, type WorkflowInputFilter } from '../api/projectWork';
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { Link, useSearchParams } from 'react-router-dom';
 import { detectionLabel } from './detectionEditor';
@@ -105,7 +108,7 @@ function HistoryConfig({ config }: { config: WorkflowHistoryConfig }) {
         column={1}
         items={[
           { key: 'time', label: '创建时间', children: workflowTime(config.created_at) },
-          { key: 'source', label: '输入图片', children: <>{source}{config.source_job_id === undefined && config.image_kind && '（旧记录未保存来源任务 ID）'}</> },
+          { key: 'source', label: '输入图片', children: <>{source}{inputDescription(config.input_filter) && ' · '+inputDescription(config.input_filter)}{config.source_job_id === undefined && config.image_kind && '（旧记录未保存来源任务 ID）'}</> },
           { key: 'follow', label: '创建时自动接收新图', children: config.follow_uploads == null ? '未记录' : config.follow_uploads ? '开启' : '关闭' },
           ...(cropEntry < 0 ? [] : [{ key: 'entry', label: '上传裁剪图入口', children: `第 ${cropEntry + 1} 步 · ${operations[config.steps[cropEntry].operation]}` }]),
         ]}
@@ -228,14 +231,18 @@ export default function ProjectProcessingWorkflow({
   const projectId = project.id;
   const [params] = useSearchParams();
   const selectedSource = params.get('source_job_id');
+  const requested=readAnnotationFilter(params.get('supplement'));
+  const supplement=project.task_type==='detection' && canSupplement(requested);
 
   const initialGraph = useMemo(() => {
-    const first = createDefaultStep(project.task_type==='classification'?'classify':'crop', []);
+    const first = createDefaultStep(project.task_type==='classification'?'classify':supplement?'preannotate':'crop', []);
     return normalizeGraph([first], []);
-  }, [project.task_type]);
+  }, [project.task_type,supplement]);
 
-  const [workflowName, setWorkflowName] = useState('批量处理');
-  const [source, setSource] = useState<string>('originals');
+  const [workflowName, setWorkflowName] = useState(supplement?'换模型补标':'批量处理');
+  const [source, setSource] = useState<string>(supplement?readAssetImageKind(params.get('image_kind')):'originals');
+  const [inputFilter,setInputFilter] = useState<WorkflowInputFilter>(supplement?{status:requested}:{});
+  const [count,setCount] = useState<{key:string;value:number|'error'}>();
   const [followUploads, setFollowUploads] = useState(false);
   const [steps, setSteps] = useState<WorkflowStep[]>(initialGraph.steps);
   const [edges, setEdges] = useState<WorkflowEdge[]>(initialGraph.edges);
@@ -248,6 +255,7 @@ export default function ProjectProcessingWorkflow({
     steps: WorkflowStep[];
     edges: WorkflowEdge[];
     attributes?: AttributeSchema;
+    inputFilter:WorkflowInputFilter;
   }>();
   const attributes = templateAttributes ?? (project.label_schema?.object_attributes as AttributeSchema | undefined);
 
@@ -313,6 +321,7 @@ export default function ProjectProcessingWorkflow({
     setWorkflowName(config.name || '批量处理');
     setSteps(norm.steps);
     setEdges(norm.edges);
+    setInputFilter(config.input_filter??{});
     if (config.source_job_id) {
       setSource(config.source_job_id);
       setFollowUploads(false);
@@ -483,6 +492,7 @@ export default function ProjectProcessingWorkflow({
       name: workflowName.trim(),
       image_kind: kind || 'all' as const,
       source_job_id: kind ? undefined : source,
+      input_filter:inputFilter,
       follow_uploads: canFollow(kind) && !!followUploads,
       attribute_schema: templateAttributes,
       steps,
@@ -521,7 +531,7 @@ export default function ProjectProcessingWorkflow({
         name: workflowName,
         steps: structuredClone(steps),
         edges: structuredClone(edges),
-        attributes: templateAttributes,
+        attributes: templateAttributes, inputFilter,
       });
     }
     const norm = normalizeGraph(structuredClone(template.steps), template.edges ? structuredClone(template.edges) : undefined);
@@ -530,12 +540,14 @@ export default function ProjectProcessingWorkflow({
     setEdges(norm.edges);
     setDryRunByNode(undefined);
     setTemplateId(id);
+    setInputFilter(template.input_filter??{});
     setTemplateAttributes(template.attribute_schema ?? undefined);
   };
 
   const undoTemplate = () => {
     setTemplateId(undefined);
     if (!draftBeforeTemplate) return;
+    setInputFilter(draftBeforeTemplate.inputFilter);
     setWorkflowName(draftBeforeTemplate.name);
     setSteps(draftBeforeTemplate.steps);
     setEdges(draftBeforeTemplate.edges);
@@ -551,7 +563,7 @@ export default function ProjectProcessingWorkflow({
     setError('');
     try {
       const saved = await saveWorkflowTemplate({
-        name: workflowName.trim(),
+        name: workflowName.trim(), input_filter:inputFilter,
         steps,
         edges,
         attribute_schema: needsAttributes ? attributes : undefined,
@@ -619,7 +631,23 @@ export default function ProjectProcessingWorkflow({
       : `任务输出 · ${source.slice(0, 8)}`;
 
   const dryRunImageKind: 'originals' | 'crops' | 'all' =
-    source === 'crops' ? 'crops' : source === 'all' ? 'all' : 'originals';
+    source === 'crops' ? 'crops' : source === 'originals' ? 'originals' : 'all';
+  const sourceJobId=source in imageKinds ? undefined : source;
+  const description=inputDescription(inputFilter);
+  const countKey=JSON.stringify([projectId,source,inputFilter,revision]);
+  const matched=count?.key===countKey?count.value:'loading';
+  useEffect(()=>{
+    if(history || source==='uploads')return;
+    const controller=new AbortController();
+    const timer=setTimeout(()=>{
+      getAssets({project_id:projectId,image_kind:dryRunImageKind,work_job_id:sourceJobId,
+        ...inputQuery(inputFilter),page:1,page_size:1},controller.signal)
+        .then(result=>{if(!controller.signal.aborted)setCount({key:countKey,value:result.total});})
+        .catch(()=>{if(!controller.signal.aborted)setCount({key:countKey,value:'error'});});
+    },200);
+    return ()=>{clearTimeout(timer);controller.abort();};
+  },[projectId,history,source,dryRunImageKind,sourceJobId,inputFilter,countKey]);
+
 
   return (
     <Space orientation="vertical" size="middle" style={{ width: '100%' }}>
@@ -681,6 +709,7 @@ export default function ProjectProcessingWorkflow({
                 options={sourceOptions}
                 onChange={val => {
                   setSource(val);
+                  setDryRunByNode(undefined);
                   if (val === 'uploads' || !canFollow(val)) setFollowUploads(val === 'uploads');
                 }}
               />
@@ -699,6 +728,19 @@ export default function ProjectProcessingWorkflow({
             </div>
           </Space>
 
+          <Space wrap align="start" style={{marginBottom:12}}>
+            <WorkflowInputFields project={project} value={inputFilter} onChange={value=>{setInputFilter(value);setDryRunByNode(undefined);}} disabled={busy}/>
+            {project.task_type==='detection' && canSupplement(inputFilter.status??'all') &&
+              steps.length===1 && steps[0].operation==='crop' && !steps[0].model_id &&
+              <Button disabled={busy} onClick={()=>{
+                setSteps([createDefaultStep('preannotate',[])]);
+                setEdges([]);
+                setDryRunByNode(undefined);
+              }}>改用目标检测预标注</Button>}
+            {source!=='uploads' && <Typography.Text style={{lineHeight:'36px'}} type={matched==='error'||matched===0?'warning':'secondary'}>
+              {matched==='loading'?'正在统计…':matched==='error'?'匹配数读取失败，请检查筛选或刷新':`匹配 ${matched.toLocaleString('zh-CN')} 张`}
+            </Typography.Text>}
+          </Space>
           <div style={{ marginBottom: 14 }}>
             <Checkbox
               disabled={busy || !canFollow(source) || source === 'uploads'}
@@ -731,7 +773,8 @@ export default function ProjectProcessingWorkflow({
             steps={steps}
             edges={edges}
             models={models}
-            inputLabel={currentSourceLabel}
+            inputLabel={[currentSourceLabel,description].filter(Boolean).join(' · ')}
+            inputFilter={inputFilter} inputSource={source} followUploads={followUploads}
             attributeDefault={attributeDefault}
             qualityDefault={qualityDefault}
             attributes={attributes}
@@ -741,6 +784,11 @@ export default function ProjectProcessingWorkflow({
             disabled={busy}
             onChangeGraph={next => {
               if (next.name !== undefined) setWorkflowName(next.name);
+              if(next.inputFilter)setInputFilter(next.inputFilter);
+              if(next.inputSource && next.inputSource!==source){
+                setSource(next.inputSource);
+                setFollowUploads(next.followUploads??(next.inputSource==='uploads'));
+              }
               setSteps(next.steps);
               setEdges(next.edges);
               setDryRunByNode(undefined);
@@ -767,13 +815,14 @@ export default function ProjectProcessingWorkflow({
               type="primary"
               icon={<PlayCircleOutlined />}
               loading={busy}
+              disabled={matched===0&&!followUploads}
               onClick={() => void submit()}
             >
               启动工作流
             </Button>
             <Button
               icon={<ExperimentOutlined />}
-              disabled={busy || source === 'uploads'}
+              disabled={busy || source === 'uploads' || matched===0}
               onClick={() => {
                 if (validateBeforeSaveOrRun()) setDryRunOpen(true);
               }}
@@ -782,12 +831,12 @@ export default function ProjectProcessingWorkflow({
             </Button>
           </Space>
 
-          <WorkflowDryRunModal
+          <WorkflowDryRunModal key={JSON.stringify([source,inputFilter])}
             open={dryRunOpen}
             projectId={projectId}
-            workflow={{ name: workflowName, steps, edges, attribute_schema: templateAttributes }}
+            workflow={{ name: workflowName, steps, edges, input_filter:inputFilter, attribute_schema: templateAttributes }}
             imageKind={dryRunImageKind}
-            sourceJobId={source in imageKinds ? undefined : source}
+            sourceJobId={sourceJobId}
             onClose={() => setDryRunOpen(false)}
             onResult={res => setDryRunByNode(new Map(res.nodes.map(n => [n.node_key, n])))}
           />

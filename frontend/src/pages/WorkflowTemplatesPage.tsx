@@ -1,3 +1,5 @@
+import WorkflowInputFields from '../components/workflow/WorkflowInputFields';
+import { inputDescription, type WorkflowInputFilter } from '../api/projectWork';
 import { useEffect, useMemo, useState } from 'react';
 import { Alert, App, Button, Card, Input, Modal, Popconfirm, Space, Table, Tag } from 'antd';
 import { isAxiosError } from 'axios';
@@ -135,6 +137,7 @@ function TemplateEditor({
   }, [template]);
 
   const [name, setName] = useState(template?.name || '');
+  const [inputFilter,setInputFilter]=useState<WorkflowInputFilter>(template?.input_filter??{});
   const [steps, setSteps] = useState<WorkflowStep[]>(initial.steps);
   const [edges, setEdges] = useState<WorkflowEdge[]>(initial.edges);
   const [models, setModels] = useState<ModelService[]>([]);
@@ -185,7 +188,7 @@ function TemplateEditor({
     try {
       const saved = await saveWorkflowTemplate(
         {
-          name: name.trim(),
+          name: name.trim(), input_filter:inputFilter,
           steps,
           edges,
           attribute_schema: needsAttributes ? attributes : undefined,
@@ -220,12 +223,13 @@ function TemplateEditor({
           />
         </div>
 
-        <WorkflowGraphBuilder
+        <WorkflowInputFields value={inputFilter} disabled={busy} onChange={setInputFilter}/>
+        <WorkflowGraphBuilder inputFilter={inputFilter}
           workflowName={name || '工作流模板'}
           steps={steps}
           edges={edges}
           models={models}
-          inputLabel="载入项目时选择输入图片"
+          inputLabel={inputDescription(inputFilter)||'载入项目时选择输入图片'}
           attributeDefault={attributeDefault}
           qualityDefault={qualityDefault}
           attributes={attributes}
@@ -233,6 +237,7 @@ function TemplateEditor({
           disabled={busy}
           onChangeGraph={next => {
             if (next.name !== undefined && !name.trim()) setName(next.name);
+            if(next.inputFilter)setInputFilter(next.inputFilter);
             setSteps(next.steps);
             setEdges(next.edges);
           }}

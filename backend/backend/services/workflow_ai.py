@@ -17,7 +17,7 @@ from schemas.project_work import (
     WorkflowAiGenerateRequest,
     WorkflowAiScriptRequest,
     WorkflowStep,
-    WorkflowTemplateCreate,
+    WorkflowTemplateCreate, WorkflowInputFilter,
     resolve_workflow_dag,
 )
 from services.automation_review import HELMET_LABELS, HELMET_REVIEW_PROMPT, helmet_state, is_helmet_pair
@@ -179,6 +179,8 @@ WORKFLOW_NODE_GUIDE = '''【平台支持的节点 operation】
 【工作流 JSON 格式】
 {
   "name": "工作流简短中文名称",
+  "image_kind": "可选，originals/crops/all，沿用来源时省略",
+  "input_filter": {"status":"按要求选择标注状态","label":"已有标注类别，可省略","keypoint_status":"all/with_keypoints/missing_keypoints"},
   "summary": "向用户解释编排思路与各节点作用（1~3句话）",
   "warnings": ["若缺少某类在线模型导致改用内置规则/脚本替代，在此说明；否则为空数组"],
   "steps": [
@@ -411,6 +413,54 @@ def _sanitize_generated_workflow(raw: dict, valid_model_ids: set[str], instructi
     }
 
 
+def _workflow_inputs(plan, raw, instruction, current, project):
+    # Never let a missing model field silently expand a filtered draft to the entire project.
+    current = current or {}
+    filters = raw.get('input_filter', current.get('input_filter') or {})
+    if not isinstance(filters, dict):
+        raise ValueError('input_filter 应为对象')
+    filters = dict(filters)
+    if re.search(r'未标注(?:的)?关键点|缺少关键点|缺失关键点', instruction):
+        filters.update(status='annotated',keypoint_status='missing_keypoints')
+    elif re.search(r'未标注|未标记|未打标|没有标注|尚未标注', instruction) and not re.search(r'排除未标注|不要未标注', instruction):
+        status = 'unannotated_or_ai_empty' if re.search(r'(?:加上|包括|包含|以及|和|及|、|[+＋])[^，。]{0,10}(?:未检出|漏检|候选负样本)',instruction) else 'unannotated'
+        filters = {'status':status}
+    elif re.search(r'只(?:补标|处理|重试|重跑|标注).{0,8}(?:未检出|候选负样本)', instruction):
+        filters = {'status':'ai_empty'}
+    elif not filters.get('status'):
+        for term, status in [('未检出','ai_empty'), ('候选负样本','ai_empty'), ('已审核通过','approved'),
+                             ('待审核','pending'), ('已驳回','rejected'), ('已标注','annotated')]:
+            if term in instruction:
+                filters['status'] = status
+                break
+    if filters:
+        value = WorkflowInputFilter.model_validate(filters)
+        if project.task_type and value.keypoint_status != 'all' and not project.label_schema.get('keypoints'):
+            raise ValueError('项目未配置关键点')
+        if project.task_type not in (None,'detection') and value.status in ('negative','ai_empty','unannotated_or_ai_empty'):
+            raise ValueError('仅检测项目支持候选负样本')
+        if (project.task_type=='detection' and value.status in ('unannotated','unannotated_or_ai_empty','ai_empty')
+                and re.search('补标|重新标注|再标注|预标注|换.{0,6}模型', instruction)
+                and not any(step['operation']=='preannotate' for step in plan['steps'])
+                and '关键点' not in instruction):
+            raise ValueError('补标必须使用目标检测预标注 preannotate 节点写入待审核检测框')
+        plan['input_filter'] = value.model_dump(exclude_none=True)
+    elif 'input_filter' in raw:
+        plan['input_filter'] = {}
+    kind = raw.get('image_kind')
+    if current.get('image_kind') in ('task','uploads') and not re.search(r'切换来源|改用项目|改为项目',instruction):
+        return
+    if re.search(r'(?:未标注|未检出|已标注|待审核)的?(?:裁剪图|切图)',instruction):
+        kind = 'crops'
+    if (project.label_schema.get('annotation_scope')=='crops' and
+            plan['steps'][0]['operation']=='preannotate'):
+        kind = 'crops'
+    if kind is not None:
+        if kind not in ('originals','crops','all'):
+            raise ValueError('无效的输入图片来源')
+        plan['image_kind'] = kind
+
+
 async def _workflow_prompt_context(db, project) -> tuple[str, list[dict]]:
     all_models = list((await db.scalars(select(ModelService).where(ModelService.tenant_id == project.tenant_id))).all())
     catalog = _available_models_catalog(all_models)
@@ -420,6 +470,7 @@ async def _workflow_prompt_context(db, project) -> tuple[str, list[dict]]:
     ]
 
     project_context = {
+        'annotation_scope': (project.label_schema or {}).get('annotation_scope','all'),
         'project_name': project.project_name,
         'task_type': project.task_type,
         'labels': (project.label_schema or {}).get('labels') or [],
@@ -430,6 +481,12 @@ async def _workflow_prompt_context(db, project) -> tuple[str, list[dict]]:
     await db.rollback()
 
     context = (
+        '【输入图片】workflow 顶层可写 image_kind（originals 原图、crops 裁剪图、all 全部），未要求切换来源就省略。'
+        '筛选写在顶层 input_filter，status 可用 all、unannotated 仅未标注、annotated 已标注、pending 待审核、approved 已通过、'
+        'rejected 已驳回、negative 负样本、ai_empty 待审核的模型未检出、unannotated_or_ai_empty 未标注加模型未检出。'
+        '已有类别用 label，关键点用 keypoint_status（all、with_keypoints、missing_keypoints）。无框筛选不能加已有类别或关键点条件。'
+        '未标注换模型补标用 preannotate，目标类别放节点 labels，不用 detect 或 crop 代替标注。'
+        '用户未明确要求时保留当前筛选，不扩大范围。只对待审核的模型空框允许补标，人工或已审核的负样本不可覆盖。\n'
         f"【当前项目上下文】\n{json.dumps(project_context, ensure_ascii=False)}\n\n"
         f"【租户已保存的目标属性模板列表】\n{json.dumps(attr_templates, ensure_ascii=False)}\n\n"
         f"【当前在线可用模型列表】\n{json.dumps(catalog, ensure_ascii=False)}\n\n"
@@ -464,7 +521,8 @@ async def generate_workflow(db, project, request: WorkflowAiGenerateRequest) -> 
             try:
                 parsed = _extract_llm_json(reply['caption'])
                 result = _sanitize_generated_workflow(parsed, set(models), request.prompt, _helmet_example(request.prompt))
-                _validate_workflow_models(result, models, snapshot, request.current_workflow or {})
+                _workflow_inputs(result, parsed, request.prompt, request.current_workflow, snapshot)
+                _validate_workflow_models(result, models, snapshot, request.current_workflow or {}, request.prompt)
                 result['orchestrator_model_id'] = str(orchestrator_id)
                 result['orchestrator_model_name'] = llm_config.name
                 return result
@@ -515,7 +573,7 @@ def _select_detector(data, models):
     return None
 
 
-def _validate_workflow_models(workflow, models, project, current_workflow):
+def _validate_workflow_models(workflow, models, project, current_workflow, instruction=''):
     missing = []
     crop_labels = {}
     head_labels = {}
@@ -530,8 +588,25 @@ def _validate_workflow_models(workflow, models, project, current_workflow):
         if operation in ('crop', 'detect', 'preannotate'):
             old = previous.get(data['node_key'], {})
             targets = [_target(label) for label in data['labels']]
-            if not model or is_helmet_pair(targets) or any((old.get(k) or None) != (data.get(k) or None) for k in ('operation', 'model_id', 'labels', 'prompt')):
-                model = _select_detector(data, models)
+            supplement = operation == 'preannotate' and (workflow.get('input_filter') or {}).get('status') in (
+                'unannotated','ai_empty','unannotated_or_ai_empty')
+            if supplement or not model or is_helmet_pair(targets) or any(
+                    (old.get(k) or None) != (data.get(k) or None) for k in ('operation', 'model_id', 'labels', 'prompt')):
+                candidates = models
+                if supplement:
+                    named = {k:m for k,m in models.items() if m.kind=='detection' and m.name.casefold() in instruction.casefold()}
+                    if len(named)==1:
+                        candidates = named
+                        data['model_id'] = next(iter(named))
+                    elif re.search(r'换.{0,8}模型|其他模型|其它模型|另一个模型', instruction):
+                        prior = {s.get('model_id') for s in previous.values() if s.get('operation')=='preannotate' and s.get('model_id')}
+                        candidates = {k:m for k,m in models.items() if k not in prior} if prior else {}
+                        if not prior:
+                            workflow['warnings'].append('无法确定上一轮使用的模型，请在目标检测预标注节点手动选择另一模型。')
+                        if data.get('model_id') in prior and not data['labels']:
+                            alternatives = [k for k,m in candidates.items() if m.kind=='detection']
+                            data['model_id'] = alternatives[0] if len(alternatives)==1 else None
+                model = _select_detector(data, candidates)
             if model and operation == 'preannotate' and is_helmet_pair(targets):
                 mapped = [model.label_mapping.get(label, label) for label in data['labels']]
                 if [helmet_state(label) for label in mapped] != targets:
@@ -652,9 +727,11 @@ async def chat_workflow(db, project, request: WorkflowAiChatRequest) -> dict:
                 except _ReviewPlanError:
                     if not attempt or not example:
                         raise
+                    parsed['workflow'] = example
                     workflow = _sanitize_generated_workflow(example, set(models))
                     answer = '已提供内置示例，请检查模型和节点设置。'
-                _validate_workflow_models(workflow, models, project_snapshot, current_workflow)
+                _workflow_inputs(workflow, parsed['workflow'], instruction, current_workflow, project_snapshot)
+                _validate_workflow_models(workflow, models, project_snapshot, current_workflow, instruction)
                 if _wearing_request(instruction):
                     answer = '已将安全帽佩戴状态标注和 AI 审核分成独立节点。'
                 return dict(action='apply_workflow', reply=answer.strip(), workflow=workflow)

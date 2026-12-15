@@ -137,6 +137,8 @@ async def enqueue_uploads(db, job, new_assets, *, crop_entry_locked=True):
         return 0, '项目配置已变更，已停止自动接收新图'
     if isinstance(job,ProjectWorkJob) and job.options.get('workflow_streaming'):
         from services.project_workflow import enqueue
+        from services.annotation_inputs import workflow_conditions
+        filters=workflow_conditions(db,project,job.options.get('workflow_input_filter'))
         kind=job.options.get('workflow_image_kind','originals')
         entry_id=job.options.get('uploaded_crop_job_id')
         crops={asset.id for asset in new_assets if entry_id and asset.source_type=='model_crop'
@@ -149,13 +151,13 @@ async def enqueue_uploads(db, job, new_assets, *, crop_entry_locked=True):
             for eid in entry_ids:
                 target_job=job if eid==job.id else await db.get(ProjectWorkJob,eid)
                 if target_job and not target_job.options.get('workflow_cancelled'):
-                    queued+=await enqueue(db,target_job,[Asset.id.in_(ids)],deduplicate=True)
+                    queued+=await enqueue(db,target_job,[Asset.id.in_(ids),*filters],deduplicate=True)
         if not crops:return queued,None
         if not crop_entry_locked:return queued,'工作流在本次入库期间开启接收，本次裁剪图未自动入队'
         entry=await db.get(ProjectWorkJob,UUID(entry_id))
         if not entry or entry.options.get('workflow_cancelled') or entry.options.get('queue_deleted'):
             return queued,'上传裁剪图入口已取消，请重新选择工作流步骤'
-        queued+=await enqueue(db,entry,[Asset.id.in_(crops)],deduplicate=True)
+        queued+=await enqueue(db,entry,[Asset.id.in_(crops),*filters],deduplicate=True)
         return queued,None
     new_assets=[asset for asset in new_assets if asset.source_type!='model_crop']
     if not new_assets:return 0,None

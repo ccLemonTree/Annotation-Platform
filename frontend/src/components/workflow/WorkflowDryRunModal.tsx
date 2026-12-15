@@ -3,7 +3,7 @@ import { Alert, Button, Card, Empty, Modal, Select, Space, Tag, Typography } fro
 import { isAxiosError } from 'axios';
 import { getAssets, type Asset } from '../../api/assets';
 import {
-  dryRunWorkflow,
+  dryRunWorkflow, inputQuery,
   type WorkflowConfig,
   type WorkflowDryRunResult,
 } from '../../api/projectWork';
@@ -47,6 +47,7 @@ export default function WorkflowDryRunModal({
     try {
       const res = await getAssets({
         project_id: projectId,
+        ...inputQuery(workflow.input_filter),
         image_kind: imageKind,
         work_job_id: sourceJobId,
         q: keyword?.trim() || undefined,
@@ -62,11 +63,7 @@ export default function WorkflowDryRunModal({
     } finally {
       setCandidatesLoading(false);
     }
-  }, [projectId, imageKind, sourceJobId, selectedIds]);
-
-  useEffect(() => {
-    setSelectedIds([]);
-  }, [projectId, imageKind, sourceJobId]);
+  }, [projectId, imageKind, sourceJobId, workflow.input_filter, selectedIds]);
 
   useEffect(() => {
     if (!open) return;
@@ -75,7 +72,7 @@ export default function WorkflowDryRunModal({
       clearTimeout(searchTimer.current);
       abortRef.current?.abort();
     };
-  }, [open, projectId, imageKind, sourceJobId]);
+  }, [open, projectId, imageKind, sourceJobId, workflow.input_filter]);
 
   const cancelRun = () => {
     abortRef.current?.abort();
@@ -97,6 +94,7 @@ export default function WorkflowDryRunModal({
       const res = await dryRunWorkflow(
         projectId,
         {
+          input_filter:workflow.input_filter,
           steps: workflow.steps,
           edges: workflow.edges,
           attribute_schema: workflow.attribute_schema,

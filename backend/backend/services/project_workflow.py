@@ -14,6 +14,7 @@ from models.project_work import ProjectWorkItem, ProjectWorkJob
 from schemas.model_service import ModelServiceConfig
 from schemas.object_attributes import AttributeSchema
 from schemas.project_work import MODEL_WORKFLOW_OPERATIONS, OPERATION_TITLES, resolve_workflow_dag
+from services.annotation_inputs import workflow_conditions
 from services.image_semantics import model_snapshot
 from services.model_inference import supports_prompt
 from services.object_attributes import validate_choice_schema
@@ -151,6 +152,8 @@ async def create(db, project, request, user_id):
         inputs = [] if request.image_kind == 'all' else [
             Asset.source_type == 'model_crop' if request.image_kind == 'crops' else Asset.source_type != 'model_crop'
         ]
+    filters = request.input_filter.model_dump(exclude_defaults=True) if request.input_filter else {}
+    inputs.extend(workflow_conditions(db, project, filters))
     asset_query = select(Asset.id).where(Asset.project_id == project.id, *inputs)
     asset_ids = (await db.scalars(asset_query)).all() if not request.follow_uploads else []
     if not request.follow_uploads and not asset_ids:
@@ -204,6 +207,7 @@ async def create(db, project, request, user_id):
                 'workflow_streaming': True,
                 'workflow_can_follow': request.follow_uploads,
                 'workflow_image_kind': request.image_kind,
+                'workflow_input_filter': filters,
                 'workflow_previous': str(steps[-1].id) if steps and request.edges is None else None,
             },
         )

@@ -13,6 +13,7 @@ import {
 } from '../../api/projectWork';
 
 const QUICK_PROMPTS = [
+  '生成流程：只对未标注的裁剪图换一个检测模型补标，保留已有标注和已审核负样本。',
   '裁剪后识别关键点和原图识别有什么区别？帮我写一段人员关键点提示词。',
   '生成流程：检测并裁剪人员，按已戴安全帽、未戴安全帽标注头部框，再由 AI 独立审核类别和框。',
   '生成流程：检测并裁剪人员，分析是否佩戴安全帽，二次复核佩戴属性。',
@@ -36,7 +37,7 @@ export default function WorkflowCopilotBar({
 }: {
   projectId?: string;
   models: ModelService[];
-  currentWorkflow: WorkflowConfig;
+  currentWorkflow: WorkflowConfig & {image_kind?:string};
   disabled?: boolean;
   canUndo?: boolean;
   onApply: (result: WorkflowAiPlan) => void;
