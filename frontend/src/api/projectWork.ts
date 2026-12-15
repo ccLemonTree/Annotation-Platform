@@ -283,6 +283,23 @@ export interface SmartSearchRequest { platform_id: string; text?: string; limit:
 const base = (id: string) => `/api/projects/${id}`;
 export const createWork = async (id: string, input: { operation: Operation; model_id: string; attribute_model_id?: string; example_asset_id?: string; example_annotation_version?: number; asset_ids: string[]; prompt: string; attribute_prompt?: string; detection_prompt?: string; labels: string[]; confidence: number; expansion: number; min_crop_long_edge?: number; follow_uploads?: boolean }): Promise<WorkJob> =>
   (await apiClient.post(base(id) + '/work/jobs', input)).data;
+export interface WorkflowSource {
+  id:string;
+  workflow_id:string|null;
+  workflow_name:string|null;
+  step:number|null;
+  operation:string;
+  title:string;
+  created_at:string;
+  target_labels:string[];
+  output_count:number;
+  partial:boolean;
+  disabled_reason:string|null;
+}
+export async function getWorkflowSources(id:string,page:number,q:string,selected_id:string|undefined,signal:AbortSignal) {
+  return (await apiClient.get<{items:WorkflowSource[];has_more:boolean;selected:WorkflowSource|null}>(
+    base(id)+'/work/input-sources',{params:{page,q,selected_id},signal,skipErrorToast:true})).data;
+}
 export const getWorkJobs = async (id: string, page = 1, crops_only = false): Promise<WorkJob[]> => (await apiClient.get(base(id) + '/work/jobs', { params: { page, roots_only: true, crops_only } })).data;
 export const getWorkflows = async (id: string, page = 1): Promise<WorkflowRun[]> => (await apiClient.get(base(id) + '/work/workflows', { params: { page }, skipErrorToast: true })).data;
 export const getWorkflowHistoryConfig = async (id: string, workflow: string): Promise<WorkflowHistoryConfig> =>

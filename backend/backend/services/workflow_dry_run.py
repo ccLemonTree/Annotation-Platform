@@ -15,13 +15,12 @@ from services import workflow_builtins as builtins
 from services.automation_review import audit_image, auto_pass
 from services.image_quality import analyze as quality_analyze
 from services.image_semantics import caption, classify_image, model_snapshot, validate_snapshots
-from services.project_workflow import classification_options
+from services.project_workflow import classification_options, workflow_input_scope
 from services.keypoint_preannotation import crop_target_box, predict_keypoints, workflow_keypoint_names
 from services.model_inference import infer
 from services.object_attributes import analyze as analyze_attributes
 from services.project_work import crop_attribute_template, crop_label, crop_region, read_content
-from services.project_workflow import dataset_scope
-from services.annotation_inputs import pending_model_negative, workflow_conditions
+from services.annotation_inputs import pending_model_negative
 from services.script_sandbox import run_script
 
 MAX_STAGE_ITEMS = 6
@@ -39,8 +38,7 @@ def _preview_data_url(content: bytes, max_side: int = 280) -> str:
 async def run_dry_run(db, project, request: WorkflowDryRunRequest) -> dict:
     topo_keys, by_key, adj, entry_keys, resolved_edges = resolve_workflow_dag(request.steps, request.edges)
 
-    conds = await dataset_scope(db, project, request.source_job_id, 'all' if request.source_job_id else request.image_kind)
-    conds.extend(workflow_conditions(db, project, request.input_filter.model_dump() if request.input_filter else {}))
+    conds = await workflow_input_scope(db,project,request)
     query = select(Asset).where(Asset.project_id == project.id, *conds).order_by(Asset.created_at.desc(), Asset.id)
     if request.sample_asset_ids:
         unique_ids = list(dict.fromkeys(request.sample_asset_ids))[:3]

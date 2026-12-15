@@ -13,6 +13,18 @@ async function verify(page, origin) {
     source_type:'model_crop',device_info:{uploaded_crop:true},width:64,height:48,annotation_status:'pending'});
   const models=['原检测模型','新检测模型','编排模型'].map((name,i)=>({id:'model'+i,name,enabled:true,
     kind:i===2?'caption':'detection',protocol:i===2?'openai_chat':'model_service',endpoint:'/detect',labels:['person'],label_mapping:{}}));
+  const outputs=[
+    ['批量处理','图像基础规则过滤',6130,'img_filter'],
+    ['安全帽佩戴状态标注与审核','检测并裁剪人员',10077,'crop'],
+    ['安全帽佩戴状态标注与审核','头部框预标注',10077,'preannotate'],
+    ['安全帽佩戴状态标注与审核','AI 审核佩戴状态',10077,'ai_review'],
+  ].map(([workflow_name,title,output_count,operation],i)=>({
+    id:'step'+i,workflow_id:i?'run1':'run0',workflow_name,title,step:i?i-1:0,operation,output_count,
+    target_labels:i===1?['person']:[],created_at:i?'2026-12-14T10:04:05Z':'2026-12-15T09:31:16Z',
+    disabled_reason:i===3?'请等待来源任务完成':null,
+  }));
+  const older=Array.from({length:21},(_,i)=>({...outputs[0],id:'older'+i,workflow_id:'old-run'+i,output_count:i+1,
+    workflow_name:'历史清洗',title:'早期步骤'+i,created_at:new Date(Date.UTC(2026,10,30-i)).toISOString()}));
   const checks=[],errors=[],reads=[],writes=[];
   page.on('pageerror',e=>errors.push(e.message));
   page.setDefaultTimeout(6500);
@@ -30,7 +42,16 @@ async function verify(page, origin) {
     else if(p==='/api/projects/'+projectId)json=project;
     else if(p==='/api/model-services')json=models;
     else if(p.endsWith('/workflow-model'))json={model_id:'model2'};
-    else if(p==='/api/assets')json={items:[asset(2)],total:q.annotation_filter==='unannotated'?3:q.annotation_filter==='unannotated_or_ai_empty'?5:12};
+    else if(p.endsWith('/work/input-sources')){
+      const all=[...outputs,...older];
+      const matches=all.filter(row=>(row.workflow_name+row.title).includes(q.q||''));
+      const offset=(Number(q.page)-1)*20;
+      json={items:matches.slice(offset,offset+20),has_more:matches.length>offset+20,
+        selected:all.find(row=>row.id===q.selected_id)||null};
+    }
+    else if(p==='/api/assets')json={items:[asset(2)],total:q.work_job_id==='step0'?
+      (q.annotation_filter==='unannotated_or_ai_empty'?3769:6130):
+      q.annotation_filter==='unannotated'?3:q.annotation_filter==='unannotated_or_ai_empty'?5:12};
     else if(p.endsWith('/neighbors'))json={total:q.annotation_filter==='unannotated'?3:12,position:1,matched:true,next_id:asset(3).id};
     else if(p.endsWith('/content'))return route.fulfill({contentType:'image/png',body:Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+a9WQAAAAASUVORK5CYII=','base64')});
     else if(p.startsWith('/api/assets/b0'))json=asset(p.slice(-1));
@@ -107,6 +128,59 @@ async function verify(page, origin) {
       assert.equal(body.steps[0].model_id,'model1');
     }
     checks.push('trial and launch use identical scope and selected replacement model');
+    const editor=origin+'/annotations?project_id='+projectId+'&prepare=1';
+    await page.goto(editor);
+    const source=page.getByRole('combobox',{name:'输入图片',exact:true});
+    const dropdown=page.locator('.ant-select-dropdown:visible');
+    await page.setViewportSize({width:1530,height:1160});
+    await source.click();
+    await dropdown.getByText('输出 6,130 张').waitFor();
+    await dropdown.getByText(/安全帽佩戴状态标注与审核/).waitFor();
+    await dropdown.getByText(/请等待来源任务完成/).waitFor();
+    await dropdown.screenshot({path:path.resolve(__dirname,'../output/playwright/workflow-sources.png'),animations:'disabled'});
+    await source.fill('历史清洗');
+    await dropdown.getByText('第 1 步 · 早期步骤19',{exact:true}).waitFor();
+    assert.equal(await dropdown.getByText(/已有任务输出 · 历史清洗/).count(),20);
+    await dropdown.evaluate(el=>{
+      const list=Array.from(el.querySelectorAll('*')).find(x=>x.scrollHeight>x.clientHeight+30 && ['auto','scroll'].includes(getComputedStyle(x).overflowY));
+      if(!list)throw Error('missing scrollable menu');
+      list.scrollTop=list.scrollHeight;
+    });
+    await dropdown.getByText('第 1 步 · 早期步骤20',{exact:true}).waitFor();
+    checks.push('pagination loads older steps and keeps separate runs with identical names');
+    await source.fill('安全帽佩戴');
+    await dropdown.getByText('输出 6,130 张').waitFor({state:'hidden'});
+    await dropdown.getByText(/头部框预标注/).waitFor();
+    await source.fill('规则过滤');
+    await dropdown.getByText(/图像基础规则过滤/).click();
+    await page.getByText('匹配 6,130 张',{exact:true}).waitFor();
+    await choose('输入标注状态','未标注 + AI 未检出');
+    await page.getByText('匹配 3,769 张',{exact:true}).waitFor();
+    await page.locator('.wf-node-title').filter({hasText:'检测切图'}).click();
+    await choose('步骤推理模型','新检测模型');
+    await page.locator('.ant-drawer-close').click();
+    await page.getByRole('dialog').waitFor({state:'hidden'});
+    await page.getByRole('button',{name:/样本试运行/}).click();
+    await button('开始试运行').click();
+    await page.getByText(/本次抽样/).waitFor();
+    await page.getByRole('dialog').getByRole('button',{name:/^关\s*闭$/}).last().click();
+    await page.getByRole('button',{name:/启动工作流/}).click();
+    await page.waitForURL('**/*tool=history*');
+    for(const suffix of ['/dry-run','/work/workflows']){
+      const {body}=writes.findLast(r=>r.p.endsWith(suffix));
+      assert.equal(body.source_job_id,'step0');
+      assert.equal(body.input_filter.status,'unannotated_or_ai_empty');
+      assert.equal(body.image_kind,'all');
+    }
+    checks.push('name and step search, output counts, filtered trial and launch share the selected source');
+    await page.goto(editor+'&source_job_id=step0');
+    await page.getByText('匹配 6,130 张',{exact:true}).waitFor();
+    await page.getByText(/批量处理 · 第 1 步 · 图像基础规则过滤/).first().waitFor();
+    await page.setViewportSize({width:850,height:920});
+    await source.click();
+    await dropdown.getByText('输出 6,130 张').waitFor();
+    assert.ok(await dropdown.evaluate(el=>el.getBoundingClientRect().right<=innerWidth+1));
+    checks.push('history link preserves the selected step on a narrow screen');
     return {checks,errors};
   } catch(error){
     await capture('workflow-inputs-failed');

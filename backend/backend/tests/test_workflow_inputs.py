@@ -1,11 +1,11 @@
 """Isolated workflow selection, queue navigation and second-pass inference."""
-from uuid import UUID
+from uuid import UUID, uuid4
 import httpx
 import pytest
 from sqlalchemy import select
 
 from models import Annotation, Asset
-from models.project_work import ProjectWorkItem
+from models.project_work import ProjectWorkItem, ProjectWorkJob
 from services import project_work
 from tests.test_project_work import work_env
 from tests.test_workflow_ai_assistant import assistant
@@ -163,3 +163,126 @@ async def test_approved_negative_never_inferred_in_trial_or_run(client, auth_hea
     async with env.sessions() as db:
         latest=await db.scalar(select(Annotation).where(Annotation.asset_id==env.asset.id,Annotation.is_latest.is_(True)))
         assert latest.id==ann.id and latest.review_status=='approved'
+
+
+@pytest.mark.asyncio
+async def test_reusable_sources_match_result_images_and_filters(client, auth_headers, work_env):
+    env=work_env
+    env.project.task_type='detection'
+    env.project.label_schema={'labels':['person']}
+    other=Asset(project_id=env.project.id,original_name='other.png',blob_path='other',
+                source_type='upload',content_hash='other',file_size=1,width=64,height=48)
+    env.db.add(other)
+    await env.db.flush()
+    env.db.add(Annotation(asset_id=other.id,annotation_data={'boxes':[],'negative':True},version=1,
+                          is_latest=True,review_status='approved'))
+    root=str(uuid4())
+    def job(op, step, title, **extra):
+        row=ProjectWorkJob(id=UUID(root) if step==0 else uuid4(),project_id=env.project.id,user_id=env.user.id,
+            operation=op,model={'id':None,'revision':0,'config':{'api_key':'never-return-this'}},
+            options=dict(workflow_id=root,workflow_name='安全帽清洗',workflow_step=step,
+                         title=title,workflow_started=True,**extra))
+        env.db.add(row)
+        return row
+    filtered=job('img_filter',0,'清晰度过滤')
+    boxes=job('preannotate',1,'人头预标注')
+    review=job('ai_review',2,'审核佩戴状态')
+    crop=job('crop',3,'人员裁剪',labels=['person'])
+    attrs=job('attributes',4,'属性分析')
+    script=job('script',5,'衍生图片')
+    hidden=job('crop',6,'已删除',workflow_hidden=True)
+    await env.db.flush()
+    def item(owner,asset,result,status='completed'):
+        env.db.add(ProjectWorkItem(job_id=owner.id,asset_id=asset.id,status=status,
+                                   content_hash=asset.content_hash,result=result))
+    item(filtered,env.asset,{'passed':True})
+    item(filtered,other,{'passed':False})
+    item(boxes,env.asset,{})
+    item(boxes,other,{})
+    item(review,env.asset,{})
+    item(review,other,{},'running')
+    item(crop,env.asset,{'asset_ids':[str(other.id),str(other.id),str(env.asset.id),str(uuid4())]})
+    item(attrs,env.asset,{'attribute_skipped':True})
+    item(script,env.asset,{'asset_ids':[str(other.id)]})
+    item(script,other,{'passed':True})
+    item(hidden,env.asset,{'asset_ids':[str(other.id)]})
+    await env.db.commit()
+    base=f'/api/projects/{env.project.id}/work'
+    res=client.get(base+'/input-sources',headers=auth_headers)
+    assert res.status_code==200,res.text
+    assert 'never-return-this' not in res.text
+    rows={x['id']:x for x in res.json()['items']}
+    assert str(hidden.id) not in rows
+    for source,n in [(filtered,1),(boxes,2),(review,1),(crop,2),(attrs,0),(script,1)]:
+        option=rows[str(source.id)]
+        assert option['workflow_id']==root and option['output_count']==n
+        actual=client.get('/api/assets',headers=auth_headers,params={'project_id':str(env.project.id),'work_job_id':str(source.id)})
+        assert actual.json()['total']==n
+    assert rows[str(crop.id)]['target_labels']==['person']
+    assert rows[str(review.id)]['disabled_reason'] and rows[str(attrs.id)]['disabled_reason']
+    assert not rows[str(filtered.id)]['disabled_reason']
+    for q,n in [('安全帽清洗',6),('清晰度',1),('人头预标注',1),('不存在',0)]:
+        result=client.get(base+'/input-sources',headers=auth_headers,params={'q':q})
+        assert len(result.json()['items'])==n
+    body={'steps':[{'operation':'img_filter','img_filter_config':{'min_width':2}}],
+          'source_job_id':str(filtered.id),'input_filter':{'status':'unannotated'}}
+    trial=client.post(base+'/workflows/dry-run',headers=auth_headers,json=body)
+    assert trial.status_code==200 and trial.json()['sample_count']==1,trial.text
+    created=client.post(base+'/workflows',headers=auth_headers,json=body)
+    assert created.status_code==201,created.text
+    assert (await env.db.scalars(select(ProjectWorkItem.asset_id).where(
+        ProjectWorkItem.job_id==UUID(created.json()['id'])))).all()==[env.asset.id]
+    for blocked in (hidden,review):
+        for endpoint in ('/workflows','/workflows/dry-run'):
+            assert client.post(base+endpoint,headers=auth_headers,json={**body,'source_job_id':str(blocked.id)}).status_code in (404,409)
+
+
+@pytest.mark.asyncio
+async def test_source_paging_and_legacy_batches(client,auth_headers,work_env):
+    from datetime import datetime,timedelta
+    from models import Project
+    env=work_env
+    base=f'/api/projects/{env.project.id}/work/input-sources'
+    foreign=Project(tenant_id=env.project.tenant_id,project_name='其他项目',task_type='detection')
+    env.db.add(foreign)
+    await env.db.flush()
+    root=uuid4()
+    def add(n,operation,options,*,id=None,project=None,follow=False):
+        job=ProjectWorkJob(id=id or uuid4(),project_id=(project or env.project).id,user_id=env.user.id,
+            operation=operation,model={'config':{'labels':['person']}},options=options,follow_uploads=follow,
+            created_at=datetime(2026,1,1)+timedelta(days=n))
+        env.db.add(job)
+        return job
+    batch=add(0,'crop',{'batch_root':str(root)},id=root)
+    sibling=add(1,'crop',{'batch_root':str(root)})
+    add(26,'crop',{'queue_deleted':True})
+    add(27,'caption',{})
+    add(28,'crop',{'parent_job_id':str(uuid4())})
+    outside=add(29,'crop',{},project=foreign)
+    jobs=[]
+    for n in range(22):
+        key=uuid4()
+        jobs.append(add(n+2,'filter',dict(workflow_name='同名流程',workflow_id=str(key),workflow_step=0,
+            title='历史步骤' if not n else f'画面过滤 {n}'),id=key,follow=n==21))
+    await env.db.flush()
+    for job in [batch,sibling,*jobs]:
+        env.db.add(ProjectWorkItem(job_id=job.id,asset_id=env.asset.id,content_hash='fixture',status='completed',
+            result={'asset_ids':[str(env.asset.id)]} if job.operation=='crop' else {'passed':True}))
+    await env.db.commit()
+    def fetch(**params):
+        r=client.get(base,headers=auth_headers,params=params)
+        assert r.status_code==200,r.text
+        return r.json()
+    first=fetch(selected_id=str(batch.id))
+    assert first['has_more'] and len(first['items'])==20
+    assert first['items'][0]['disabled_reason']=='请先关闭自动接收新图'
+    assert first['selected']['output_count']==1
+    assert len({row['workflow_id'] for row in first['items']})==20
+    second=fetch(page=2)
+    assert not second['has_more'] and len(second['items'])==3
+    assert second['items'][-1]==first['selected']
+    assert fetch(q='历史步骤')['items']==[second['items'][1]]
+    assert fetch(selected_id=str(outside.id))['selected'] is None
+    assert not fetch(q='%')['items']
+    assert client.get(base,headers=auth_headers,params={'page':0}).status_code==422
+    assert client.get(base,headers=auth_headers,params={'q':'x'*151}).status_code==422

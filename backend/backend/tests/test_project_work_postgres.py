@@ -112,3 +112,26 @@ async def test_cancel_while_crop_and_caption_commit(work_env,monkeypatch,whole_w
         assert annotation.annotation_data['description']=='已完成'
         states=(await db.scalars(select(ProjectWorkItem.status).where(ProjectWorkItem.job_id==upstream.id))).all()
         assert states==['completed']
+
+
+@pytest.mark.asyncio
+async def test_workflow_source_output_counts_postgres(work_env):
+    from models import ProjectWorkJob
+    from services.project_workflow import input_sources
+    env=work_env
+    workflow=uuid4()
+    jobs=[]
+    for i,op in enumerate(('crop','img_filter','preannotate','ai_review','script')):
+        job=ProjectWorkJob(project_id=env.project.id,id=workflow if not i else uuid4(),user_id=env.user.id,
+            operation=op,model={'config':{'labels':['person']}},
+            options={'workflow_id':str(workflow),'workflow_step':i,'workflow_name':'安全帽优化','workflow_streaming':True})
+        env.db.add(job)
+        jobs.append(job)
+    await env.db.flush()
+    for job in jobs:
+        data={'asset_ids':[str(env.asset.id),str(env.asset.id),str(uuid4())]} if job.operation in ('crop','script') else {'passed':True}
+        env.db.add(ProjectWorkItem(job_id=job.id,asset_id=env.asset.id,content_hash='fixture',status='completed',result=data))
+    await env.db.commit()
+    result=await input_sources(env.db,env.project,1,'安全帽',jobs[1].id)
+    assert [r['output_count'] for r in result['items']]==[1]*5
+    assert result['selected']['operation']=='img_filter' and not result['selected']['disabled_reason']

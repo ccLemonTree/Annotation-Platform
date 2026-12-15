@@ -3,9 +3,10 @@ import asyncio
 import logging
 from collections import defaultdict
 from uuid import UUID, uuid4
+from datetime import timezone
 
 from fastapi import HTTPException
-from sqlalchemy import String, Uuid, cast, func, insert, literal, or_, select, union, update
+from sqlalchemy import String, Uuid, cast, func, insert, literal, or_, select, union, union_all, update
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 
@@ -21,6 +22,8 @@ from services.object_attributes import validate_choice_schema
 
 logger = logging.getLogger(__name__)
 INLINE_ENQUEUE_LIMIT = 500
+DERIVED_OPERATIONS = ('crop', 'detect_attributes', 'img_transform')
+SOURCE_PAGE_SIZE = 20
 
 
 def classification_options(project, step, protocol):
@@ -67,7 +70,7 @@ def output_ids(db, job, *, pending_review=False):
             written = func.replace(written, '-', '')
         return items.join(Annotation, Annotation.asset_id == ProjectWorkItem.asset_id).where(
             Annotation.is_latest.is_(True), cast(Annotation.id, String) == written).correlate(None)
-    if job.operation in ('crop', 'detect_attributes', 'img_transform'):
+    if job.operation in DERIVED_OPERATIONS:
         return _derived_asset_ids_select(db, items)
     if job.operation == 'script':
         derived_items = select(ProjectWorkItem.asset_id).where(
@@ -91,11 +94,106 @@ async def result_job(db, project, job_id, crop_only=False):
     job = await db.scalar(select(ProjectWorkJob).where(ProjectWorkJob.id == job_id, ProjectWorkJob.project_id == project.id))
     if not job:
         raise HTTPException(404, '处理任务不存在')
-    if crop_only and job.operation not in ('crop', 'detect_attributes', 'img_transform'):
+    if crop_only and job.operation not in DERIVED_OPERATIONS:
         raise HTTPException(400, '请选择产生裁剪图的任务')
-    if not crop_only and 'workflow_id' not in job.options and job.operation not in ('crop', 'detect_attributes', 'img_transform'):
+    if not crop_only and 'workflow_id' not in job.options and job.operation not in DERIVED_OPERATIONS:
         raise HTTPException(400, '该任务没有可继续处理的输出')
     return job
+
+
+def _active_source(job):
+    from services.project_work import retrying_items
+    active = ProjectWorkItem.status.in_(('pending', 'running', 'retry_wait'))
+    if job.options.get('workflow_streaming') and not job.options.get('workflow_cancelled'):
+        active = or_(active, retrying_items())
+    return select(1).where(ProjectWorkItem.job_id.in_(batch_jobs(job)), active).exists()
+
+
+def _source_blocker(job, active):
+    if job.options.get('queue_deleted') or job.options.get('workflow_hidden'):
+        return '来源任务已删除'
+    if job.follow_uploads:
+        return '请先关闭自动接收新图'
+    if job.options.get('workflow_started') is False:
+        return '来源任务尚未启动'
+    if active:
+        return '请等待来源任务完成'
+    return None
+
+
+async def workflow_input_scope(db, project, request):
+    conditions = []
+    if request.source_job_id:
+        source = await result_job(db, project, request.source_job_id)
+        reason = _source_blocker(source, await db.scalar(select(_active_source(source))))
+        if reason:
+            raise HTTPException(409, reason)
+        conditions.append(Asset.id.in_(output_ids(db, source)))
+    elif request.image_kind != 'all':
+        conditions.append(Asset.source_type == 'model_crop' if request.image_kind == 'crops' else Asset.source_type != 'model_crop')
+    if request.input_filter:
+        conditions.extend(workflow_conditions(db, project, request.input_filter.model_dump()))
+    return conditions
+
+
+async def input_sources(db, project, page, q, selected_id):
+    job = ProjectWorkJob
+    workflow = job.options['workflow_id'].as_string()
+    batch = job.options['batch_root'].as_string()
+    root = cast(job.id, String)
+    if db.bind.dialect.name == 'sqlite':
+        batch = func.replace(batch, '-', '')
+    # A waiting workflow can contain a large list of pending asset IDs.
+    options = job.options if db.bind.dialect.name == 'sqlite' else job.options.delete_path(['workflow_pending_assets'])
+    query = select(job.id, job.project_id, job.operation, job.created_at, options.label('options'), job.follow_uploads,
+                   job.model['config']['labels'].label('model_labels')).where(
+        job.project_id == project.id, or_(workflow.is_not(None), job.operation.in_(DERIVED_OPERATIONS)),
+        job.options['queue_deleted'].as_boolean().is_not(True), job.options['workflow_hidden'].as_boolean().is_not(True),
+        job.options['parent_job_id'].as_string().is_(None), or_(batch.is_(None), batch == root))
+    titles = {**OPERATION_TITLES, 'detect_attributes':'检测并分析属性'}
+    search = query
+    if q:
+        search = search.where(or_(
+            job.options['workflow_name'].as_string().icontains(q, autoescape=True),
+            job.options['title'].as_string().icontains(q, autoescape=True),
+            job.operation.in_([op for op, title in titles.items() if q.casefold() in title.casefold()]),
+            job.operation.icontains(q, autoescape=True),
+            cast(job.options['labels'], String).icontains(q, autoescape=True),
+            cast(job.model['config']['labels'], String).icontains(q, autoescape=True),
+            job.options['attribute_schema']['target_label'].as_string().icontains(q, autoescape=True)))
+    rows = (await db.execute(search.order_by(job.created_at.desc(),workflow,
+        job.options['workflow_step'].as_integer(),job.id).offset((page-1)*SOURCE_PAGE_SIZE).limit(SOURCE_PAGE_SIZE+1))).all()
+    jobs = rows[:SOURCE_PAGE_SIZE]
+    page_length = len(jobs)
+    if selected_id and not any(j.id==selected_id for j in jobs):
+        selected = (await db.execute(query.where(job.id==selected_id))).one_or_none()
+        if selected:
+            jobs.append(selected)
+    # Count live, distinct project assets with the same projection used by launch and trial runs.
+    queries = []
+    for j in jobs:
+        count = select(func.count(Asset.id)).where(Asset.project_id==project.id,
+            Asset.id.in_(output_ids(db,j))).scalar_subquery()
+        partial = select(1).where(ProjectWorkItem.job_id.in_(batch_jobs(j)),
+                                  ProjectWorkItem.status.in_(('failed','cancelled'))).exists()
+        queries.append(select(literal(str(j.id)),count,_active_source(j),partial))
+    stats = {key:(count,active,partial) for key,count,active,partial in
+             (await db.execute(union_all(*queries))).all()} if queries else {}
+    items = []
+    for j in jobs:
+        count, active, partial = stats[str(j.id)]
+        options = j.options
+        labels = (options.get('attribute_schema') or {}).get('target_label') or options.get('labels') or j.model_labels or []
+        if isinstance(labels,str):
+            labels = [labels]
+        items.append(dict(id=str(j.id), workflow_id=options.get('workflow_id'),
+            workflow_name=options.get('workflow_name'), step=options.get('workflow_step'),
+            operation=j.operation, title=options.get('title') or titles.get(j.operation,j.operation),
+            created_at=j.created_at.replace(tzinfo=timezone.utc) if j.created_at.tzinfo is None else j.created_at,
+            target_labels=labels, output_count=count, partial=partial,
+            disabled_reason=_source_blocker(j, active) or (None if count else '无可用输出图片')))
+    return dict(items=items[:page_length],has_more=len(rows)>SOURCE_PAGE_SIZE,
+                selected=next((item for item in items if item['id']==str(selected_id)),None))
 
 
 async def dataset_scope(db, project, work_job_id, image_kind, *, pending_review=False):
@@ -138,22 +236,8 @@ async def create(db, project, request, user_id):
                 raise HTTPException(409, '工作流启动标识已使用')
             return [existing]
 
-    if request.source_job_id:
-        source = await result_job(db, project, request.source_job_id)
-        if source.follow_uploads or source.options.get('workflow_started') is False or await db.scalar(
-            select(ProjectWorkItem.id).where(
-                ProjectWorkItem.job_id.in_(batch_jobs(source)),
-                ProjectWorkItem.status.in_(('pending', 'running')),
-            ).limit(1)
-        ):
-            raise HTTPException(409, '请等待来源任务完成并关闭自动接收新图')
-        inputs = [Asset.id.in_(output_ids(db, source))]
-    else:
-        inputs = [] if request.image_kind == 'all' else [
-            Asset.source_type == 'model_crop' if request.image_kind == 'crops' else Asset.source_type != 'model_crop'
-        ]
+    inputs = await workflow_input_scope(db,project,request)
     filters = request.input_filter.model_dump(exclude_defaults=True) if request.input_filter else {}
-    inputs.extend(workflow_conditions(db, project, filters))
     asset_query = select(Asset.id).where(Asset.project_id == project.id, *inputs)
     asset_ids = (await db.scalars(asset_query)).all() if not request.follow_uploads else []
     if not request.follow_uploads and not asset_ids:

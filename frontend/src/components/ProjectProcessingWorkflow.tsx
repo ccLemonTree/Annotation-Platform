@@ -44,7 +44,8 @@ import {
   getWork,
   getWorkflowHistoryConfig,
   getWorkflows,
-  getWorkJobs,
+  getWorkflowSources,
+  type WorkflowSource,
   getWorkflowTemplates,
   saveWorkflowTemplate,
   workAction,
@@ -231,6 +232,7 @@ export default function ProjectProcessingWorkflow({
   const projectId = project.id;
   const [params] = useSearchParams();
   const selectedSource = params.get('source_job_id');
+  const [previousSource,setPreviousSource]=useState(selectedSource);
   const requested=readAnnotationFilter(params.get('supplement'));
   const supplement=project.task_type==='detection' && canSupplement(requested);
 
@@ -240,7 +242,7 @@ export default function ProjectProcessingWorkflow({
   }, [project.task_type,supplement]);
 
   const [workflowName, setWorkflowName] = useState(supplement?'换模型补标':'批量处理');
-  const [source, setSource] = useState<string>(supplement?readAssetImageKind(params.get('image_kind')):'originals');
+  const [source, setSource] = useState<string>(selectedSource || (supplement?readAssetImageKind(params.get('image_kind')):'originals'));
   const [inputFilter,setInputFilter] = useState<WorkflowInputFilter>(supplement?{status:requested}:{});
   const [count,setCount] = useState<{key:string;value:number|'error'}>();
   const [followUploads, setFollowUploads] = useState(false);
@@ -262,9 +264,16 @@ export default function ProjectProcessingWorkflow({
   const [models, setModels] = useState<ModelService[]>([]);
   const [attributeDefault, setAttributeDefault] = useState<string>();
   const [qualityDefault, setQualityDefault] = useState<string>();
-  const [sources, setSources] = useState<WorkJob[]>([]);
-  const [sourcePage, setSourcePage] = useState(1);
-  const [moreSources, setMoreSources] = useState(true);
+  const sourceJobId=canFollow(source)?undefined:source;
+  const [sourceOpen,setSourceOpen]=useState(false);
+  const [sourceQuery,setSourceQuery]=useState('');
+  const [sourcePage,setSourcePage]=useState(1);
+  const [sources,setSources]=useState<WorkflowSource[]>([]);
+  const [pinned,setPinned]=useState<WorkflowSource|null>(null);
+  const [moreSources,setMoreSources]=useState(false);
+  const [sourceLoading,setSourceLoading]=useState(false);
+  const [sourceError,setSourceError]=useState('');
+  const needsSource = !!sourceJobId && pinned?.id!==sourceJobId;
   const [runs, setRuns] = useState<WorkflowRun[]>([]);
   const [page, setPage] = useState(1);
   const [revision, setRevision] = useState(0);
@@ -358,7 +367,8 @@ export default function ProjectProcessingWorkflow({
     );
   }, [history, models]);
 
-  const partialSource = sources.find(job => job.id === source && (job.counts.failed || job.counts.cancelled));
+  const selectedOutput = pinned?.id===source ? pinned : sources.find(job=>job.id===source);
+  const blockedSource = !!sourceJobId && (needsSource || !!selectedOutput?.disabled_reason || !!sourceError);
 
   useEffect(() => {
     if (history) return;
@@ -386,38 +396,36 @@ export default function ProjectProcessingWorkflow({
     return () => { active = false; };
   }, [revision, history]);
 
-  useEffect(() => {
-    if (history || !selectedSource) return;
-    let active = true;
-    getWork(projectId, selectedSource)
-      .then(job => {
-        if (active) {
-          setSources(current => [job, ...current.filter(row => row.id !== job.id)]);
-          setSource(job.id);
-          setFollowUploads(false);
-        }
-      })
-      .catch(cause => { if (active) setError(errorText(cause)); });
-    return () => { active = false; };
-  }, [projectId, selectedSource, history]);
+  if(previousSource!==selectedSource){
+    setPreviousSource(selectedSource);
+    if(!history && selectedSource){
+      setSource(selectedSource);
+      setFollowUploads(false);
+      setDryRunByNode(undefined);
+    }
+  }
 
   useEffect(() => {
-    if (history) return;
-    let active = true;
-    getWorkJobs(projectId, sourcePage, true)
-      .then(rows => {
-        if (active) {
-          setSources(current => [
-            ...new Map(
-              [...(sourcePage === 1 ? current.filter(row => row.id === source) : current), ...rows].map(row => [row.id, row]),
-            ).values(),
-          ]);
-          setMoreSources(rows.length === 20);
-        }
-      })
-      .catch(cause => { if (active) setError(errorText(cause)); });
-    return () => { active = false; };
-  }, [projectId, sourcePage, revision, history]);
+    if (history || (!sourceOpen && !needsSource)) return;
+    const controller=new AbortController();
+    const timer=setTimeout(async ()=>{
+      setSourceLoading(true);
+      try {
+        const result=await getWorkflowSources(projectId,sourcePage,sourceQuery.trim(),sourceJobId,controller.signal);
+        if (controller.signal.aborted) return;
+        setSources(prev=>sourcePage===1?result.items:
+          [...new Map([...prev,...result.items].map(row=>[row.id,row])).values()]);
+        setPinned(result.selected);
+        setMoreSources(result.has_more);
+        setSourceError(sourceJobId&&!result.selected?'来源任务已删除或不可用，请重新选择输入图片。':'');
+      } catch (cause) {
+        if(!controller.signal.aborted)setSourceError(errorText(cause));
+      } finally {
+        if(!controller.signal.aborted)setSourceLoading(false);
+      }
+    },sourceQuery && sourcePage===1?250:0);
+    return ()=>{clearTimeout(timer);controller.abort();};
+  },[projectId,sourceOpen,needsSource,sourceJobId,sourcePage,sourceQuery,history,revision]);
 
   useEffect(() => { if (history && visible) setPage(1); }, [history, visible]);
 
@@ -605,34 +613,37 @@ export default function ProjectProcessingWorkflow({
     return `/projects/${projectId}/images?${search}`;
   };
 
-  const sourceOptions = [
-    {
-      label: '项目图片',
-      options: [
-        { value: 'originals', label: '项目原图' },
-        { value: 'crops', label: '项目裁剪图' },
-        { value: 'all', label: '全部项目图片' },
-        { value: 'uploads', label: '仅接收新上传及抓图' },
-      ],
-    },
-    {
-      label: '已有任务输出',
-      options: sources.map(job => ({
-        value: job.id,
-        disabled: running(job) || job.follow_uploads || !job.counts.completed,
-        label: `${job.created_at ? new Date(job.created_at).toLocaleString('zh-CN', { timeZone: 'Asia/Shanghai', hour12: false }) : job.id.slice(0, 8)} · ${job.batch_count ? `合并 ${job.batch_count} 批 · ` : ''}${job.total.toLocaleString('zh-CN')} 张输入 · ${job.target_labels?.join('、') || operations[job.operation as WorkflowOperation] || '切图'}`,
-      })),
-    },
-  ];
-
-  const currentSourceLabel =
-    source in imageKinds
-      ? imageKinds[source as keyof typeof imageKinds]
-      : `任务输出 · ${source.slice(0, 8)}`;
+  const sourceGroups = new Map<string, {label:string;options:{value:string;label:string;disabled:boolean}[]}>();
+  const stepName=(job:WorkflowSource)=>job.step==null?job.title:`第 ${job.step+1} 步 · ${job.title}`;
+  for (const job of sources) {
+    const key=job.workflow_id||'standalone';
+    const group=sourceGroups.get(key)??{label:job.workflow_id?
+      `已有任务输出 · ${job.workflow_name||'工作流'} · ${workflowTime(job.created_at)}`:'已有任务输出 · 单项任务',options:[]};
+    group.options.push({value:job.id,label:stepName(job),disabled:!!job.disabled_reason});
+    sourceGroups.set(key,group);
+  }
+  const projectImages=Object.entries(imageKinds).filter(([,label])=>label.includes(sourceQuery.trim()))
+    .map(([value,label])=>({value,label,disabled:false}));
+  const sourceOptions=[...(projectImages.length?[{label:'项目图片',options:projectImages}]:[]),...sourceGroups.values()];
+  const refreshSources=()=>{
+    setPinned(null);
+    setSourcePage(1);
+    setSourceError('');
+    setRevision(v=>v+1);
+  };
+  const currentSourceLabel = !sourceJobId ? imageKinds[source as keyof typeof imageKinds]
+    : selectedOutput ? [selectedOutput.workflow_name,stepName(selectedOutput)].filter(Boolean).join(' · ')
+    : `任务输出 · ${source.slice(0,8)}`;
+  const searchSources=(q:string)=>{
+    setSourceLoading(true);
+    setSourceQuery(q);
+    setSourcePage(1);
+    setMoreSources(false);
+    setSources([]);
+  };
 
   const dryRunImageKind: 'originals' | 'crops' | 'all' =
     source === 'crops' ? 'crops' : source === 'originals' ? 'originals' : 'all';
-  const sourceJobId=source in imageKinds ? undefined : source;
   const description=inputDescription(inputFilter);
   const countKey=JSON.stringify([projectId,source,inputFilter,revision]);
   const matched=count?.key===countKey?count.value:'loading';
@@ -701,30 +712,58 @@ export default function ProjectProcessingWorkflow({
               <Select
                 id="wf-source-select"
                 aria-label="输入图片"
-                showSearch
-                optionFilterProp="label"
-                style={{ width: 340, maxWidth: '100%' }}
+                showSearch={{filterOption:false,onSearch:searchSources}}
+                style={{width:'min(460px, 72vw)'}}
+                popupMatchSelectWidth={false}
+                styles={{popup:{root:{width:'min(560px, 90vw)'}}}}
+                virtual={false}
+                listHeight={490}
                 disabled={busy}
+                open={sourceOpen}
+                loading={sourceLoading}
                 value={source}
                 options={sourceOptions}
-                onChange={val => {
+                labelRender={()=>selectedOutput?
+                  `${currentSourceLabel} · ${workflowTime(selectedOutput.created_at)}`:currentSourceLabel}
+                notFoundContent={sourceLoading?'正在加载…':sourceError||'未找到匹配的工作流或步骤'}
+                onOpenChange={open=>{
+                  setSourceOpen(open);
+                  if(open)setSourceLoading(true);
+                  if(!open){setSourceLoading(false);setSourceQuery('');setSourcePage(1);setSources([]);}
+                }}
+                onPopupScroll={event=>{
+                  const list=event.currentTarget;
+                  if(moreSources&&!sourceLoading&&list.scrollTop+list.clientHeight>=list.scrollHeight-32){
+                    setMoreSources(false);setSourcePage(n=>n+1);
+                  }
+                }}
+                optionRender={option=>{
+                  const job=sources.find(item=>item.id===option.value);
+                  if(!job)return option.label;
+                  const detail=[!job.workflow_id&&workflowTime(job.created_at),job.target_labels?.join('、'),
+                    job.disabled_reason||(job.partial?'部分完成':'')].filter(Boolean).join(' · ');
+                  return <div style={{whiteSpace:'normal'}}>
+                    <div style={{display:'flex',gap:12,justifyContent:'space-between'}}>
+                      <strong>{stepName(job)}</strong>
+                      <span style={{whiteSpace:'nowrap'}}>输出 {job.output_count.toLocaleString('zh-CN')} 张</span>
+                    </div>
+                    {detail&&<Typography.Text type="secondary" style={{fontSize:12}}>{detail}</Typography.Text>}
+                  </div>;
+                }}
+                onChange={val=>{
                   setSource(val);
+                  setPinned(sources.find(row=>row.id===val)??null);
+                  setSourceError('');
                   setDryRunByNode(undefined);
-                  if (val === 'uploads' || !canFollow(val)) setFollowUploads(val === 'uploads');
+                  if (val==='uploads'||!canFollow(val))setFollowUploads(val==='uploads');
                 }}
               />
+              <div className="workspace-help">可搜索工作流名称、步骤名称或目标类别</div>
             </div>
-            <div style={{ paddingTop: 24 }}>
-              <Space wrap>
-                <Button onClick={() => { setSourcePage(1); setRevision(v => v + 1); }} disabled={busy}>
-                  刷新任务与模型
-                </Button>
-                {moreSources && (
-                  <Button onClick={() => setSourcePage(v => v + 1)} disabled={busy}>
-                    读取更早的切图任务
-                  </Button>
-                )}
-              </Space>
+            <div style={{paddingTop:24}}>
+              <Button onClick={refreshSources} disabled={busy}>
+                刷新任务与模型
+              </Button>
             </div>
           </Space>
 
@@ -756,7 +795,10 @@ export default function ProjectProcessingWorkflow({
             </Typography.Text>
           </div>
 
-          {partialSource && (
+          {(sourceError||selectedOutput?.disabled_reason) && <Alert type="warning" showIcon style={{marginBottom:14}}
+            title={sourceError||selectedOutput?.disabled_reason}
+            action={<Button size="small" onClick={()=>{refreshSources();setSourceOpen(true);}}>重试读取</Button>}/>}
+          {selectedOutput?.partial && (
             <Alert
               type="warning"
               showIcon
@@ -800,7 +842,7 @@ export default function ProjectProcessingWorkflow({
                 <Button
                   onClick={() =>
                     onConfigureAttributes(
-                      upstreamCropLabels(steps, idx, models, sources.find(j => j.id === source)?.target_labels),
+                      upstreamCropLabels(steps, idx, models, selectedOutput?.target_labels),
                     )
                   }
                 >
@@ -815,14 +857,14 @@ export default function ProjectProcessingWorkflow({
               type="primary"
               icon={<PlayCircleOutlined />}
               loading={busy}
-              disabled={matched===0&&!followUploads}
+              disabled={blockedSource||(matched===0&&!followUploads)}
               onClick={() => void submit()}
             >
               启动工作流
             </Button>
             <Button
               icon={<ExperimentOutlined />}
-              disabled={busy || source === 'uploads' || matched===0}
+              disabled={busy || blockedSource || source === 'uploads' || matched===0}
               onClick={() => {
                 if (validateBeforeSaveOrRun()) setDryRunOpen(true);
               }}
