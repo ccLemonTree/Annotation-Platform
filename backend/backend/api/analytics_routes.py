@@ -1,6 +1,7 @@
 """Tenant-scoped quality and human activity endpoints. Parent mounts /api/analytics."""
 from datetime import datetime
 from uuid import UUID
+from typing import Literal
 
 from fastapi import APIRouter, Depends, HTTPException
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -17,12 +18,13 @@ router = APIRouter()
 
 @router.get('')
 async def analytics(project_id: UUID | None = None, start: datetime | None = None, end: datetime | None = None,
+                    section: Literal['all', 'workload', 'quality'] = 'all',
                     db: AsyncSession = Depends(get_db_session), user: User = Depends(get_current_user)):
     try:
         window = AnalyticsRange(start=start, end=end)
     except ValueError:
         raise HTTPException(422, '时间范围无效：请指定时区，且开始必须早于结束')
-    return await annotation_analytics(db, user, project_id, window)
+    return await annotation_analytics(db, user, project_id, window, section)
 
 
 @router.post('/activity', response_model=ActivityReceipt)

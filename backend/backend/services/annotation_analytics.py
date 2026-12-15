@@ -1,8 +1,8 @@
 """Workflow quality and observed human effort, never inferred annotation accuracy."""
 from collections import Counter, defaultdict
-from bisect import bisect_right
+from bisect import bisect_left, bisect_right
+from uuid import UUID
 from datetime import datetime, timedelta, timezone
-from types import SimpleNamespace
 
 from fastapi import HTTPException
 from sqlalchemy import and_, case, literal, or_, select, cast, String, func, true
@@ -24,7 +24,6 @@ async def scoped_project(db, project_id, tenant_id):
 
 
 async def record_activity(db, user, data):
-    await scoped_project(db, data.project_id, user.tenant_id)
     asset = await db.scalar(select(Asset).where(Asset.id == data.asset_id, Asset.project_id == data.project_id))
     if asset is None:
         raise HTTPException(404, '项目图片不存在')
@@ -91,11 +90,18 @@ def count_rework(updates, rejects):
         earliest[(event.asset_id,_prev(event))]<=event.created_at for event in updates)
 
 
+def _event_source():
+    # Older description imports record a manual approval with this fixed comment.
+    source = AnnotationEvent.detail['source'].as_string()
+    return case((and_(AnnotationEvent.action == 'approve', source == 'manual',
+        AnnotationEvent.detail['comment'].as_string() == '管理员导入已审核的描述标注'), 'import_description'), else_=source)
+
+
 def _norm_id(value) -> str:
     return str(value).replace('-', '').lower() if value is not None else ''
 
 
-async def annotation_analytics(db, user, project_id, window):
+async def annotation_analytics(db, user, project_id, window, section="all"):
     if project_id:
         await scoped_project(db, project_id, user.tenant_id)
     scope = [Project.tenant_id == user.tenant_id]
@@ -105,14 +111,35 @@ async def annotation_analytics(db, user, project_id, window):
     def dated(column):
         return ([column >= window.start] if window.start else []) + ([column < window.end] if window.end else [])
 
+    result = dict(definitions=dict(
+        quality='按所选日期内创建的最新标注统计当前状态。通过率为通过数除以已审核数，不能代替独立测试集评测。',
+        workload='按发生时间统计操作次数。张数按图片去重，同一张图由多人操作时，项目总数只计一张。模型、导入和批处理单列，复用不计工作量。',
+        timing='每人跨标签页去重。两种模式可能重叠，总时长取并集。某段时间内同图只有一种操作时按实际操作归类。',
+        efficiency='以同人、同项目、同图的计时记录匹配操作，提交允许 2 秒延迟。效率为匹配次数除以该模式活跃小时数。缺失时长不推算。'))
+    if section != 'workload':
+        result['quality'] = await _quality(db, scope, project_id, window, dated)
+    if section != 'quality':
+        result.update(await _workload(db, user, scope, project_id, window, dated))
+    return result
+
+
+AUTOMATIC = ('auto', 'ai', 'model')
+IMPORTS = ('import_json', 'import_yolo', 'import_description')
+BATCH = ('yolo_class_mapping', 'bulk_label_delete', 'workflow_caption_backfill', 'label_merge')
+
+
+async def _quality(db, scope, project_id, window, dated):
     is_pg = db.get_bind().dialect.name == 'postgresql'
     ann_conditions = [*scope, *( [Annotation.project_id == project_id] if project_id else [] )]
     latest_conditions = [*ann_conditions, (Annotation.is_latest == true()), *dated(Annotation.created_at)]
 
-    # 1 & 2. Single SQL CTE + UNION ALL for status/source/negative counts AND box categories
+    # Read the latest annotations once for both quality counters and category totals.
     status_expr = func.coalesce(Annotation.review_status, 'pending')
     source_expr = case(
-        (Annotation.annotation_source.in_(('manual', 'model', 'reuse')), Annotation.annotation_source),
+        (Annotation.annotation_source.in_(AUTOMATIC), 'model'),
+        (Annotation.annotation_source.in_(IMPORTS), 'imported'),
+        (Annotation.annotation_source.in_(BATCH), 'batch'),
+        (Annotation.annotation_source.in_(('manual', 'reuse')), Annotation.annotation_source),
         else_='unknown',
     )
     if is_pg:
@@ -205,11 +232,11 @@ async def annotation_analytics(db, user, project_id, window):
             raw_cats.append(dict(label=k1, boxes=int(v1 or 0), assets=int(v2 or 0)))
     category_list = sorted(raw_cats, key=lambda item: item['label'])
 
-    # 3. SQL Hash/Merge LEFT JOIN for review_origins (O(N+M), no correlated N^2 scan, no func.replace on PG)
+    # The most recent explicit decision takes precedence over legacy review comments.
     review_origins = Counter()
     reviewed = status['approved'] + status['rejected']
     if reviewed > 0:
-        ev_src_col = AnnotationEvent.detail['source'].as_string()
+        ev_src_col = _event_source()
         ev_ann_col = AnnotationEvent.detail['annotation_id'].as_string()
         ev_key_expr = ev_ann_col if is_pg else func.replace(ev_ann_col, '-', '')
         ann_key_expr = cast(Annotation.id, String) if is_pg else func.replace(cast(Annotation.id, String), '-', '')
@@ -228,7 +255,8 @@ async def annotation_analytics(db, user, project_id, window):
                 *( [AnnotationEvent.project_id == project_id] if project_id else [] ),
                 AnnotationEvent.action.in_(('approve', 'reject')),
                 ev_ann_col.is_not(None),
-                ev_src_col.in_(('manual', 'ai', 'model')),
+                ev_src_col.in_(('manual', *AUTOMATIC, *IMPORTS)),
+                *([AnnotationEvent.created_at >= window.start] if window.start else []),
             )
             .subquery('ranked_rev_ev')
         )
@@ -246,7 +274,8 @@ async def annotation_analytics(db, user, project_id, window):
         )
         origin_expr = case(
             (latest_rev_ev.c.src == 'manual', 'human'),
-            (latest_rev_ev.c.src.in_(('ai', 'model')), 'automatic'),
+            (latest_rev_ev.c.src.in_(AUTOMATIC), 'automatic'),
+            (latest_rev_ev.c.src.in_(IMPORTS), 'imported'),
             (Annotation.reviewer_id.is_not(None), 'human'),
             (auto_comment_cond, 'automatic'),
             else_='unknown',
@@ -265,7 +294,7 @@ async def annotation_analytics(db, user, project_id, window):
         for orig, cnt in origin_rows:
             review_origins[orig] += cnt
 
-    quality = dict(
+    return dict(
         total=total_annotations,
         approved=status['approved'],
         rejected=status['rejected'],
@@ -273,186 +302,160 @@ async def annotation_analytics(db, user, project_id, window):
         negative_samples=negative,
         sources={
             **{key: sources[key] for key in ('manual', 'model', 'unknown')},
-            **({'reuse': sources['reuse']} if sources['reuse'] else {}),
+            **{k: sources[k] for k in ('reuse','imported','batch') if sources[k]},
         },
-        review_origins={key: review_origins[key] for key in ('human', 'automatic', 'unknown')},
+        review_origins={key: review_origins[key] for key in ('human', 'automatic', 'unknown', 'imported') if key!='imported' or review_origins[key]},
         process_pass_rate=status['approved'] / reviewed if reviewed else None,
         categories=category_list,
     )
 
-    # 4. Scalar projection for AnnotationEvent (never load full detail JSONB TOAST)
-    event_source = AnnotationEvent.detail['source'].as_string()
-    event_ann_str = AnnotationEvent.detail['annotation_id'].as_string()
-    event_prev_ver = AnnotationEvent.detail['previous_version'].as_integer()
-    tracked_actions = ('create', 'update', 'approve', 'reject', 'match_judgment', 'match_review')
-    event_base_where = [
-        *scope,
-        *( [AnnotationEvent.project_id == project_id] if project_id else [] ),
-        *dated(AnnotationEvent.created_at),
-    ]
-    event_rows = (await db.execute(
-        select(
-            AnnotationEvent.id,
-            AnnotationEvent.asset_id,
-            AnnotationEvent.user_id,
-            AnnotationEvent.action,
-            AnnotationEvent.created_at,
-            event_source,
-            event_ann_str,
-            event_prev_ver,
-        )
-        .join(Project, Project.id == AnnotationEvent.project_id)
-        .where(
-            *event_base_where,
-            AnnotationEvent.action.in_(tracked_actions),
-            or_(event_source.is_(None), event_source != 'reuse'),
-        )
-        .order_by(AnnotationEvent.created_at, AnnotationEvent.id)
-    )).all()
 
-    by_id = {}
-    if event_rows and any(row[6] and row[5] not in ('manual', 'ai', 'model') for row in event_rows):
-        if is_pg:
-            missing_ids = (
-                select(event_ann_str)
-                .join(Project, Project.id == AnnotationEvent.project_id)
-                .where(
-                    *event_base_where,
-                    AnnotationEvent.action.in_(tracked_actions),
-                    event_ann_str.is_not(None),
-                    or_(event_source.is_(None), event_source.not_in(('manual', 'ai', 'model', 'reuse'))),
-                )
-                .correlate(None)
-            )
-            ann_filter = cast(Annotation.id, String).in_(missing_ids)
-        else:
-            missing_ids = (
-                select(func.replace(event_ann_str, '-', ''))
-                .join(Project, Project.id == AnnotationEvent.project_id)
-                .where(
-                    *event_base_where,
-                    AnnotationEvent.action.in_(tracked_actions),
-                    event_ann_str.is_not(None),
-                    or_(event_source.is_(None), event_source.not_in(('manual', 'ai', 'model', 'reuse'))),
-                )
-                .correlate(None)
-            )
-            ann_filter = func.replace(cast(Annotation.id, String), '-', '').in_(missing_ids)
-        event_annotations = (await db.execute(
-            select(Annotation.id, Annotation.annotation_source, Annotation.reviewer_id, Annotation.review_comment)
-            .join(Project, Annotation.project_id == Project.id)
-            .where(*ann_conditions, ann_filter)
-        )).all()
-        by_id = {_norm_id(a.id): a for a in event_annotations}
-
+async def _workload(db, user, scope, project_id, window, dated):
+    event = AnnotationEvent
+    source = _event_source()
+    actions = ('create', 'update', 'approve', 'reject', 'match_judgment', 'match_review')
+    base = [*scope, *([event.project_id == project_id] if project_id else [])]
+    # Aggregate bulk jobs before transferring rows. Only legacy events need an annotation lookup.
+    events = select(
+        event.asset_id, event.user_id, event.action, event.created_at,
+        source.label('source'),
+        case((source.is_(None), event.detail['annotation_id'].as_string())).label('legacy_id'),
+        case((event.action == 'update', event.detail['previous_version'].as_integer())).label('previous_version'),
+    ).join(Project, Project.id == event.project_id).where(
+        *base, *dated(event.created_at), event.action.in_(actions)).cte('events')
+    e = events.c
+    individual = or_(e.source.is_(None), e.source == 'manual')
+    totals = select(e.action, e.source, func.count()).where(~individual).group_by(e.action, e.source)
     workload = dict(human_annotation_events=0, automatic_annotation_events=0, human_review_events=0,
-                    automatic_review_events=0, rework_events=0, unknown_events=0)
-    human_events = []
-    for ev_id, asset_id, ev_user_id, action, created_at, src, ann_id_str, prev_ver in event_rows:
-        annotation = by_id.get(_norm_id(ann_id_str)) if ann_id_str else None
-        activity = 'annotation' if action in ('create', 'update', 'match_judgment') else 'review'
-        automatic = src in ('ai', 'model')
-        if annotation is not None and src not in ('manual', 'ai', 'model'):
-            automatic |= (annotation.annotation_source == 'model' if activity == 'annotation' else automatic_review(annotation))
-        if automatic:
+                    automatic_review_events=0, rework_events=0, unknown_events=0, import_events=0, batch_events=0)
+
+    def mode(action):
+        return 'annotation' if action in ('create', 'update', 'match_judgment') else 'review'
+
+    for action, src, count in (await db.execute(totals)).all():
+        if src == 'reuse':
+            continue
+        if src in AUTOMATIC:
+            workload[f'automatic_{mode(action)}_events'] += count
+        elif src in IMPORTS:
+            workload['import_events'] += count
+        elif src in BATCH:
+            workload['batch_events'] += count
+        else:
+            workload['unknown_events'] += count
+
+    rows = (await db.execute(select(events).where(individual))).all()
+    legacy_ids: set[UUID] = set()
+    for row in rows:
+        if row.legacy_id:
+            try:
+                legacy_ids.add(UUID(row.legacy_id))
+            except (ValueError, TypeError, AttributeError):
+                continue
+    by_id = {}
+    ids = list(legacy_ids)
+    for offset in range(0, len(ids), 2000):
+        query = select(Annotation.id, Annotation.annotation_source, Annotation.reviewer_id, Annotation.review_comment
+            ).join(Project, Annotation.project_id == Project.id).where(*scope, Annotation.id.in_(ids[offset:offset+2000]))
+        by_id.update((_norm_id(a.id), a) for a in (await db.execute(query)).all())
+
+    human = defaultdict(list)
+    images = defaultdict(set)
+    updates = []
+    for row in rows:
+        activity = mode(row.action)
+        annotation = by_id.get(_norm_id(row.legacy_id)) if row.legacy_id else None
+        if annotation and (annotation.annotation_source in AUTOMATIC if activity == 'annotation' else automatic_review(annotation)):
             workload[f'automatic_{activity}_events'] += 1
-        elif ev_user_id and ev_user_id > 0:
+        elif annotation and activity == 'annotation' and annotation.annotation_source in IMPORTS + BATCH + ('reuse',):
+            if annotation.annotation_source != 'reuse':
+                workload['import_events' if annotation.annotation_source in IMPORTS else 'batch_events'] += 1
+        elif row.user_id and row.user_id > 0:
+            human[row.user_id, activity].append(row)
             workload[f'human_{activity}_events'] += 1
-            human_events.append((SimpleNamespace(
-                id=ev_id, asset_id=asset_id, user_id=ev_user_id, action=action,
-                created_at=created_at, previous_version=prev_ver,
-            ), activity))
+            if row.asset_id is not None:
+                images[activity].add(row.asset_id)
+                if row.action == 'update' and row.previous_version:
+                    updates.append(row)
         else:
             workload['unknown_events'] += 1
     for activity in ('annotation', 'review'):
-        workload[f'human_{activity}_images'] = len({e.asset_id for e, kind in human_events
-            if kind == activity and e.asset_id is not None})
-    update_events = [e for e, activity in human_events if activity == 'annotation' and e.action == 'update']
-    if update_events:
-        update_assets = (
-            select(AnnotationEvent.asset_id)
-            .join(Project, Project.id == AnnotationEvent.project_id)
-            .where(*event_base_where, AnnotationEvent.action == 'update')
-            .correlate(None)
-        )
-        reject_rows = (await db.execute(
-            select(
-                AnnotationEvent.asset_id,
-                AnnotationEvent.created_at,
-                AnnotationEvent.detail['version'].as_integer(),
-            )
-            .join(Project, Project.id == AnnotationEvent.project_id)
-            .where(
-                *scope,
-                *( [AnnotationEvent.project_id == project_id] if project_id else [] ),
-                AnnotationEvent.action == 'reject',
-                AnnotationEvent.asset_id.in_(update_assets),
-            )
-        )).all()
-        rejects = [SimpleNamespace(asset_id=r[0], created_at=r[1], version=r[2]) for r in reject_rows]
-        workload['rework_events'] = count_rework(update_events, rejects)
+        workload[f'human_{activity}_images'] = len(images[activity])
+    if updates:
+        # A rejection can precede the selected window.
+        rejects = (await db.execute(select(event.asset_id, event.created_at,
+            event.detail['version'].as_integer().label('version')).join(Project, Project.id == event.project_id)
+            .where(*base, event.action == 'reject'))).all()
+        workload['rework_events'] = count_rework(updates, rejects)
 
-    # 5. Stream scalar columns for WorkActivityInterval
-    interval_scope = []
+    intervals = [*scope, *([WorkActivityInterval.project_id == project_id] if project_id else [])]
     if window.start:
-        interval_scope.append(WorkActivityInterval.ended_at > window.start)
+        intervals.append(WorkActivityInterval.ended_at > window.start)
     if window.end:
-        interval_scope.append(WorkActivityInterval.started_at < window.end)
-    interval_where = [
-        *scope,
-        *( [WorkActivityInterval.project_id == project_id] if project_id else [] ),
-        *interval_scope,
-    ]
-    interval_cols_query = (
-        select(
-            WorkActivityInterval.user_id,
-            WorkActivityInterval.activity,
-            WorkActivityInterval.started_at,
-            WorkActivityInterval.ended_at,
-        )
-        .join(Project, Project.id == WorkActivityInterval.project_id)
-        .where(*interval_where)
-        .execution_options(yield_per=2000)
-    )
+        intervals.append(WorkActivityInterval.started_at < window.end)
+    query = select(WorkActivityInterval.user_id, WorkActivityInterval.asset_id, WorkActivityInterval.activity,
+        WorkActivityInterval.started_at, WorkActivityInterval.ended_at
+    ).join(Project, Project.id == WorkActivityInterval.project_id).where(*intervals)
+    times = defaultdict(list)
+    for (uid, activity), operations in human.items():
+        for op in operations:
+            if op.asset_id and op.action in ('create','update','approve','reject'):
+                times[uid, op.asset_id, activity].append(op.created_at)
+    for values in times.values():
+        values.sort()
+
+    per_image = defaultdict(list)
     grouped = defaultdict(list)
-    has_intervals = False
-    async for uid, act, started_at, ended_at in await db.stream(interval_cols_query):
-        has_intervals = True
-        start = max(started_at, window.start) if window.start else started_at
-        end = min(ended_at, window.end) if window.end else ended_at
-        grouped[(uid, act)].append((start, end))
-    grouped = {key: union_intervals(values) for key, values in grouped.items()}
-    user_ids = {key[0] for key in grouped} | {e.user_id for e, _ in human_events}
-    names = (
-        dict((await db.execute(select(User.id, User.username).where(
-            User.tenant_id == user.tenant_id, User.id.in_(sorted(user_ids))))).all())
-        if user_ids else {}
-    )
-    rows = []
-    for user_id in sorted(user_ids):
-        annotation_intervals, review_intervals = grouped.get((user_id, 'annotation'), []), grouped.get((user_id, 'review'), [])
-        row = dict(user_id=user_id, username=names.get(user_id, f'用户{user_id}'),
-            active_seconds=seconds(union_intervals(annotation_intervals+review_intervals)) if annotation_intervals or review_intervals else None)
-        for activity, activity_intervals in [('annotation', annotation_intervals), ('review', review_intervals)]:
-            duration = seconds(activity_intervals)
-            count = sum(e.user_id == user_id and kind == activity for e, kind in human_events)
-            images = len({e.asset_id for e, kind in human_events
-                if e.user_id == user_id and kind == activity and e.asset_id is not None})
-            timed = sum(e.user_id == user_id and kind == activity and during(e.created_at, activity_intervals) for e, kind in human_events)
-            row.update({f'{activity}_seconds': duration if activity_intervals else None, f'{activity}_events': count,
-                f'{activity}_images': images,
-                f'timed_{activity}_events': timed, f'{activity}_per_hour': timed*3600/duration if duration else None})
-        rows.append(row)
-    efficiency = dict(timing_status='collected' if has_intervals else 'not_collected', users=rows,
-                      active_seconds=sum(r['active_seconds'] or 0 for r in rows) if has_intervals else None)
+    # The UI flushes its heartbeat before the server commits the action. Never add this delay to active time.
+    grace = timedelta(seconds=2)
+    def has_action(uid, asset_id, activity, start, end):
+        values = times.get((uid, asset_id, activity), ())
+        pos = bisect_left(values, start)
+        return pos < len(values) and values[pos] <= end + grace
+
+    for uid, asset_id, activity, started, ended in (await db.execute(query)).all():
+        start = max(started, window.start) if window.start else started
+        end = min(ended, window.end) if window.end else ended
+        other = 'review' if activity == 'annotation' else 'annotation'
+        if has_action(uid, asset_id, other, start, end) and not has_action(uid, asset_id, activity, start, end):
+            activity = other
+        grouped[uid, activity].append((start, end))
+        per_image[uid, asset_id, activity].append((start, end))
+    per_image = {key: union_intervals(values) for key, values in per_image.items()}
+
+    def timed(op, activity):
+        periods = per_image.get((op.user_id, op.asset_id, activity), ())
+        if op.action in ('match_judgment', 'match_review'):
+            return during(op.created_at, periods)
+        pos = bisect_right(periods, op.created_at, key=lambda interval: interval[0]) - 1
+        return pos >= 0 and op.created_at <= periods[pos][1] + grace
+
+    user_ids = {uid for uid, _ in grouped} | {uid for uid, _ in human}
+    names = dict((await db.execute(select(User.id, User.username).where(
+        User.tenant_id == user.tenant_id, User.id.in_(sorted(user_ids))))).all()) if user_ids else {}
+    users = []
+    for uid in sorted(user_ids):
+        all_intervals = grouped[uid, 'annotation'] + grouped[uid, 'review']
+        reviews = human[uid, 'review']
+        row = dict(user_id=uid, username=names.get(uid, f'用户{uid}'),
+            approved_events=sum(op.action == 'approve' for op in reviews),
+            rejected_events=sum(op.action == 'reject' for op in reviews),
+            active_seconds=seconds(union_intervals(all_intervals)) if all_intervals else None)
+        for activity in ('annotation', 'review'):
+            operations = human[uid, activity]
+            duration = seconds(union_intervals(grouped[uid, activity]))
+            matched = sum(timed(op, activity) for op in operations)
+            row.update({f'{activity}_seconds': duration or None, f'{activity}_events': len(operations),
+                f'{activity}_images': len({op.asset_id for op in operations if op.asset_id is not None}),
+                f'timed_{activity}_events': matched,
+                f'{activity}_per_hour': matched*3600/duration if duration and matched else None})
+        users.append(row)
+    active_seconds = sum(r['active_seconds'] or 0 for r in users)
+    efficiency = dict(timing_status='collected' if active_seconds else 'not_collected', users=users,
+                      active_seconds=active_seconds or None)
     for activity in ('annotation', 'review'):
-        durations = [r[f'{activity}_seconds'] for r in rows if r[f'{activity}_seconds'] is not None]
-        duration = sum(durations)
-        count = sum(r[f'timed_{activity}_events'] for r in rows)
-        efficiency.update({f'{activity}_seconds': duration if durations else None, f'timed_{activity}_events': count,
-                           f'{activity}_per_hour': count*3600/duration if duration else None})
-    return dict(quality=quality, workload=workload, efficiency=efficiency, definitions=dict(
-        quality='最新版本按创建时间入选，展示当前流程状态；流程通过率=通过/(通过+拒绝)，不等于独立测试集准确率。不是历史时点快照。',
-        workload='事件按发生时间计数（次），包含人工匹配判定/审核；人工图片张数按窗口内发生人工事件的图片去重，每用户分标注/审核去重，总量跨用户去重，不能按用户相加；无图片ID的事件不计张数。自动生成/自动审核单列；复用操作不计人工或自动工作量；返工为驳回版本后的人工修改事件。',
-        timing='UTC半开区间[start,end)；每用户跨标签页、跨模式取时间并集，总时长为人秒；分模式并集不能相加。',
-        efficiency='每小时工作量仅使用落在同用户同模式活跃区间的人工事件；未计时操作不进入分子。旧数据时长未采集，不按created_at差值估算。'))
+        duration = sum(r[f'{activity}_seconds'] or 0 for r in users)
+        count = sum(r[f'timed_{activity}_events'] for r in users)
+        efficiency.update({f'{activity}_seconds': duration or None, f'timed_{activity}_events': count,
+                           f'{activity}_per_hour': count*3600/duration if duration and count else None})
+    return dict(workload=workload, efficiency=efficiency)

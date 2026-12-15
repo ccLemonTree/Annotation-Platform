@@ -15,6 +15,9 @@ function startActivityTracking(context: TrackingContext, status: (value: string)
   let sequence = 0, cursor: number | null = null, lastInput = 0, sending = false;
   const pending: ActivityHeartbeat[] = [];
   const eligible = () => document.visibilityState === 'visible' && document.hasFocus();
+  // A quick reviewer may look at the image and press R without moving the pointer first.
+  let stopped = false;
+  let readyAt = eligible() ? Date.now() : null;
   const drain = async () => {
     if (sending) return;
     sending = true;
@@ -26,7 +29,10 @@ function startActivityTracking(context: TrackingContext, status: (value: string)
         await postActivity(pending[0]); pending.shift();
         status('活跃计时已保存；空闲60秒暂停');
       }
-    } catch { status('计时保存失败，正在重试；请保持页面打开'); }
+    } catch {
+      status('计时保存失败，正在重试；请保持页面打开');
+      if (stopped && pending.length) window.setTimeout(drain, 15000);
+    }
     finally { sending = false; }
   };
   const flush = () => {
@@ -46,10 +52,14 @@ function startActivityTracking(context: TrackingContext, status: (value: string)
     if (!event.isTrusted || !eligible()) return;
     const now = Date.now();
     if (cursor !== null && now >= lastInput+60000) flush();
-    if (cursor === null) { cursor = now; status('正在采集活跃时间'); }
+    if (cursor === null) {
+      cursor = readyAt !== null && now-readyAt <= 30000 ? readyAt : now;
+      readyAt = null;
+      status('正在自动计时');
+    }
     lastInput = now;
   };
-  const pause = () => { flush(); cursor = null; status('计时已暂停；返回后操作恢复'); };
+  const pause = () => { flush(); cursor = null; readyAt = null; status('计时已暂停；返回后操作恢复'); };
   const visibility = () => { if (!eligible()) pause(); };
   const events = ['pointerdown', 'pointermove', 'keydown', 'wheel'];
   // Capture before canvas shortcuts stop event propagation.
@@ -60,6 +70,7 @@ function startActivityTracking(context: TrackingContext, status: (value: string)
   const timer = window.setInterval(() => { if (eligible()) flush(); else pause(); }, 15000);
   status('等待工作台操作后计时；空闲60秒暂停');
   return () => {
+    stopped = true;
     window.clearInterval(timer);
     events.forEach(name => window.removeEventListener(name, input, true));
     window.removeEventListener('blur', pause);
@@ -72,7 +83,8 @@ function startActivityTracking(context: TrackingContext, status: (value: string)
 export default function WorkActivityTracker({ projectId, assetId, enabled, initialActivity = 'annotation' }: {
   projectId: string; assetId: string; enabled: boolean; initialActivity?: WorkActivity;
 }) {
-  const [activity, setActivity] = useState<WorkActivity>(initialActivity);
+  const [mode, setMode] = useState<WorkActivity | 'auto'>('auto');
+  const activity = mode === 'auto' ? initialActivity : mode;
   const [status, setStatus] = useState('等待工作台操作后计时');
   useEffect(() => {
     if (!enabled) return;
@@ -81,9 +93,9 @@ export default function WorkActivityTracker({ projectId, assetId, enabled, initi
     return () => { mounted = false; stop(); };
   }, [projectId, assetId, enabled, activity]);
   return <Space wrap style={{ marginBottom: 12 }}>
-    <Segmented aria-label="工作计时模式" value={activity} disabled={!enabled}
-      options={[{ label: '标注计时', value: 'annotation' }, { label: '审核计时', value: 'review' }]}
-      onChange={value => setActivity(value as WorkActivity)} />
+    <Segmented aria-label="工作计时模式" value={mode} disabled={!enabled}
+      options={[{ label: initialActivity === 'review' ? '自动 · 审核' : '自动 · 标注', value: 'auto' }, { label: '标注计时', value: 'annotation' }, { label: '审核计时', value: 'review' }]}
+      onChange={value => setMode(value as WorkActivity | 'auto')} />
     <Typography.Text type="secondary" role="status">{enabled ? status : '计时暂停（历史只读或工作台未就绪）'}</Typography.Text>
   </Space>;
 }

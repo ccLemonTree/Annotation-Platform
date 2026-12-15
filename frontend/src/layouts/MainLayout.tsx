@@ -64,11 +64,11 @@ export default function MainLayout() {
   if (!permitted) return <Navigate to="/annotations" replace />;
   const navigationGroups = [
     { label: '项目与数据', paths: ['/projects'] },
-    { label: '标注与质量', paths: admin?[]:['/annotations'] },
+    { label: '标注与质量', paths: admin?['/analytics']:['/annotations'] },
     { label: '模型管理与评估', paths: ['/models', '/model-preview', '/model-repository', '/model-deployments'] },
     { label: '算力与运维', paths: ['/gpu-resources', '/gpu-servers', '/gpu-terminal', '/storage-maintenance'] },
   ];
-  const visible = sections.filter(item => admin ? !['/training','/validation','/smarteye','/annotations','/automation','/review-queue','/image-semantics/history','/analytics'].includes(item.key) : item.key === '/annotations');
+  const visible = sections.filter(item => admin ? !['/training','/validation','/smarteye','/annotations','/automation','/review-queue','/image-semantics/history'].includes(item.key) : item.key === '/annotations');
   const shortcuts=admin?[
     {value:'/projects',label:'检测切图 / 批量描述 / 建立向量索引（选择项目）'},
     {value:'/projects',label:'导出数据 / 冻结训练集 / 模型训练（选择项目）'},

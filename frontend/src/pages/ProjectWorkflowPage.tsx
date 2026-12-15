@@ -56,7 +56,7 @@ export default function ProjectWorkflowPage({stage}:{stage:'deliver'|'test'|'cap
       <FrozenDatasetList key={`snapshots-${project.id}`} projectId={project.id} revision={snapshotRevision} onDeleted={snapshotsChanged}
         downloads={downloads} onDownloadHandled={id=>setDownloads(ids=>ids.filter(jobId=>jobId!==id))}/>
       <TrainingPage key={project.id} embeddedProject={project}/>
-      <Card title="检查数据与模型"><Space wrap><Link to={`/analytics?project_id=${project.id}`}>项目质量与效率</Link>
+      <Card title="检查数据与模型"><Space wrap>
         {['detection','caption','vector'].includes(project.task_type)&&<Link to={`/projects/${project.id}/test?view=validation`}>模型测试与评估</Link>}
         <Link to={`/annotations?project_id=${project.id}${params.size?'&'+params:''}`}>返回审核</Link></Space></Card>
     </Space>}</Suspense>

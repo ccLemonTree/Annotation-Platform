@@ -81,6 +81,7 @@ class Annotation(Base):
         Index('idx_annotation_reviewer', 'reviewer_id'),
         Index('idx_annotation_status', 'review_status'),
         Index('idx_annotation_created', 'created_at'),
+        Index('ix_annotations_latest_created', 'created_at', postgresql_where=text('is_latest = true')).ddl_if(dialect='postgresql'),
         Index('ix_annotations_project_latest', 'project_id', text('created_at DESC'), text('version DESC'), 'id',
               postgresql_where=text('is_latest = true'), sqlite_where=text('is_latest = 1')),
         Index('ix_annotations_project_review', 'project_id', 'review_status', text('created_at DESC'), text('version DESC'), 'id',

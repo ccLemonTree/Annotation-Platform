@@ -277,7 +277,6 @@ export default function AnnotationsPage() {
               <Button loading={loading} onClick={() => setReload(n=>n+1)}>刷新结果</Button>
             </>}
           </Space>
-          {admin&&<Link to={`/analytics?project_id=${project.id}`}>质量与效率</Link>}
         </div>
       </>}
       {reviewing && status==='pending' && <ReviewProgress key={projectId} projectId={projectId}/>}

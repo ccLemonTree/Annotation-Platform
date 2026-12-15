@@ -402,3 +402,53 @@ async def test_tenant_summary_over_asyncpg_argument_limit_remains_complete(
     assert result['efficiency']['active_seconds'] is None
     assert result['efficiency']['users'][0]['annotation_events']==count
     assert max(parameter_counts)<=32767
+
+
+@pytest.mark.asyncio
+async def test_workflow_sources_and_split_analytics(analytics_client,auth_headers,test_db,test_asset):
+    asset=test_asset
+    test_db.add(Annotation(asset_id=asset.id,version=1,is_latest=True,annotation_source='auto',
+        annotation_data={'boxes':[]},review_status='pending'))
+    for source,action in [('auto','update'),('import_yolo','create'),('import_yolo','approve'),
+                          ('yolo_class_mapping','update'),('manual','approve'),('manual','reject')]:
+        test_db.add(AnnotationEvent(project_id=asset.project_id,asset_id=asset.id,user_id=1,action=action,
+                                   detail={'source':source}))
+    test_db.add(AnnotationEvent(project_id=asset.project_id,asset_id=asset.id,user_id=1,action='approve',
+        detail={'source':'manual','comment':'管理员导入已审核的描述标注'}))
+    await test_db.commit()
+
+    def part(section):
+        res=analytics_client.get('/api/analytics',headers=auth_headers,params={'section':section})
+        assert res.status_code==200,res.text
+        return res.json()
+    work=part('workload')
+    assert 'quality' not in work
+    w=work['workload']
+    assert w['automatic_annotation_events']==1 and w['human_annotation_events']==0
+    assert w['human_review_events']==2 and w['human_review_images']==1
+    assert w['import_events']==3 and w['batch_events']==1
+    assert work['efficiency']['users'][0]['approved_events']==1
+    quality=part('quality')
+    assert 'workload' not in quality and quality['quality']['sources']['model']==1
+    assert analytics_client.get('/api/analytics',headers=auth_headers,params={'section':'bad'}).status_code==422
+
+
+@pytest.mark.asyncio
+async def test_timing_is_scoped_to_asset_and_accounts_for_submission_delay(analytics_client,auth_headers,test_db,test_asset):
+    from models.work_session import WorkActivityInterval
+    at=datetime(2026,12,1,10)
+    other=Asset(project_id=test_asset.project_id,original_name='second.jpg',blob_path='second.jpg',
+                content_hash='second',file_size=1,source_type='upload')
+    test_db.add(other)
+    await test_db.flush()
+    for asset,offset in [(test_asset,10.2),(other,8),(test_asset,14)]:
+        test_db.add(AnnotationEvent(project_id=asset.project_id,asset_id=asset.id,user_id=1,action='approve',
+            created_at=at+timedelta(seconds=offset),detail={'source':'manual'}))
+    test_db.add(WorkActivityInterval(project_id=test_asset.project_id,asset_id=test_asset.id,
+        user_id=1,session_id=uuid4(),sequence=1,activity='annotation',started_at=at,ended_at=at+timedelta(seconds=10)))
+    await test_db.commit()
+    report=summary(analytics_client,auth_headers,test_asset.project_id)
+    row=report['efficiency']['users'][0]
+    assert row['timed_review_events']==1 and row['review_events']==3
+    assert row['review_seconds']==row['active_seconds']==10
+    assert row['annotation_seconds'] is None and row['review_per_hour']==360

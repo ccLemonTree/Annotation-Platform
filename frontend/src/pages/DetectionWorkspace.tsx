@@ -522,7 +522,7 @@ export default function DetectionWorkspace({initial,cropLabels,imageView,setImag
     extra={asset&&<Space wrap><Link to={fromAutomationReview?`/review-queue?project_id=${asset.project_id}`:(fromReview || fromAnnotation) ? `/annotations?${returnParams.toString()}` : isAdmin ? `/projects/${asset.project_id}/images${workJobId?`?work_job_id=${workJobId}`:''}` : `/annotations?project_id=${asset.project_id}`}>{fromAutomationReview?'返回管理员待审队列':`返回 ${project?.project_name || '当前项目'} ${fromAnnotation ? '人工标注' : fromReview || !isAdmin ? '标注与审核' : '项目图片'}`}</Link><AnnotationFullscreenButton/></Space>}>
     {asset && <WorkActivityTracker key={asset.id} projectId={asset.project_id} assetId={asset.id}
       enabled={!!image && !error && !readonly && !busy && !jumping && !removalOpen && !!labels.length}
-      initialActivity={fromReview ? 'review' : 'annotation'} />}
+      initialActivity={!dirty && (fromReview || reviewStatus==='pending' || session.token) ? 'review' : 'annotation'} />}
     <div className="workspace-alerts">
     {(!labels.length || pendingCategories) && project && <Alert type="warning" showIcon title={pendingCategories?(labels.length?'请在框列表中为导入的框设置类别。':isAdmin?'请先添加类别，再为导入的框设置类别。':'请联系管理员添加类别，再为导入的框设置类别。'):isAdmin?'添加标注类别后即可画框。':'此项目尚未配置标注类别，请联系管理员设置。'}
       action={isAdmin&&<Button size="small" disabled={readonly||busy||drawing||dirty} onClick={()=>void openLabels()}>设置类别</Button>}

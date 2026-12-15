@@ -11,13 +11,14 @@ function harness() {
   const source = ts.transpileModule(fs.readFileSync(file, 'utf8'), {
     compilerOptions: { module: ts.ModuleKind.CommonJS, jsx: ts.JsxEmit.ReactJSX, target: ts.ScriptTarget.ES2022 },
   }).outputText + '\nexports.startActivityTracking = startActivityTracking;';
-  let now = 1000000, callback, fail = false;
+  let now = 1000000, callback, retry, fail = false;
   const listeners = new Map(), requests = [], options = new Map();
   const document = { visibilityState: 'visible', hasFocus: () => focused };
   let focused = true;
   const window = {
     addEventListener(name, handler, config) { listeners.set(name, handler); options.set(name, config); },
     removeEventListener(name) { listeners.delete(name); },
+    setTimeout(fn) { retry = fn; },
     setInterval(fn) { callback = fn; return 1; }, clearInterval() { callback = null; },
   };
   document.addEventListener = window.addEventListener;
@@ -36,7 +37,7 @@ function harness() {
   });
   const status = [];
   const stop = exports.startActivityTracking({ projectId: 'p', assetId: 'a', activity: 'annotation' }, s => status.push(s));
-  return { requests, status, stop,
+  return { requests, status, stop, retry: () => retry?.(),
     capture(name) { return options.get(name)?.capture; },
     event(name) { listeners.get(name)?.({ isTrusted: true }); },
     async tick(ms = 15000) { now += ms; callback?.(); await new Promise(resolve => setImmediate(resolve)); },
@@ -52,7 +53,7 @@ test('no input means no time; interaction starts short activity heartbeats', asy
   assert.equal(h.requests.length, 1);
   const data = h.requests[0];
   assert.equal(data.sequence, 1); assert.equal(data.activity, 'annotation');
-  assert.equal(Date.parse(data.ended_at)-Date.parse(data.started_at), 15000);
+  assert.equal(Date.parse(data.ended_at)-Date.parse(data.started_at), 30000);
   h.stop();
 });
 
@@ -86,4 +87,26 @@ test('failed heartbeat retries the same session and sequence; cleanup flushes re
   await h.advance(3000); h.stop(); await new Promise(resolve => setImmediate(resolve));
   assert.equal(h.requests.at(-1).sequence, 3);
   assert.equal(Date.parse(h.requests.at(-1).ended_at)-Date.parse(h.requests.at(-1).started_at), 3000);
+});
+
+test('fast R includes the foreground viewing time, long untouched sessions do not', async () => {
+  const h = harness();
+  await h.advance(3200);
+  h.event('keydown'); h.stop();
+  assert.equal(h.requests.length, 1);
+  assert.equal(Date.parse(h.requests[0].ended_at)-Date.parse(h.requests[0].started_at), 3200);
+  const idle = harness();
+  await idle.advance(90000);
+  idle.event('keydown'); await idle.advance(500); idle.stop();
+  assert.equal(Date.parse(idle.requests[0].ended_at)-Date.parse(idle.requests[0].started_at), 500);
+});
+
+
+test('a failed last heartbeat can be retried after switching pictures', async () => {
+  const h = harness(); h.fail(true); h.event('pointerdown');
+  await h.advance(2100); h.stop();
+  await new Promise(resolve => setImmediate(resolve));
+  h.fail(false); await h.retry();
+  assert.equal(h.requests.length, 2);
+  assert.deepEqual(h.requests[0], h.requests[1]);
 });

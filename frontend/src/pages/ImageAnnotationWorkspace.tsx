@@ -9,6 +9,7 @@ import { isAxiosError } from 'axios';
 import type { Asset,AssetNeighbors,AssetAttributeFilters,AssetImageKind } from '../api/assets';
 import { getAssetNeighbors,getAssets,getProjectAssetCollections,readAssetImageKind } from '../api/assets';
 import type { Project } from '../api/projects';
+import WorkActivityTracker from '../components/WorkActivityTracker';
 import { useReviewQueue } from '../components/ReviewQueue';
 import { createAnnotation,readAnnotationHistory,historyError,updateAnnotation,annotationReviewStatus, reviewAnnotation,type Annotation } from '../api/annotations';
 import AnnotationImageViewer, {AnnotationCropLabelSelect,AnnotationImageKindSelect} from '../components/AnnotationImageViewer';
@@ -253,6 +254,8 @@ export default function ImageAnnotationWorkspace({asset,project,routeAssetId,cro
   </Space>;
   return <Card className="image-annotation-workspace" title={<Space wrap><span>{project.project_name}</span><Tag>{classification?'图片分类':attributeMode?'图片描述与属性':'图片描述标注'}</Tag></Space>}
     extra={<Space wrap><Button onClick={()=>setShowShortcuts(true)}>快捷键</Button><AnnotationFullscreenButton/>{!classification&&<CurrentImageAnalysis assetId={asset.id} name={asset.original_name} attributesAvailable={!!project.label_schema?.object_attributes} disabled={loading||busy||jumping} onApply={applyAnalysis}/>}</Space>}>
+    <WorkActivityTracker key={asset.id} projectId={project.id} assetId={asset.id} enabled={!loading&&!busy&&!jumping&&!error}
+      initialActivity={!dirty && (fromReview || reviewStatus==='pending' || session.token) ? 'review' : 'annotation'}/>
     <div className="image-annotation-navigation"><Link to={back}>{workJobId&&admin?'返回处理结果':fromAttributes?'返回批量处理':fromAnnotation?'返回人工标注':fromReview?'返回审核列表':project.task_type==='vector'?'返回向量标注':admin?'返回项目图片':'返回标注与审核'}</Link>
       <Space wrap>
         {neighbors?.previous_id&&<Link aria-disabled={busy||jumping} onClick={event=>{if(busy||jumping)event.preventDefault();}} to={`/annotate/${neighbors.previous_id}?${params}`}>上一张</Link>}
