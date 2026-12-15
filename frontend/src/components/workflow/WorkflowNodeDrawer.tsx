@@ -19,7 +19,6 @@ import { isAxiosError } from 'axios';
 import {
   DEFAULT_DETECTION_CONFIDENCE,
   DEFAULT_WORKFLOW_APPROVAL_CONFIDENCE,
-  isModelOffline,
   type ModelService,
 } from '../../api/modelServices';
 import {
@@ -38,6 +37,7 @@ import {
   type WorkflowStep,
 } from '../../api/projectWork';
 import PromptEditor from '../PromptEditor';
+import WorkflowModelSelect from './WorkflowModelSelect';
 import JsonInput from '../JsonInput';
 import {
   DEFAULT_PYTHON_SCRIPT,
@@ -45,7 +45,7 @@ import {
   NODE_MENU_GROUPS,
   SCRIPT_SNIPPETS,
   WORKFLOW_OPERATIONS,
-  createDefaultStep,
+  createDefaultStep, workflowModels,
 } from './workflowGraph';
 
 const builtinTargets: Record<string, string[]> = {
@@ -159,16 +159,7 @@ export default function WorkflowNodeDrawer({
   const isClassification = op === 'classify';
   const requiresPrompt = op === 'filter' || isQuality;
 
-  const modelCandidates = models.filter(
-    m =>
-      m.enabled !== false &&
-      (m.kind === (isDetection ? 'detection' : 'caption') || isKeypoint && m.kind === 'llm') &&
-      (requiresPrompt || isReview || isClassification || isKeypoint
-        ? m.protocol === 'openai_chat'
-        : op === 'attributes'
-          ? ['openai_chat', 'jev_decide'].includes(m.protocol)
-          : m.protocol !== 'jev_decide'),
-  );
+  const modelCandidates = workflowModels(op, models);
   const currentModel = modelCandidates.find(m => m.id === step.model_id);
   const selectedTemplates = step.attribute_templates;
   const categoryMode = selectedTemplates != null;
@@ -326,32 +317,7 @@ export default function WorkflowNodeDrawer({
           <Space orientation="vertical" size="middle" style={{ width: '100%' }}>
             <div>
               <Typography.Text strong>选择推理模型 *</Typography.Text>
-              <Select
-                showSearch
-                aria-label="步骤推理模型"
-                optionFilterProp="label"
-                placeholder="请选择已启用的在线模型"
-                style={{ width: '100%', marginTop: 6 }}
-                disabled={disabled}
-                value={step.model_id || undefined}
-                onChange={id => {
-                  const next = modelCandidates.find(r => r.id === id);
-                  const nextStep = { ...step, model_id: id };
-                  if (next?.protocol !== 'openai_chat' && next?.endpoint !== '/detect/grounding' && !requiresPrompt) {
-                    nextStep.prompt = '';
-                  }
-                  if (next?.protocol === 'jev_decide') {
-                    nextStep.attribute_prompt = '';
-                    nextStep.review_attributes = false;
-                  }
-                  onUpdateStep(nextStep);
-                }}
-                options={modelCandidates.map(row => ({
-                  value: row.id,
-                  label: row.name + (isModelOffline(row) ? ' · 离线' : ''),
-                  disabled: isModelOffline(row),
-                }))}
-              />
+              <WorkflowModelSelect step={step} candidates={modelCandidates} onChange={onUpdateStep} disabled={disabled}/>
             </div>
 
             {isKeypoint && <>

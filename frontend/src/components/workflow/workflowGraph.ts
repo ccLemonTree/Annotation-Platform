@@ -150,6 +150,17 @@ export function nextNodeKey(existing: WorkflowStep[]): string {
   return `node_${keyCounter++}`;
 }
 
+export function workflowModels(operation:WorkflowOperation, models:ModelService[]) {
+  const isDet = operation === 'crop' || operation === 'detect' || operation === 'preannotate';
+  const keypoints = operation === 'preannotate_keypoints';
+  const needOpenai = keypoints || operation === 'filter' || operation === 'quality' || operation === 'ai_review' || operation === 'classify';
+  return models.filter(m =>
+    m.enabled !== false &&
+    (m.kind === (isDet ? 'detection' : 'caption') || keypoints && m.kind === 'llm') &&
+    (needOpenai ? m.protocol === 'openai_chat' : operation === 'attributes' ? ['openai_chat', 'jev_decide'].includes(m.protocol) : m.protocol !== 'jev_decide'),
+  );
+}
+
 export function createDefaultStep(operation: WorkflowOperation, existing: WorkflowStep[], models: ModelService[] = [], classificationLabels?: string[]): WorkflowStep {
   const node_key = nextNodeKey(existing);
   const title = WORKFLOW_OPERATIONS[operation];
@@ -227,13 +238,7 @@ export function createDefaultStep(operation: WorkflowOperation, existing: Workfl
   }
 
   const isDet = operation === 'crop' || operation === 'detect' || operation === 'preannotate';
-  const keypoints = operation === 'preannotate_keypoints';
-  const needOpenai = keypoints || operation === 'filter' || operation === 'quality' || operation === 'ai_review' || operation === 'classify';
-  const candidate = models.find(m =>
-    m.enabled !== false &&
-    (m.kind === (isDet ? 'detection' : 'caption') || keypoints && m.kind === 'llm') &&
-    (needOpenai ? m.protocol === 'openai_chat' : operation === 'attributes' ? ['openai_chat', 'jev_decide'].includes(m.protocol) : m.protocol !== 'jev_decide'),
-  );
+  const candidate = workflowModels(operation,models)[0];
   return {
     node_key,
     title,

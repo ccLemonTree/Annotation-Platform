@@ -1,4 +1,5 @@
 import WorkflowInputFields from './workflow/WorkflowInputFields';
+import WorkflowModelSelect from './workflow/WorkflowModelSelect';
 import { canSupplement, getAssets, readAnnotationFilter, readAssetImageKind } from '../api/assets';
 import { inputDescription, inputQuery, type WorkflowInputFilter } from '../api/projectWork';
 import { useEffect, useMemo, useRef, useState } from 'react';
@@ -34,6 +35,7 @@ import WorkflowDryRunModal from './workflow/WorkflowDryRunModal';
 import {
   MODEL_OPERATIONS,
   createDefaultStep,
+  workflowModels,
   normalizeGraph,
 } from './workflow/workflowGraph';
 import {
@@ -236,25 +238,28 @@ export default function ProjectProcessingWorkflow({
   const requested=readAnnotationFilter(params.get('supplement'));
   const supplement=project.task_type==='detection' && canSupplement(requested);
 
-  const initialGraph = useMemo(() => {
-    const first = createDefaultStep(project.task_type==='classification'?'classify':supplement?'preannotate':'crop', []);
-    return normalizeGraph([first], []);
-  }, [project.task_type,supplement]);
-
   const [workflowName, setWorkflowName] = useState(supplement?'换模型补标':'批量处理');
   const [source, setSource] = useState<string>(selectedSource || (supplement?readAssetImageKind(params.get('image_kind')):'originals'));
   const [inputFilter,setInputFilter] = useState<WorkflowInputFilter>(supplement?{status:requested}:{});
   const [count,setCount] = useState<{key:string;value:number|'error'}>();
   const [followUploads, setFollowUploads] = useState(false);
-  const [steps, setSteps] = useState<WorkflowStep[]>(initialGraph.steps);
-  const [edges, setEdges] = useState<WorkflowEdge[]>(initialGraph.edges);
+  const supplementMode=project.task_type==='detection' && canSupplement(inputFilter.status??'all');
+  // Only the untouched starter follows the filter. Editing or loading a graph pins its steps.
+  const [configuredSteps,setSteps]=useState<WorkflowStep[]>();
+  const [edges,setEdges]=useState<WorkflowEdge[]>([]);
+  const steps=useMemo(()=>configuredSteps??[createDefaultStep(
+    project.task_type==='classification'?'classify':supplementMode?'preannotate':'crop',[],
+  )],[configuredSteps,project.task_type,supplementMode]);
+  const targets=steps.filter(step=>step.operation==='preannotate' &&
+    !edges.some(edge=>edge.target===step.node_key && edge.source!=='__input__'));
+  const supplementStep=supplementMode && targets.length===1 ? targets[0] : undefined;
 
   const [templates, setTemplates] = useState<WorkflowTemplate[]>([]);
   const [templateId, setTemplateId] = useState<string>();
   const [templateAttributes, setTemplateAttributes] = useState<AttributeSchema>();
   const [draftBeforeTemplate, setDraftBeforeTemplate] = useState<{
     name: string;
-    steps: WorkflowStep[];
+    steps?: WorkflowStep[];
     edges: WorkflowEdge[];
     attributes?: AttributeSchema;
     inputFilter:WorkflowInputFilter;
@@ -354,7 +359,7 @@ export default function ProjectProcessingWorkflow({
   useEffect(() => {
     if (history || !models.length || !pendingModelNames.current.size) return;
     setSteps(prev =>
-      prev.map(step => {
+      prev?.map(step => {
         if (step.model_id || !step.node_key) return step;
         const wantedName = pendingModelNames.current.get(step.node_key);
         const found = wantedName ? models.find(m => m.name === wantedName) : undefined;
@@ -537,7 +542,7 @@ export default function ProjectProcessingWorkflow({
     if (!draftBeforeTemplate) {
       setDraftBeforeTemplate({
         name: workflowName,
-        steps: structuredClone(steps),
+        steps: structuredClone(configuredSteps),
         edges: structuredClone(edges),
         attributes: templateAttributes, inputFilter,
       });
@@ -767,19 +772,21 @@ export default function ProjectProcessingWorkflow({
             </div>
           </Space>
 
-          <Space wrap align="start" style={{marginBottom:12}}>
-            <WorkflowInputFields project={project} value={inputFilter} onChange={value=>{setInputFilter(value);setDryRunByNode(undefined);}} disabled={busy}/>
-            {project.task_type==='detection' && canSupplement(inputFilter.status??'all') &&
-              steps.length===1 && steps[0].operation==='crop' && !steps[0].model_id &&
-              <Button disabled={busy} onClick={()=>{
-                setSteps([createDefaultStep('preannotate',[])]);
-                setEdges([]);
-                setDryRunByNode(undefined);
-              }}>改用目标检测预标注</Button>}
-            {source!=='uploads' && <Typography.Text style={{lineHeight:'36px'}} type={matched==='error'||matched===0?'warning':'secondary'}>
-              {matched==='loading'?'正在统计…':matched==='error'?'匹配数读取失败，请检查筛选或刷新':`匹配 ${matched.toLocaleString('zh-CN')} 张`}
-            </Typography.Text>}
-          </Space>
+          <div style={{marginBottom:12}}>
+            <WorkflowInputFields project={project} value={inputFilter} disabled={busy}
+              showingModelPicker={!!supplementStep}
+              onChange={value=>{setInputFilter(value);setDryRunByNode(undefined);}}>
+              {source!=='uploads' && <Typography.Text type={matched==='error'||matched===0?'warning':'secondary'}>
+                {matched==='loading'?'正在统计…':matched==='error'?'匹配数读取失败，请检查筛选或刷新':`匹配 ${matched.toLocaleString('zh-CN')} 张`}
+              </Typography.Text>}
+              {supplementStep && <WorkflowModelSelect inline step={supplementStep} disabled={busy}
+                candidates={workflowModels('preannotate',models)}
+                onChange={updated=>{
+                  setSteps(steps.map(step=>step===supplementStep?updated:step));
+                  setDryRunByNode(undefined);
+                }}/>}
+            </WorkflowInputFields>
+          </div>
           <div style={{ marginBottom: 14 }}>
             <Checkbox
               disabled={busy || !canFollow(source) || source === 'uploads'}

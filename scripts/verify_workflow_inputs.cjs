@@ -13,6 +13,7 @@ async function verify(page, origin) {
     source_type:'model_crop',device_info:{uploaded_crop:true},width:64,height:48,annotation_status:'pending'});
   const models=['原检测模型','新检测模型','编排模型'].map((name,i)=>({id:'model'+i,name,enabled:true,
     kind:i===2?'caption':'detection',protocol:i===2?'openai_chat':'model_service',endpoint:'/detect',labels:['person'],label_mapping:{}}));
+  models.push({...models[0],id:'offline',name:'离线检测模型',revision:1,connection_check:{status:'offline',checked_revision:1}});
   const outputs=[
     ['批量处理','图像基础规则过滤',6130,'img_filter'],
     ['安全帽佩戴状态标注与审核','检测并裁剪人员',10077,'crop'],
@@ -41,6 +42,10 @@ async function verify(page, origin) {
     else if(p==='/api/projects')json={items:[project],total:1};
     else if(p==='/api/projects/'+projectId)json=project;
     else if(p==='/api/model-services')json=models;
+    else if(p==='/api/workflow-templates')json=[{id:'custom',name:'自定义流程',steps:[
+      {node_key:'custom1',operation:'crop',title:'自定义裁剪',confidence:.72},
+      {node_key:'custom2',operation:'img_filter',title:'图片筛选',img_filter_config:{min_width:64}},
+    ]}];
     else if(p.endsWith('/workflow-model'))json={model_id:'model2'};
     else if(p.endsWith('/work/input-sources')){
       const all=[...outputs,...older];
@@ -50,7 +55,7 @@ async function verify(page, origin) {
         selected:all.find(row=>row.id===q.selected_id)||null};
     }
     else if(p==='/api/assets')json={items:[asset(2)],total:q.work_job_id==='step0'?
-      (q.annotation_filter==='unannotated_or_ai_empty'?3769:6130):
+      (q.annotation_filter==='unannotated_or_ai_empty'?2870:6130):
       q.annotation_filter==='unannotated'?3:q.annotation_filter==='unannotated_or_ai_empty'?5:12};
     else if(p.endsWith('/neighbors'))json={total:q.annotation_filter==='unannotated'?3:12,position:1,matched:true,next_id:asset(3).id};
     else if(p.endsWith('/content'))return route.fulfill({contentType:'image/png',body:Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+a9WQAAAAASUVORK5CYII=','base64')});
@@ -155,11 +160,37 @@ async function verify(page, origin) {
     await dropdown.getByText(/图像基础规则过滤/).click();
     await page.getByText('匹配 6,130 张',{exact:true}).waitFor();
     await choose('输入标注状态','未标注 + AI 未检出');
-    await page.getByText('匹配 3,769 张',{exact:true}).waitFor();
-    await page.locator('.wf-node-title').filter({hasText:'检测切图'}).click();
+    const count=page.getByText('匹配 2,870 张',{exact:true});
+    await count.waitFor();
+    assert.equal(await button('改用目标检测预标注').count(),0);
+    const picker=page.getByRole('combobox',{name:'补标模型',exact:true});
+    const node=page.locator('.wf-node-card').filter({hasText:'目标检测预标注'});
+    await node.getByText(/待配置模型/).waitFor();
+    const rect=async loc=>loc.evaluate(el=>{
+      const {left,right,top,bottom}= (el.closest('.ant-select')||el).getBoundingClientRect();
+      return {left,right,top,bottom};
+    });
+    const statusBox=await rect(page.getByRole('combobox',{name:'输入标注状态'}));
+    const countBox=await rect(count),modelBox=await rect(picker);
+    assert.ok(countBox.left>=statusBox.right && countBox.left-statusBox.right<30);
+    assert.ok(modelBox.left>=countBox.right && modelBox.left-countBox.right<30);
+    assert.ok(Math.abs(statusBox.top-modelBox.top)<5);
+    assert.ok((await rect(page.getByText(/处理未标注图片和待审核的 AI 空框/))).top>=modelBox.bottom);
+    await picker.click();
+    assert.equal(await dropdown.getByText('编排模型',{exact:true}).count(),0);
+    await dropdown.locator('.ant-select-item-option-disabled').filter({hasText:'离线检测模型'}).waitFor();
+    await dropdown.getByText('原检测模型',{exact:true}).click();
+    await node.getByText(/原检测模型/).waitFor();
+    await node.click();
     await choose('步骤推理模型','新检测模型');
     await page.locator('.ant-drawer-close').click();
     await page.getByRole('dialog').waitFor({state:'hidden'});
+    await page.locator('.ant-select').filter({has:picker}).getByText('新检测模型',{exact:true}).first().waitFor();
+    await node.getByText(/新检测模型/).waitFor();
+    checks.push('automatic preannotation, aligned controls, offline model disabled and two-way model sync');
+    await page.evaluate(()=>window.scrollTo(0,0));
+    await page.waitForTimeout(300);
+    await capture('workflow-supplement');
     await page.getByRole('button',{name:/样本试运行/}).click();
     await button('开始试运行').click();
     await page.getByText(/本次抽样/).waitFor();
@@ -169,6 +200,7 @@ async function verify(page, origin) {
     for(const suffix of ['/dry-run','/work/workflows']){
       const {body}=writes.findLast(r=>r.p.endsWith(suffix));
       assert.equal(body.source_job_id,'step0');
+      assert.equal(body.steps[0].operation,'preannotate');
       assert.equal(body.input_filter.status,'unannotated_or_ai_empty');
       assert.equal(body.image_kind,'all');
     }
@@ -181,6 +213,24 @@ async function verify(page, origin) {
     await dropdown.getByText('输出 6,130 张').waitFor();
     assert.ok(await dropdown.evaluate(el=>el.getBoundingClientRect().right<=innerWidth+1));
     checks.push('history link preserves the selected step on a narrow screen');
+    await page.keyboard.press('Escape');
+    await choose('输入标注状态','AI 未检出（待审核）');
+    await picker.waitFor();
+    assert.ok((await rect(picker)).right<=850);
+    await choose('输入标注状态','全部状态');
+    await page.locator('.wf-node-title').filter({hasText:'检测切图'}).click();
+    await page.getByLabel('节点显示名称').fill('自定义切图');
+    await page.locator('.ant-drawer-close').click();
+    await page.getByRole('dialog').waitFor({state:'hidden'});
+    await choose('输入标注状态','未标注');
+    await page.locator('.wf-node-title').filter({hasText:'自定义切图'}).waitFor();
+    assert.equal(await picker.count(),0);
+    await choose('载入工作流模板','自定义流程');
+    await choose('输入标注状态','未标注 + AI 未检出');
+    await page.locator('.wf-node-title').filter({hasText:'自定义裁剪'}).waitFor();
+    await page.locator('.wf-node-title').filter({hasText:'图片筛选'}).waitFor();
+    assert.equal(await picker.count(),0);
+    checks.push('narrow layout and untouched default reset, custom nodes and templates stay intact');
     return {checks,errors};
   } catch(error){
     await capture('workflow-inputs-failed');
