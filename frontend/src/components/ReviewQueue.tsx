@@ -1,0 +1,160 @@
+import { createContext, useContext, useEffect, useRef, useState, type ReactNode } from 'react';
+import { Alert, Button, Space, Spin, Tag, Typography } from 'antd';
+import { Link, useNavigate, useSearchParams } from 'react-router-dom';
+import apiClient, { API_BASE_URL } from '../api/client';
+
+const url = '/api/annotations/review-claims';
+type Reservation = { asset_id: string; token: string };
+type Progress = { remaining: number; claimed: number; reviewers: { username: string; count: number }[] };
+const Session = createContext<{ token?: string; paused?: boolean; next?: () => void }>({});
+export const useReviewQueue = () => useContext(Session);
+
+export function ReviewProgress({projectId,revision}: {projectId: string;revision?: string}) {
+  const [progress,setProgress] = useState<Progress>();
+  useEffect(() => {
+    let active = true;
+    let timer: number;
+    const refresh = async () => {
+      try {
+        const result = await apiClient.get<Progress>(url + '/progress', { params: { project_id: projectId }, skipErrorToast:true });
+        if (active) setProgress(result.data);
+      } catch {
+        if (active) setProgress(undefined);
+      } finally {
+        if (active) timer = window.setTimeout(refresh, 15000);
+      }
+    };
+    timer = window.setTimeout(refresh, 250);
+    return () => { active=false; clearTimeout(timer); };
+  }, [projectId,revision]);
+  return progress ? <Space wrap size="small" aria-label="项目协同审核进度">
+    <Typography.Text strong>项目待审 {progress.remaining}</Typography.Text>
+    <Typography.Text type="secondary">已领取 {progress.claimed}</Typography.Text>
+    {progress.reviewers.map(row => <Tag key={row.username}>{row.username} 已审 {row.count}</Tag>)}
+  </Space> : null;
+}
+
+function release(claim: Reservation) {
+  const auth=localStorage.getItem('token');
+  if (!auth) return;
+  void fetch(API_BASE_URL + url + '/release', { method:'POST', keepalive:true,
+    headers:{ 'Content-Type':'application/json', Authorization:'Bearer ' + auth },
+    body: JSON.stringify(claim) }).catch(() => {});
+}
+
+function filters(search: string) {
+  const params=new URLSearchParams(search);
+  const scope: Record<string,unknown> = {ai_pending:params.get('ai_pending')==='1',crop_label:params.getAll('crop_label')};
+  for (const key of ['image_kind','collection_id','work_job_id','label','keypoint_status','attribute_key',
+    'attribute_value','attribute_state','q','annotation_source']) {
+    const value=params.get(key);
+    if (value) scope[key]=value;
+  }
+  return scope;
+}
+
+export default function ReviewQueue({assetId,projectId,children}: {assetId:string;projectId:string;children:ReactNode}) {
+  const [params]=useSearchParams();
+  const search=params.toString();
+  const navigate=useNavigate();
+  const current=useRef<Reservation | null>(null);
+  const [claim,setClaim]=useState<Reservation | null>(null);
+  const [message,setMessage]=useState('');
+  const [paused,setPaused]=useState(false);
+  const reclaim=useRef(false);
+  const [reload,setReload]=useState(0);
+  const back=new URLSearchParams(search);
+  back.delete('from');
+  back.set('project_id',projectId);
+
+  useEffect(() => {
+    const leave=() => {
+      if (current.current) release(current.current);
+      current.current=null;
+    };
+    const hide=() => { leave(); setPaused(true); };
+    window.addEventListener('pagehide',hide);
+    return () => { window.removeEventListener('pagehide',hide); leave(); };
+  }, []);
+
+  useEffect(() => {
+    if (current.current?.asset_id===assetId) return;
+    if (current.current) release(current.current);
+    current.current=null;
+    let active=true;
+    const timer=window.setTimeout(async () => {
+      setMessage('');
+      const exact=reclaim.current;
+      try {
+        const {data}=await apiClient.post<Reservation | {asset_id:null}>(url+'/acquire',
+          {...filters(search), project_id:projectId, preferred_id:assetId, exact}, {skipErrorToast:true});
+        if (!active) {
+          if (data.asset_id) release(data);
+          return;
+        }
+        if (!data.asset_id) {
+          setMessage(exact?'该图片已被领取或已审核，请保留本地修改后返回列表。':'当前筛选暂无可领取的图片，其他成员可能正在审核。');
+          return;
+        }
+        current.current=data;
+        setClaim(data);
+        reclaim.current=false;
+        setPaused(false);
+        if (data.asset_id!==assetId) void navigate('/annotate/'+data.asset_id+'?'+search,{replace:true});
+      } catch {
+        if (active) setMessage('领取失败，请重试或返回待审核列表。');
+      }
+    },0);
+    return () => { active=false; clearTimeout(timer); };
+  },[assetId,projectId,search,navigate,reload]);
+
+  useEffect(() => {
+    if (!claim || paused || claim.asset_id!==assetId) return;
+    let lastActivity=Date.now();
+    let lastRenewal=lastActivity;
+    let renewing=false;
+    const touch=() => {
+      if (Date.now()-lastActivity>=300000) pause();
+      else lastActivity=Date.now();
+    };
+    const events=['pointerdown','keydown','wheel','touchstart','scroll'];
+    events.forEach(event=>window.addEventListener(event,touch,{passive:true}));
+    const pause=() => {
+      if (current.current!==claim) return;
+      current.current=null;
+      release(claim);
+      setPaused(true);
+    };
+    const timer=window.setInterval(async () => {
+      if (current.current!==claim || renewing) return;
+      if (Date.now()-lastActivity>=300000) { pause(); return; }
+      if (Date.now()-lastRenewal<60000 || lastActivity<=lastRenewal) return;
+      renewing=true;
+      try {
+        await apiClient.post(url+'/renew',claim,{skipErrorToast:true});
+        lastRenewal=Date.now();
+      } catch { pause(); }
+      finally { renewing=false; }
+    },5000);
+    return () => { clearInterval(timer); events.forEach(event=>window.removeEventListener(event,touch)); };
+  },[assetId,claim,paused]);
+
+  const next=() => {
+    current.current=null;
+    setClaim(null);
+    setReload(n=>n+1);
+  };
+  return <>
+    <Space wrap style={{marginBottom:8}}>
+      <Tag color="blue">协同审核</Tag>
+      <ReviewProgress projectId={projectId} revision={paused ? 'paused' : claim?.token}/>
+      <Typography.Text type="secondary">空闲 5 分钟自动释放</Typography.Text>
+      <Link to={'/annotations?'+back}>返回待审核列表</Link>
+    </Space>
+    {(paused || message) && <Alert type="warning" showIcon title={message || '审核占用已失效，重新领取后可继续。'}
+      action={<Button size="small" onClick={()=>{reclaim.current=paused;setReload(n=>n+1);}}>重新领取</Button>} />}
+    {claim?.asset_id===assetId
+      ? <Session.Provider value={{token:claim.token,paused,next}}>{children}</Session.Provider>
+      : !message && <Spin tip="正在领取待审核图片"><div style={{minHeight:120}}/></Spin>}
+  </>;
+}

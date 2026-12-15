@@ -10,7 +10,8 @@ from api.deps import get_current_user
 from api.asset_routes import scoped_asset
 from schemas.annotation import AnnotationCreate, AnnotationUpdate, AnnotationReview, AnnotationResponse
 from schemas.common import PaginatedResponse, PaginationParams
-from services.annotations import locked_annotation, save_annotation, review, remove
+from api.review_claim_routes import router as claims_router
+from services.annotations import check_claim, locked_annotation, save_annotation, review, remove
 from services.annotation_scope import eligible_assets
 from services.project_access import project_condition
 from typing import Literal
@@ -21,6 +22,7 @@ from fastapi import HTTPException
 from schemas.annotation import CurrentImageAnalysis
 
 router = APIRouter(dependencies=[Depends(get_current_user)])
+router.include_router(claims_router)
 
 
 async def analysis_context(db,asset_id,user_tenant):
@@ -179,6 +181,7 @@ async def annotation_events(asset_id: UUID, db: AsyncSession = Depends(get_db), 
 async def create_annotation(annotation_data: AnnotationCreate, db: AsyncSession = Depends(get_db),
                             current_user: User = Depends(get_current_user)):
     asset = await scoped_asset(db, annotation_data.asset_id, current_user.tenant_id, for_update=True)
+    await check_claim(db, asset.id, current_user.id, annotation_data.claim_token)
     data=annotation_data.annotation_data
     kind=annotation_data.kind or ('detection' if 'boxes' in data else 'image')
     annotation = await save_annotation(db, asset, data, annotation_data.base_version, current_user.id,kind=kind)
@@ -193,9 +196,12 @@ async def get_annotation(annotation_id: UUID, db: AsyncSession = Depends(get_db)
 @router.put('/{annotation_id}', response_model=AnnotationResponse)
 async def update_annotation(annotation_id: UUID, annotation_data: AnnotationUpdate,
     db: AsyncSession = Depends(get_db), current_user: User = Depends(get_current_user)):
-    _, asset = await locked_annotation(db, annotation_id, current_user.tenant_id)
+    previous, asset = await locked_annotation(db, annotation_id, current_user.tenant_id)
+    await check_claim(db, asset.id, current_user.id, annotation_data.claim_token)
     data=annotation_data.annotation_data
     kind=annotation_data.kind or ('detection' if 'boxes' in data else 'image')
+    if annotation_data.expected_status and previous.status_for(kind) != annotation_data.expected_status:
+        raise HTTPException(409, '审核状态已变化，请重新加载最新标注')
     annotation = await save_annotation(db, asset, data, annotation_data.base_version, current_user.id,kind=kind)
     await db.commit()
     await db.refresh(annotation)
@@ -204,6 +210,7 @@ async def update_annotation(annotation_id: UUID, annotation_data: AnnotationUpda
 @router.delete('/{annotation_id}', status_code=204)
 async def delete_annotation(annotation_id: UUID, db: AsyncSession = Depends(get_db), current_user: User = Depends(get_current_user)):
     annotation, asset = await locked_annotation(db, annotation_id, current_user.tenant_id)
+    await check_claim(db, asset.id, current_user.id)
     await remove(db, annotation, asset, current_user.id)
     await db.commit()
 
@@ -213,7 +220,8 @@ async def review_annotation(annotation_id: UUID, review_data: AnnotationReview,
     annotation, asset = await locked_annotation(db, annotation_id, current_user.tenant_id)
     if review_data.pending_only and annotation.status_for(review_data.kind) != 'pending':
         raise HTTPException(409, '此标注已审核，请刷新待审核列表')
-    await review(db, annotation, asset, review_data.approved, review_data.review_comment, current_user.id,kind=review_data.kind)
+    await review(db, annotation, asset, review_data.approved, review_data.review_comment, current_user.id,kind=review_data.kind,
+                 claim_token=review_data.claim_token,expected_status=review_data.expected_status)
     await db.commit()
     await db.refresh(annotation)
     return annotation

@@ -1,9 +1,10 @@
 import { useEffect,useState } from 'react';
 import type {ReactNode} from 'react';
-import { Link,useParams } from 'react-router-dom';
+import { Link,useParams,useSearchParams } from 'react-router-dom';
 import { Alert,Spin } from 'antd';
 import { getAsset,type Asset } from '../api/assets';
 import { getCachedProject,getProject,type Project } from '../api/projects';
+import ReviewQueue from '../components/ReviewQueue';
 import DetectionWorkspace from './DetectionWorkspace';
 import ImageAnnotationWorkspace from './ImageAnnotationWorkspace';
 import ProjectWorkflow from '../components/ProjectWorkflow';
@@ -14,6 +15,7 @@ import { preloadImageBlob } from '../utils/imageBlobCache';
 import useAnnotationImageView from '../components/useAnnotationImageView';
 
 export default function AnnotationWorkspace(){
+  const [params]=useSearchParams();
   const admin=useCurrentUser()?.role==='admin';
   const [imageView,setImageView]=useAnnotationImageView(),[detectionView,setDetectionView]=useAnnotationImageView();
   const {assetId}=useParams();const [data,setData]=useState<{asset:Asset;project:Project}>(),[error,setError]=useState<{id:string;message:string}>();
@@ -52,5 +54,8 @@ export default function AnnotationWorkspace(){
   else if(taskType==='segmentation')content=<Alert type="info" title="图像分割标注暂不支持"/>;
   else content=<><ProjectWorkflow project={data.project} active="annotate"/>
     {mode==='image'?<ImageAnnotationWorkspace {...data} routeAssetId={assetId} cropLabels={cropLabels} imageView={imageView} setImageView={setImageView} suggestions={options?.projectId===projectId?options?.values:{}} suggestionsError={options?.projectId===projectId?options?.error:undefined} onRefreshSuggestions={()=>setOptionsReload(v=>v+1)}/>:<DetectionWorkspace initial={data} cropLabels={cropLabels} imageView={detectionView} setImageView={setDetectionView}/>}</>;
+  if (data && assetId && params.get('review_status')==='pending' && taskType!=='segmentation' && error?.id!==assetId) {
+    content=<ReviewQueue assetId={assetId} projectId={data.project.id}>{content}</ReviewQueue>;
+  }
   return <AnnotationStage>{content}</AnnotationStage>;
 }

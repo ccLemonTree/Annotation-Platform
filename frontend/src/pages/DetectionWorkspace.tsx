@@ -17,7 +17,8 @@ import { getAssetNeighbors, getAssets, getProjectAssetCollections, readAssetImag
 import type { Asset, AssetImageKind, AssetNeighbors, KeypointStatus } from '../api/assets';
 import { addProjectLabels, getProject, getYoloMappingBatches, mapYoloClasses, updateProject } from '../api/projects';
 import type { Project, YoloMappingBatch } from '../api/projects';
-import { createAnnotation, getAnnotations, annotationReviewStatus, reviewAnnotation, updateAnnotation, previewProjectLabelRemoval, removeProjectLabel } from '../api/annotations';
+import { useReviewQueue } from '../components/ReviewQueue';
+import { createAnnotation, readAnnotationHistory, historyError, annotationReviewStatus, reviewAnnotation, updateAnnotation, previewProjectLabelRemoval, removeProjectLabel } from '../api/annotations';
 import type { Annotation, LabelRemovalPreview } from '../api/annotations';
 import { rememberAnnotationProgress } from '../components/annotationProgress';
 import ModelPrediction from '../components/ModelPrediction';
@@ -105,10 +106,15 @@ export default function DetectionWorkspace({initial,cropLabels,imageView,setImag
   const [jumpPosition, setJumpPosition] = useState<number | null>(null);
   const [jumping, setJumping] = useState(false);
   const jumpRequest = useRef(0);
-  const loading=asset?.id!==assetId;
+  const [readError,setReadError]=useState('');
+  const [readAttempt,setReadAttempt]=useState(0);
+  const [loadedId,setLoadedId]=useState<string>();
+  const loading=asset?.id!==assetId || (!readError && loadedId!==assetId);
+  const retryRead=()=>setReadAttempt(n=>n+1);
   const historical=!!viewed&&!viewed.is_latest;
+  const session = useReviewQueue();
   const pendingBatch = !!workJobId && reviewStatus === 'pending';
-  const readonly = loading || historical || (pendingBatch && neighbors?.matched === false);
+  const readonly = !!session.paused || !!readError || loading || historical || (pendingBatch && neighbors?.matched === false);
   const width = asset?.width || 1, height = asset?.height || 1;
   const canvasPanels=useFittedImageColumn();
   const keypoints = project?.label_schema?.keypoints ?? [];
@@ -213,11 +219,20 @@ export default function DetectionWorkspace({initial,cropLabels,imageView,setImag
       negative: annotation?.annotation_data.boxes?.length === 0 };
     setBaseline(initial); setDraft(draftHistory(initial)); setSelected(-1);
   };
+  const refreshController = useRef<AbortController | null>(null);
   const refresh = async () => {
-    if (!asset||loading) return;
-    const [records, currentProject] = await Promise.all([
-      getAnnotations({ asset_id: assetId, latest_only: false, page_size: 100 }), getProject(asset.project_id),
-    ]);
+    if (!asset||loading||readError) return;
+    refreshController.current?.abort();
+    const controller = new AbortController();
+    refreshController.current = controller;
+    const result = await Promise.all([
+      readAnnotationHistory(assetId,controller.signal), getProject(asset.project_id),
+    ]).catch(cause=>{
+      if (!controller.signal.aborted) throw cause;
+      return null;
+    });
+    if (!result || controller.signal.aborted) return;
+    const [records, currentProject] = result;
     setProject(currentProject);
     const configured = Array.isArray(currentProject.label_schema?.labels) ? currentProject.label_schema.labels as string[] : [];
     setLabel(previous => configured.includes(previous) ? previous : configured[0] || '');
@@ -234,22 +249,22 @@ export default function DetectionWorkspace({initial,cropLabels,imageView,setImag
     return () => controller.abort();
   }, [assetId, navigationReload]);
   useEffect(() => {
-    if(initial.asset.id!==assetId)return;
-    let active = true;
+    setLoadedId(undefined); setReadError(''); setHistory([]); setLatest(undefined); accept();
     setError(''); setReviewDestination(undefined);setDrawing(false);setRemovalOpen(false);setRemovalPreview(undefined);setRejectOpen(false);setRejectComment('');
-    (async () => {
-      const {asset:item,project:p}=initial;
-      const records = await getAnnotations({ asset_id: assetId, latest_only: false, page_size: 100 });
-      if (!active) return;
-      if(p.label_schema?.annotation_scope==='crops'&&item.source_type!=='model_crop'){setError('此项目仅标注裁剪图，请从项目裁剪图继续');return;}
-      setAsset(item); setProject(p);
-      const configured = Array.isArray(p.label_schema?.labels) ? p.label_schema.labels as string[] : [];
-      setLabel(previous => configured.includes(previous) ? previous : configured[0] || '');
-      const current = records.items.find(a => a.is_latest);
+    if(initial.asset.id!==assetId)return;
+    const {asset:item,project:p}=initial;
+    setAsset(item); setProject(p);
+    const configured = Array.isArray(p.label_schema?.labels) ? p.label_schema.labels as string[] : [];
+    setLabel(previous => configured.includes(previous) ? previous : configured[0] || '');
+    const controller = new AbortController();
+    readAnnotationHistory(assetId,controller.signal).then(records=>{
+      if(controller.signal.aborted)return;
+      const current=records.items.find(a=>a.is_latest);
       setHistory(records.items); setLatest(current); accept(current);
-    })().catch(() => { if (active) setError('工作台读取失败，请刷新或检查图片'); });
-    return () => { active = false; };
-  }, [assetId,initial]);
+      setLoadedId(assetId);
+    }).catch(cause=>{if(!controller.signal.aborted)setReadError(historyError(cause));});
+    return ()=>{controller.abort();refreshController.current?.abort();};
+  }, [assetId,initial,readAttempt]);
   useEffect(() => {
     if(!asset?.project_id)return;
     let active=true;setCollectionError('');
@@ -326,8 +341,8 @@ export default function DetectionWorkspace({initial,cropLabels,imageView,setImag
     saving.current = true; setBusy(true); setError('');
     try {
       const data = {boxes:boxes.map(b=>({...b})),negative};
-      if (latest) await updateAnnotation(latest.id, { kind:'detection', annotation_data: data, base_version: latest.version });
-      else await createAnnotation({ asset_id: assetId, kind:'detection', annotation_data: data, base_version: 0 });
+      if (latest) await updateAnnotation(latest.id, { kind:'detection', annotation_data: data, base_version: latest.version, claim_token:session.token, expected_status:annotationReviewStatus(latest,'detection') });
+      else await createAnnotation({ asset_id: assetId, kind:'detection', annotation_data: data, base_version: 0, claim_token:session.token });
       await refresh(); notice.success('标注已保存，等待审核'); return true;
     } catch { setError('保存失败；若版本冲突，请先记录当前修改，再重新加载最新版本'); return false; }
     finally { saving.current = false; setBusy(false); }
@@ -364,13 +379,13 @@ export default function DetectionWorkspace({initial,cropLabels,imageView,setImag
       if (approved && dirty) {
         const data = { boxes: boxes.map(b => ({ ...b })), negative };
         target = latest
-          ? await updateAnnotation(latest.id, { kind: 'detection', annotation_data: data, base_version: latest.version })
-          : await createAnnotation({ asset_id: assetId, kind: 'detection', annotation_data: data, base_version: 0 });
+          ? await updateAnnotation(latest.id, { kind: 'detection', annotation_data: data, base_version: latest.version, claim_token:session.token, expected_status:annotationReviewStatus(latest,'detection') })
+          : await createAnnotation({ asset_id: assetId, kind: 'detection', annotation_data: data, base_version: 0, claim_token:session.token });
         savedAnn = target;
       }
       if (!target) return;
       const comment = approved ? '人工核对通过' : (commentText?.trim() || '需要修改');
-      const updated = await reviewAnnotation(target.id, { kind: 'detection', approved, review_comment: comment, pending_only: pendingBatch || undefined });
+      const updated = await reviewAnnotation(target.id, { kind: 'detection', approved, review_comment: comment, pending_only: !!session.token, claim_token:session.token, expected_status:annotationReviewStatus(target,'detection') });
       reviewed = true;
       if (!approved) {
         setRejectOpen(false);
@@ -379,6 +394,7 @@ export default function DetectionWorkspace({initial,cropLabels,imageView,setImag
       setLatest(updated);
       setHistory(prev => savedAnn ? [updated, ...prev.map(a => ({ ...a, is_latest: false }))] : prev.map(a => a.id === updated.id ? updated : a));
       accept(updated);
+      if (session.next) { session.next(); return; }
       const shouldAdvance = approved || fromReview || !!reviewStatus;
       if (shouldAdvance) {
         try {
@@ -394,7 +410,7 @@ export default function DetectionWorkspace({initial,cropLabels,imageView,setImag
       }
       await refresh();
     } catch (cause) {
-      if (pendingBatch && !savedAnn && !dirty && isAxiosError(cause) && cause.response?.status===409) {
+      if (!savedAnn && !dirty && isAxiosError(cause) && cause.response?.status===409) {
         setError('标注或审核状态已变化，请重新加载最新版本');
         setNavigationReload(value=>value+1);
       } else if (savedAnn && !reviewed) {
@@ -500,7 +516,7 @@ export default function DetectionWorkspace({initial,cropLabels,imageView,setImag
   const viewSwitcher=isCrop&&<Radio.Group aria-label="图片视图" value={imageView} disabled={drawing} onChange={event=>setImageView(event.target.value)}>
     <Radio.Button value="crop">标注切图</Radio.Button><Radio.Button value="source">来源原图</Radio.Button>
   </Radio.Group>;
-  return <Card className="detection-workspace" title={project ? `${project.project_name} · ${asset?.original_name || ''}` : '检测标注工作台'}
+  return <Card className="detection-workspace" title={project && asset?.id===assetId ? `${project.project_name} · ${asset?.original_name || ''}` : '检测标注工作台'}
     extra={asset&&<Space wrap><Link to={fromAutomationReview?`/review-queue?project_id=${asset.project_id}`:(fromReview || fromAnnotation) ? `/annotations?${returnParams.toString()}` : isAdmin ? `/projects/${asset.project_id}/images${workJobId?`?work_job_id=${workJobId}`:''}` : `/annotations?project_id=${asset.project_id}`}>{fromAutomationReview?'返回管理员待审队列':`返回 ${project?.project_name || '当前项目'} ${fromAnnotation ? '人工标注' : fromReview || !isAdmin ? '标注与审核' : '项目图片'}`}</Link><AnnotationFullscreenButton/></Space>}>
     {asset && <WorkActivityTracker key={asset.id} projectId={asset.project_id} assetId={asset.id}
       enabled={!!image && !error && !readonly && !busy && !jumping && !removalOpen && !!labels.length}
@@ -511,6 +527,8 @@ export default function DetectionWorkspace({initial,cropLabels,imageView,setImag
       style={{ marginBottom: 12 }} />}
     {invalidLabels && <Alert type="warning" showIcon title="部分框的类别已不在项目配置中，请修改或删除这些框后保存；历史版本和冻结包不会自动改名。" style={{ marginBottom: 12 }} />}
     {duplicates.length > 0 && <Alert type="warning" showIcon title={`可能重复的同类框：${duplicates.map(([a, b]) => `${a + 1} / ${b + 1}`).join('、')}。真实遮挡允许重叠，请自行核对，不会自动删框。`} style={{ marginBottom: 12 }} />}
+    {readError && <Alert type="error" showIcon title={readError} style={{marginBottom:12}}
+      action={<Button size="small" onClick={retryRead}>重试读取标注</Button>}/>}
     {error && <Alert type="error" showIcon title={error} style={{ marginBottom: 12 }} />}
     {pendingBatch && neighbors?.matched===false && <Alert type="info" showIcon title="当前图片已不在本批待审核范围内"
       action={<Button size="small" onClick={() => setNavigationReload(value => value + 1)}>刷新待审核队列</Button>} />}
@@ -559,13 +577,13 @@ export default function DetectionWorkspace({initial,cropLabels,imageView,setImag
       <Button aria-label="撤销标注操作" disabled={!draft.past.length || readonly || busy || drawing} onClick={undo}>撤销</Button>
       <Button aria-label="重做标注操作" disabled={!draft.future.length || readonly || busy || drawing} onClick={redo}>重做</Button>
       {historical ? <Tag color="warning">v{viewed.version} · 当前为历史版本，只读。</Tag> :
-        <Tag>{dirty ? '未保存' : latest&&hasDetection ? `v${latest.version} · ${{pending:'待审核',approved:'已通过',rejected:'已驳回'}[annotationReviewStatus(latest,'detection')]}` : '待标注'}</Tag>}
+        <Tag>{loading ? '读取中' : readError ? '标注未加载' : dirty ? '未保存' : latest&&hasDetection ? `v${latest.version} · ${{pending:'待审核',approved:'已通过',rejected:'已驳回'}[annotationReviewStatus(latest,'detection')]}` : '待标注'}</Tag>}
     </Space>
     <div className="workspace-grid" ref={canvasPanels}>
       <div className="workspace-image-column">
         <div style={{position:'relative',display:'flex',flexDirection:'column',flex:1,minHeight:0}} aria-busy={loading}>
         {(loading||!showingSource&&!image&&!imageState.previewError)&&<div role="status" style={{position:'absolute',top:12,right:12,zIndex:1,padding:'6px 12px',background:'var(--ui-surface)',borderRadius:6}}>{loading&&image?'正在加载标注…':'正在加载图片…'}</div>}
-        {loading ? image && <img src={image} alt="当前图片预览" style={{width:'100%',maxHeight:'70dvh',objectFit:'contain'}}/> :
+        {loading || readError ? image && <img src={image} alt="当前图片预览" style={{position:'absolute',inset:0,width:'100%',height:'100%',maxHeight:'70dvh',objectFit:'contain'}}/> :
         showingSource&&asset?<AnnotationSourceViewer key={asset.id} asset={asset} toolbarExtra={viewSwitcher}/>:image&&asset?.id===assetId?<DetectionCanvas key={asset.id} image={image} width={width} height={height} boxes={boxes} labels={labels}
           toolbarExtra={<>{viewSwitcher}<FullImageStatus image={imageState}/></>} onZoomIn={imageState.loadFull}
           selected={selected} label={label} tool={activePoint ? tool : tool === 'keypoint' ? 'select' : tool}
@@ -583,14 +601,21 @@ export default function DetectionWorkspace({initial,cropLabels,imageView,setImag
         <Space wrap size="small" style={{ marginBottom: 12 }}>
           <Button size="small" onClick={() => setShowShortcuts(true)}>快捷键说明</Button>
           <Button size="small" disabled={busy || drawing || !asset || loading} onClick={() => {
-            if (!dirty) void refresh();
+            if (readError) { retryRead(); return; }
+            const reload=async()=>{
+              setBusy(true);
+              try { await refresh(); setError(''); }
+              catch (cause) { setError(historyError(cause)); }
+              finally { setBusy(false); }
+            };
+            if (!dirty) void reload();
             else modal.confirm({
               title: '放弃未保存修改？',
               content: '放弃当前未保存修改并重新加载最新标注吗？',
               okText: '放弃并重新加载',
               okButtonProps: { danger: true },
               cancelText: '取消',
-              onOk: () => void refresh(),
+              onOk: reload,
             });
           }}>重新加载</Button>
           {isAdmin && <Button size="small" danger disabled={!project || readonly || dirty || busy || drawing || jumping || !labels.length}

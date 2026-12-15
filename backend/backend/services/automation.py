@@ -11,7 +11,7 @@ from models.automation import AutomationJob, AutomationItem
 from models.model_service import ModelService
 from schemas.automation import AutomationConfig
 from schemas.model_service import ModelServiceConfig, ModelServiceRuntimeConfig
-from services.annotations import save_annotation, review, record_event, detection_boxes, register_detection_labels
+from services.annotations import active_claim, save_annotation, review, record_event, detection_boxes, register_detection_labels
 from services.model_inference import infer,reject_offline_model
 from services.automation_review import audit_image, auto_pass
 from services.storage import get_storage
@@ -190,7 +190,7 @@ async def process_one(sessions):
                         current_job.user_id,source='model',kind='detection')
                     current.annotation_id=annotation.id;current.annotation_version=annotation.version
                     current.review_baseline=review_state(annotation)
-                if approved and annotation and not any(annotation.annotation_data.get(key) for key in ('description','labels','attributes','skipped')):
+                if approved and annotation and not await active_claim(db,asset.id) and not any(annotation.annotation_data.get(key) for key in ('description','labels','attributes','skipped')):
                     await review(db,annotation,asset,True,'AI审核通过：'+reason,current_job.user_id,source='ai',kind='detection')
                     current.status='approved'
                 else:current.status='needs_review'

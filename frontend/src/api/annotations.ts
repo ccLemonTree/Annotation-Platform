@@ -1,3 +1,4 @@
+import { isAxiosError } from 'axios';
 import {invalidateProject} from './projects';
 // 标注管理API
 import apiClient from './client';
@@ -34,20 +35,25 @@ export interface Annotation {
   updated_at: string;
 }
 
-export interface AnnotationCreate {
+interface ReviewGuard {
+  claim_token?: string;
+  expected_status?: Annotation['review_status'];
+}
+
+export interface AnnotationCreate extends ReviewGuard {
   asset_id: string;
   annotation_data: any;
   base_version?: number;
   kind?: AnnotationKind;
 }
 
-export interface AnnotationUpdate {
+export interface AnnotationUpdate extends ReviewGuard {
   annotation_data: any;
   base_version: number;
   kind?: AnnotationKind;
 }
 
-export interface AnnotationReview {
+export interface AnnotationReview extends ReviewGuard {
   pending_only?: boolean;
   approved: boolean;
   review_comment?: string;
@@ -83,6 +89,35 @@ export const getAnnotations = async (params?: {
   const response = await apiClient.get('/api/annotations', { params });
   return response.data;
 };
+
+// Only replay reads. A lost response to a save or review may already have committed.
+export async function readAnnotationHistory(assetId: string, signal?: AbortSignal) {
+  const request = () => apiClient.get<PaginatedResponse<Annotation>>('/api/annotations', {
+    params: { asset_id: assetId, latest_only: false, page_size: 100 },
+    signal, timeout: 10000, skipErrorToast: true,
+  });
+  try {
+    return (await request()).data;
+  } catch (error) {
+    if (signal?.aborted || !isAxiosError(error) || error.code === 'ERR_CANCELED') throw error;
+    const status = error.response?.status;
+    if (status && status !== 408 && status < 500) throw error;
+    await new Promise(resolve => setTimeout(resolve, 600));
+    signal?.throwIfAborted();
+    return (await request()).data;
+  }
+}
+
+export function historyError(error: unknown) {
+  if (isAxiosError(error)) {
+    const status = error.response?.status;
+    if (error.code === 'ECONNABORTED' || error.code === 'ETIMEDOUT' || status === 408 || status === 504)
+      return '标注读取超时，请重试。';
+    if (status === 403 || status === 404) return '无法访问此图片的标注，请检查项目权限和图片是否仍然存在。';
+    if (status) return `标注读取失败（HTTP ${status}），请重试。`;
+  }
+  return '标注读取失败，请检查网络后重试。';
+}
 
 // 创建标注
 export const createAnnotation = async (

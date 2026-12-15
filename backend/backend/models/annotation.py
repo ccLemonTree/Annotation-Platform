@@ -131,3 +131,11 @@ for _ddl in (
     "CREATE INDEX IF NOT EXISTS ix_annotations_data_gin ON annotations USING gin (annotation_data jsonb_path_ops) WHERE is_latest = true",
 ):
     event.listen(Annotation.__table__, "after_create", DDL(_ddl).execute_if(dialect="postgresql"))
+
+
+class ReviewClaim(Base):
+    __tablename__ = 'review_claims'
+    asset_id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), ForeignKey('assets.id', ondelete='CASCADE'), primary_key=True)
+    user_id: Mapped[int] = mapped_column(BigInteger, ForeignKey('users.id', ondelete='CASCADE'))
+    token: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True))
+    expires_at: Mapped[datetime] = mapped_column(DateTime)

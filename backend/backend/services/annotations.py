@@ -6,6 +6,7 @@ from fastapi import HTTPException
 from sqlalchemy import select, update, func
 from api.asset_routes import scoped_asset
 from models import Annotation, Asset, Project, AnnotationEvent, User
+from models.annotation import ReviewClaim
 from services.annotation_scope import require_annotation_asset
 from services.project_access import project_condition
 
@@ -82,6 +83,20 @@ def detection_boxes(data, width, height, labels=None, *, allow_unassigned=False,
         if 'keypoints' in box:
             validate_keypoints(box['keypoints'], width, height, keypoint_names, previous=retired)
     return data['boxes']
+
+async def active_claim(db, asset_id):
+    claim = await db.get(ReviewClaim, asset_id, with_for_update=True)
+    return claim if claim and claim.expires_at > datetime.utcnow() else None
+
+
+async def check_claim(db, asset_id, user_id, token=None):
+    claim = await active_claim(db, asset_id)
+    if claim and (claim.user_id != user_id or claim.token != token):
+        raise HTTPException(409, '该图片正在审核中，请领取其他图片')
+    if token and not claim:
+        raise HTTPException(409, '审核占用已失效，请重新领取')
+    return claim
+
 
 async def locked_annotation(db, annotation_id, tenant_id):
     asset_id = await db.scalar(select(Annotation.asset_id).join(Asset).join(Project).where(
@@ -215,7 +230,17 @@ async def save_annotation(db, asset, data, base_version, user_id, source='manual
     await sync_state(db, asset)
     return annotation
 
-async def review(db, annotation, asset, approved, comment, user_id, source='manual', kind=None):
+async def review(db, annotation, asset, approved, comment, user_id, source='manual', kind=None,
+                 claim_token=None, expected_status=None):
+    if source == 'manual':
+        claim = await check_claim(db, asset.id, user_id, claim_token)
+        status = annotation.status_for(kind)
+        if (expected_status and status != expected_status) or (
+            status != 'pending' and (claim or (not expected_status and annotation.reviewer_id != user_id))
+        ):
+            raise HTTPException(409, '审核状态已变化，请重新加载最新标注')
+        if claim:
+            await db.delete(claim)
     from models.automation import AutomationItem
     project=await db.scalar(_lock_project_shared(
         select(Project).where(Project.id==asset.project_id,project_condition(db)), db))

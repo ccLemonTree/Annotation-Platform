@@ -12,21 +12,26 @@ class AnnotationBase(BaseModel):
     annotation_data: Dict[str, Any] = Field(..., description="标注数据(JSON)")
 
 
-class AnnotationCreate(AnnotationBase):
+class ReviewGuard(BaseModel):
+    claim_token: UUID | None = None
+    expected_status: Literal['pending', 'approved', 'rejected'] | None = None
+
+
+class AnnotationCreate(AnnotationBase, ReviewGuard):
     """创建标注请求"""
     asset_id: UUID = Field(..., description="资产ID")
     base_version: int = Field(0, ge=0)
     kind: Literal['detection','image'] | None = None
 
 
-class AnnotationUpdate(BaseModel):
+class AnnotationUpdate(ReviewGuard):
     """更新标注请求"""
     annotation_data: Dict[str, Any]
     base_version: int = Field(..., ge=1)
     kind: Literal['detection','image'] | None = None
 
 
-class AnnotationReview(BaseModel):
+class AnnotationReview(ReviewGuard):
     """标注审核请求"""
     pending_only: bool = False
     approved: bool = Field(..., description="是否通过审核")

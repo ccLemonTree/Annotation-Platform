@@ -1,0 +1,126 @@
+"""Short, renewable reservations for the existing project review queue."""
+from datetime import datetime, timedelta
+from typing import Literal
+from uuid import UUID, uuid4
+
+from fastapi import APIRouter, Depends, HTTPException
+from pydantic import BaseModel, Field
+from sqlalchemy import and_, delete, func, select, update
+from sqlalchemy.dialects.postgresql import insert as pg_insert
+from sqlalchemy.dialects.sqlite import insert as sqlite_insert
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from api.asset_routes import asset_conditions, scoped_asset, scoped_project, KeypointStatus
+from api.deps import get_current_user
+from database import get_db_session
+from models import Annotation, Asset, User
+from models.annotation import ReviewClaim
+from schemas.object_attributes import AttributeFilters
+from services.annotation_scope import eligible_assets
+
+router = APIRouter(prefix='/review-claims')
+TTL = timedelta(minutes=5)
+
+
+class Queue(AttributeFilters):
+    project_id: UUID
+    preferred_id: UUID | None = None
+    exact: bool = False
+    work_job_id: UUID | None = None
+    collection_id: UUID | None = None
+    label: str | None = Field(None, max_length=100)
+    q: str | None = Field(None, max_length=255)
+    annotation_source: str | None = Field(None, max_length=50)
+    image_kind: Literal['all', 'originals', 'crops'] = 'all'
+    crop_label: list[str] = Field(default_factory=list, max_length=100)
+    keypoint_status: KeypointStatus = 'all'
+    ai_pending: bool = False
+
+
+class Reservation(BaseModel):
+    asset_id: UUID
+    token: UUID
+
+
+@router.post('/acquire')
+async def acquire(data: Queue, db: AsyncSession = Depends(get_db_session), user: User = Depends(get_current_user)):
+    project = await scoped_project(db, data.project_id, user.tenant_id)
+    kind = 'detection' if project.task_type == 'detection' else 'image'
+    attrs = AttributeFilters(attribute_key=data.attribute_key, attribute_state=data.attribute_state, attribute_value=data.attribute_value)
+    conditions = await asset_conditions(db, project, 'annotation', data.image_kind, label=data.label, q=data.q,
+        review_status='pending', annotation_kind=kind, work_job_id=data.work_job_id, ai_pending=data.ai_pending,
+        collection_id=data.collection_id, include_source_collections=True, attributes=attrs,
+        crop_label=data.crop_label, keypoint_status=data.keypoint_status)
+    current = select(1).where(Annotation.asset_id == Asset.id, Annotation.is_latest.is_(True),
+        Annotation.has_project_format(project.task_type))
+    if data.annotation_source:
+        current = current.where(Annotation.annotation_source == data.annotation_source)
+    now = datetime.utcnow()
+    busy = select(1).where(ReviewClaim.asset_id == Asset.id, ReviewClaim.expires_at > now)
+    candidates = select(Asset.id).where(*conditions, current.exists(), ~busy.exists()).limit(1).with_for_update(skip_locked=True)
+    insert = pg_insert if db.get_bind().dialect.name == 'postgresql' else sqlite_insert
+    for attempt in range(3):
+        asset_id = None
+        if data.preferred_id and not attempt:
+            asset_id = await db.scalar(candidates.where(Asset.id == data.preferred_id))
+        if asset_id is None and not data.exact:
+            asset_id = await db.scalar(candidates.order_by(Asset.created_at.desc(), Asset.id.desc()))
+        if asset_id is None:
+            return {'asset_id': None}
+        # A competing tab can have committed a lease after the candidate query began.
+        if not await db.scalar(select(Asset.id).where(Asset.id == asset_id, *conditions)):
+            continue
+        values = dict(user_id=user.id, token=uuid4(), expires_at=now + TTL)
+        take = insert(ReviewClaim).values(asset_id=asset_id, **values).on_conflict_do_update(
+            index_elements=[ReviewClaim.asset_id], set_=values, where=ReviewClaim.expires_at <= now)
+        if await db.scalar(take.returning(ReviewClaim.asset_id)):
+            await db.commit()
+            return {'asset_id': asset_id, 'token': values['token']}
+    return {'asset_id': None}
+
+
+def owned(data, user):
+    return and_(ReviewClaim.asset_id == data.asset_id, ReviewClaim.user_id == user.id, ReviewClaim.token == data.token)
+
+
+@router.post('/renew')
+async def renew(data: Reservation, db: AsyncSession = Depends(get_db_session), user: User = Depends(get_current_user)):
+    await scoped_asset(db, data.asset_id, user.tenant_id)
+    now = datetime.utcnow()
+    changed = await db.execute(update(ReviewClaim).where(owned(data, user), ReviewClaim.expires_at > now)
+                               .values(expires_at=now + TTL))
+    if not changed.rowcount:
+        raise HTTPException(409, '审核占用已失效，请重新领取')
+    await db.commit()
+    return {'renewed': True}
+
+
+@router.post('/release')
+async def release(data: Reservation, db: AsyncSession = Depends(get_db_session), user: User = Depends(get_current_user)):
+    await db.execute(delete(ReviewClaim).where(owned(data, user)))
+    await db.commit()
+    return {'released': True}
+
+
+@router.get('/progress')
+async def progress(project_id: UUID, db: AsyncSession = Depends(get_db_session), user: User = Depends(get_current_user)):
+    project = await scoped_project(db, project_id, user.tenant_id)
+    kind = 'detection' if project.task_type == 'detection' else 'image'
+    state = Annotation.status_for_query(kind)
+    rows = (await db.execute(select(state, User.username, func.count(), func.count(ReviewClaim.asset_id))
+        .select_from(Annotation).join(Asset, Asset.id == Annotation.asset_id)
+        .outerjoin(User, and_(User.id == Annotation.reviewer_id, User.tenant_id == user.tenant_id))
+        .outerjoin(ReviewClaim, and_(ReviewClaim.asset_id == Asset.id, ReviewClaim.expires_at > datetime.utcnow()))
+        .where(Annotation.project_id == project.id, Annotation.is_latest.is_(True),
+               Annotation.has_project_format(project.task_type), eligible_assets(project))
+        .group_by(state, User.username))).all()
+    counts = {}
+    remaining = claimed = 0
+    for status, username, total, occupied in rows:
+        if status == 'pending':
+            remaining += total
+            claimed += occupied
+        elif username and status in ('approved', 'rejected'):
+            counts[username] = counts.get(username, 0) + total
+    return {'remaining': remaining, 'claimed': claimed,
+            'reviewers': [{'username': name, 'count': counts[name]} for name in sorted(counts)]}

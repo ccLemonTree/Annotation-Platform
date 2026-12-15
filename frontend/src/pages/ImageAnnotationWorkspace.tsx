@@ -9,7 +9,8 @@ import { isAxiosError } from 'axios';
 import type { Asset,AssetNeighbors,AssetAttributeFilters,AssetImageKind } from '../api/assets';
 import { getAssetNeighbors,getAssets,getProjectAssetCollections,readAssetImageKind } from '../api/assets';
 import type { Project } from '../api/projects';
-import { createAnnotation,getAnnotations,updateAnnotation,annotationReviewStatus, reviewAnnotation,type Annotation } from '../api/annotations';
+import { useReviewQueue } from '../components/ReviewQueue';
+import { createAnnotation,readAnnotationHistory,historyError,updateAnnotation,annotationReviewStatus, reviewAnnotation,type Annotation } from '../api/annotations';
 import AnnotationImageViewer, {AnnotationCropLabelSelect,AnnotationImageKindSelect} from '../components/AnnotationImageViewer';
 import type {ImageView} from '../components/useAnnotationImageView';
 import useFittedImageColumn from '../components/useFittedImageColumn';
@@ -63,24 +64,31 @@ export default function ImageAnnotationWorkspace({asset,project,routeAssetId,cro
   const [jumpPosition,setJumpPosition]=useState<number|null>(null),[jumping,setJumping]=useState(false);
   const [reviewDestination,setReviewDestination]=useState<{from:string;to:string}>();
   const [attributeValueInput,setAttributeValueInput]=useState(attributeValue||'');
-  const loading=loadedAssetId!==asset.id || (!!routeAssetId&&routeAssetId!==asset.id);
+  const [readAttempt,setReadAttempt]=useState(0);
+  const [readError,setReadError]=useState('');
+  const session=useReviewQueue();
+  const loading=!!session.paused||loadedAssetId!==asset.id || (!!routeAssetId&&routeAssetId!==asset.id);
   const dirty=!!original&&JSON.stringify(draft)!==original;
   const blocker=useBlocker(dirty);
   useEffect(()=>{setAttributeValueInput(attributeValue||'');},[attributeKey,attributeValue]);
   useEffect(()=>{if(reviewDestination&&reviewDestination.from===(routeAssetId||asset.id)&&!dirty&&!busy)void navigate(`/annotate/${reviewDestination.to}?${params}`);},[reviewDestination,routeAssetId,asset.id,dirty,busy,navigate,params]);
-  useEffect(()=>{let active=true;rememberAnnotationProgress(asset);
+  useEffect(()=>{
+    setLoadedAssetId(undefined);setReadError('');
+    if(routeAssetId && routeAssetId!==asset.id)return;
+    const controller=new AbortController();
+    rememberAnnotationProgress(asset);
     setComment('');setError('');setReviewDestination(undefined);setJumping(false);setCurrent(undefined);setVersions([]);setDraft(empty);setOriginal('');
-    getAnnotations({asset_id:asset.id,latest_only:false,page_size:100})
-      .then(response=>{if(!active)return;const latest=response.items.find(a=>a.is_latest);
+    readAnnotationHistory(asset.id,controller.signal)
+      .then(response=>{if(controller.signal.aborted)return;const latest=response.items.find(a=>a.is_latest);
         const saved=latest?.annotation_data||{};
         const data:Data={description:classification?'':saved.description||'',labels:classification?saved.labels||[]:[],
           ...(saved.skipped?{skipped:true}:{}),...(!classification&&saved.attribute_schema?{attribute_schema:saved.attribute_schema,attributes:saved.attributes}:{})};
         setDescriptionCollapsed(!!data.attribute_schema&&!!data.attributes&&!data.description.trim());
         setAttributesCollapsed(false);
-        setVersions(response.items);setCurrent(latest);setDraft(data);setOriginal(JSON.stringify(data));})
-      .catch(()=>{if(active)setError('读取标注失败，请重新打开');}).finally(()=>{if(active)setLoadedAssetId(asset.id);});
-    return()=>{active=false;};
-  },[asset,classification]);
+        setVersions(response.items);setCurrent(latest);setDraft(data);setOriginal(JSON.stringify(data));setLoadedAssetId(asset.id);})
+      .catch(cause=>{if(!controller.signal.aborted)setReadError(historyError(cause));});
+    return()=>controller.abort();
+  },[asset,routeAssetId,classification,readAttempt]);
   useEffect(()=>{let active=true;setCollectionError('');
     getProjectAssetCollections(project.id,true).then(rows=>{if(active)setCollections(rows);})
       .catch(()=>{if(active)setCollectionError('图片集读取失败，请重试');});
@@ -103,7 +111,7 @@ export default function ImageAnnotationWorkspace({asset,project,routeAssetId,cro
   const fail=(error:unknown)=>setError(isAxiosError(error)&&typeof error.response?.data?.detail==='string'?error.response.data.detail:'操作失败，请重试');
   const saveDraft=async()=>{
     const data=draft.skipped?{labels:[],description:'',skipped:true}:draft;
-    const ann=current?await updateAnnotation(current.id,{kind:'image',base_version:current.version,annotation_data:data}):await createAnnotation({asset_id:asset.id,kind:'image',base_version:0,annotation_data:data});
+    const ann=current?await updateAnnotation(current.id,{kind:'image',base_version:current.version,annotation_data:data,claim_token:session.token,expected_status:annotationReviewStatus(current,'image')}):await createAnnotation({asset_id:asset.id,kind:'image',base_version:0,annotation_data:data,claim_token:session.token});
     setCurrent(ann);setVersions(rows=>[ann,...rows.map(row=>({...row,is_latest:false}))]);setOriginal(JSON.stringify(data));setDraft(data);
     return ann;
   };
@@ -119,7 +127,7 @@ export default function ImageAnnotationWorkspace({asset,project,routeAssetId,cro
     setNavigationReload(value=>value+1);
   }catch(error){fail(error);}finally{writing.current=false;setBusy(false);}};
   const review=async(approved:boolean)=>{if(!current||!hasImageAnnotation||loading||writing.current||dirty||annotationReviewStatus(current,'image')===(approved?'approved':'rejected'))return;writing.current=true;setBusy(true);setError('');try{
-    const updated=await reviewAnnotation(current.id,{kind:'image', approved,review_comment:comment});setCurrent(updated);setVersions(rows=>rows.map(a=>a.id===updated.id?updated:a));setNavigationReload(value=>value+1);
+    const updated=await reviewAnnotation(current.id,{kind:'image', approved,review_comment:comment,claim_token:session.token,expected_status:annotationReviewStatus(current,'image')});setCurrent(updated);setVersions(rows=>rows.map(a=>a.id===updated.id?updated:a));session.next?.();setNavigationReload(value=>value+1);
   }catch(error){fail(error);}finally{writing.current=false;setBusy(false);}};
   const go=(id:string,query=params)=>navigate(`/annotate/${id}?${query}`);
   const canApproveNext=!loading&&!busy&&!jumping&&(!!draft.skipped||(classification?!!draft.labels.length:
@@ -130,9 +138,10 @@ export default function ImageAnnotationWorkspace({asset,project,routeAssetId,cro
     try{
       const ann=dirty||!current||!hasImageAnnotation?await saveDraft():current;
       if(annotationReviewStatus(ann,'image')!=='approved'){
-        const updated=await reviewAnnotation(ann.id,{kind:'image', approved:true,review_comment:comment});
+        const updated=await reviewAnnotation(ann.id,{kind:'image', approved:true,review_comment:comment,claim_token:session.token,expected_status:annotationReviewStatus(ann,'image')});
         setCurrent(updated);setVersions(rows=>rows.map(row=>row.id===updated.id?updated:row));
       }
+      if(session.next){session.next();return;}
       const queue=neighbors??await getAssetNeighbors(asset.id,annotationLabel,reviewStatus,collectionId,{...attributeFilters,work_job_id:workJobId,image_kind:imageKind,crop_label:cropLabel,annotation_kind:'image'});setNeighbors(queue);
       if(queue.next_id)setReviewDestination({from:asset.id,to:queue.next_id});
       else {setNavigationReload(value=>value+1);notice.info('已通过，当前筛选已无下一张');}
@@ -267,6 +276,8 @@ export default function ImageAnnotationWorkspace({asset,project,routeAssetId,cro
       </AutoComplete>
       <Select aria-label="筛选属性状态" value={attributeState} style={{minWidth:190}} disabled={loading||dirty||busy||jumping||!attributeKey} options={[{value:'all',label:'全部（含尚未分析）'},{value:'analyzed',label:'已分析（含无法判断）'},{value:'known',label:'已确认值'},{value:'unknown',label:'无法判断'},{value:'missing',label:'尚未分析此属性'}]} onChange={attribute_state=>void filterQueue({attribute_state,...(['unknown','missing'].includes(attribute_state)?{attribute_value:undefined}:{})})}/>
     </Space>}
+    {readError&&<Alert type="error" showIcon title={readError} style={{marginBottom:16}}
+      action={<Button size="small" onClick={()=>setReadAttempt(n=>n+1)}>重试读取标注</Button>}/>}
     {error&&<Alert type="error" showIcon title={error} style={{marginBottom:16}}/>}
     {navigationError&&<Alert type="error" showIcon title={navigationError} action={<Button size="small" onClick={()=>setNavigationReload(value=>value+1)}>重试切图读取</Button>}/>}
     {collectionError&&<Alert type="error" showIcon title={collectionError} action={<Button size="small" onClick={()=>setCollectionReload(value=>value+1)}>重试图片集读取</Button>}/>}

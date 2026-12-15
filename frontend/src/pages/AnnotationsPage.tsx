@@ -10,6 +10,7 @@ import type { Project } from '../api/projects';
 import { getAsset } from '../api/assets';
 import type { WorkflowHistoryConfig } from '../api/projectWork';
 import AssetImage from '../components/AssetImage';
+import { ReviewProgress } from '../components/ReviewQueue';
 import ContinueAnnotation from '../components/ContinueAnnotation';
 import AnnotationLabelFilter from '../components/AnnotationLabelFilter';
 import JsonView from '../components/JsonView';
@@ -165,6 +166,7 @@ export default function AnnotationsPage() {
   const reviewUrl = (row: ReviewRow) => {
     const search = new URLSearchParams(params);
     search.set('from','review');
+    if (annotationReviewStatus(row,kind)==='pending') search.set('review_status','pending');
     search.set('kind',kind || (row.annotation_data.boxes ? 'detection' : 'image'));
     return `/annotate/${row.asset_id}?${search}`;
   };
@@ -258,8 +260,8 @@ export default function AnnotationsPage() {
       {project&&<>
         <div className="page-toolbar">
           <Space wrap>
-            {selectedBatch && status === 'pending'
-              ? rows.length > 0 && <Link to={reviewUrl(rows[0])}><Button type="primary">开始审核本批</Button></Link>
+            {reviewing && status === 'pending'
+              ? rows.length > 0 && <Link to={reviewUrl(rows[0])}><Button type="primary">{selectedBatch?'开始审核本批':'开始协同审核'}</Button></Link>
               : <ContinueAnnotation projectId={project.id} taskType={project.task_type} reviewSearch={annotationSearch.toString()}/>}
             {project.task_type==='vector'&&<Link to={`/annotate/project/${project.id}`}>向量匹配标注</Link>}
             {status!=='pending'&&<Link to={reviewLink(false)}>查看待审核 →</Link>}
@@ -278,6 +280,7 @@ export default function AnnotationsPage() {
           {admin&&<Link to={`/analytics?project_id=${project.id}`}>质量与效率</Link>}
         </div>
       </>}
+      {reviewing && status==='pending' && <ReviewProgress key={projectId} projectId={projectId}/>}
       {reviewing&&<>
       <div className="page-toolbar">
         <div className="page-toolbar-fields">

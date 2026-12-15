@@ -80,6 +80,12 @@ async def test_member_reviews_completed_outputs_during_preannotation(client,perm
     assert client.get('/api/assets',params=params,headers=reviewer).json()['total']==1
     nav=f'/api/assets/{current.asset_id}/neighbors'
     assert client.get(nav,params=query,headers=reviewer).json()['total']==1
+    claim_url='/api/annotations/review-claims/'
+    scope={'project_id':str(project.id),'work_job_id':str(job.id)}
+    claim=client.post(claim_url+'acquire',headers=reviewer,json=scope).json()
+    assert claim['asset_id']==str(current.asset_id)
+    assert client.post(claim_url+'acquire',headers=p['admin'],json=scope).json()['asset_id'] is None
+    assert client.post(claim_url+'release',headers=reviewer,json=claim).status_code==200
     review=client.post(f'/api/annotations/{current.id}/review',headers=reviewer,json={'approved':True,'kind':'detection'})
     assert review.status_code==200,review.text
     assert client.get(nav,params=query,headers=reviewer).json()['total']==0
@@ -377,3 +383,88 @@ async def test_shared_write_rechecks_membership_after_asset_lookup(client,permis
         else:
             await review(test_db,p['annotations'][0],p['asset'],True,None,2)
     assert error.value.status_code==404
+
+
+async def test_review_claims_separate_reviewers_and_protect_decisions(client,permissions,test_db):
+    p=permissions
+    assert assignments(client,p,[2,3]).status_code==200
+    url='/api/annotations/review-claims'
+    project=str(p['project'].id)
+    ann=p['annotations'][0]
+    path=f'/api/annotations/{ann.id}'
+    claim=dict(project_id=project,preferred_id=str(ann.asset_id))
+    def post(actor,action,data):
+        return client.post(f'{url}/{action}',headers=p[actor],json=data)
+    def stats():
+        return client.get(url+'/progress',params={'project_id':project},headers=p['user']).json()
+    asset=Asset(project_id=p['project'].id,original_name='negative.jpg',blob_path='negative.jpg',
+        content_hash='negative',file_size=10,source_type='upload',width=64,height=48,format='JPEG')
+    test_db.add(asset)
+    await test_db.flush()
+    negative=Annotation(asset_id=asset.id,annotation_data={'boxes':[],'negative':True},version=1,is_latest=True,review_status='pending')
+    test_db.add(negative)
+    await test_db.commit()
+    a=post('user','acquire',claim)
+    assert a.status_code==200,a.text
+    a=a.json()
+    assert a['asset_id']==str(ann.asset_id)
+    assert post('peer','acquire',{**claim,'q':'sample'}).json()['asset_id'] is None
+    b=post('peer','acquire',claim).json()
+    assert b['asset_id']==str(asset.id)
+    assert stats()['remaining']==2 and stats()['claimed']==2
+    assert post('user','renew',a).status_code==200
+    assert post('peer','renew',a).status_code==409
+    post('peer','release',a)
+    assert client.post(path+'/review',headers=p['peer'],json={'approved':True}).status_code==409
+    assert client.put(path,headers=p['peer'],json={'annotation_data':ann.annotation_data,'base_version':1}).status_code==409
+    assert client.post('/api/batch/annotations/approve',headers=p['peer'],json=[str(ann.id)]).status_code==409
+    assert client.post(path+'/review',headers=p['user'],json={'approved':True,'claim_token':a['token']}).status_code==200
+    assert client.post(path+'/review',headers=p['peer'],json={'approved':False}).status_code==409
+    assert client.post('/api/batch/annotations/reject',headers=p['peer'],json=[str(ann.id)]).status_code==409
+    assert client.put(path,headers=p['peer'],json={'annotation_data':ann.annotation_data,'base_version':1,'expected_status':'pending'}).status_code==409
+    assert post('peer','release',b).status_code==200
+    assert post('peer','renew',b).status_code==409
+    another=post('user','acquire',claim).json()
+    assert another['asset_id']==str(asset.id)
+    assert client.post(f'/api/annotations/{negative.id}/review',headers=p['user'],
+        json={'approved':False,'claim_token':another['token']}).status_code==200
+    assert stats()['remaining']==0 and stats()['claimed']==0
+    assert stats()['reviewers']==[{'username':'member2','count':2}]
+    assert post('user','acquire',claim).json()['asset_id'] is None
+
+
+async def test_stale_normal_review_is_rejected(client,permissions):
+    p=permissions
+    assert assignments(client,p,[2,3]).status_code==200
+    path=f"/api/annotations/{p['annotations'][0].id}/review"
+    assert client.post(path,headers=p['user'],json={'approved':True}).status_code==200
+    assert client.post(path,headers=p['peer'],json={'approved':False}).status_code==409
+
+
+async def test_review_expiry_stale_tab_and_assignment_revocation(client,permissions,test_db):
+    from datetime import datetime,timedelta
+    from models.annotation import ReviewClaim
+    p=permissions
+    url='/api/annotations/review-claims/'
+    project_id=str(p['project'].id)
+    scope={'project_id':project_id}
+    acquire=lambda actor:client.post(url+'acquire',headers=p[actor],json=scope)
+    assert acquire('user').status_code==404
+    assert client.get(url+'progress',headers=p['peer'],params=scope).status_code==404
+    assert assignments(client,p,[2,3]).status_code==200
+    old=acquire('user').json()
+    assert client.post(url+'acquire',headers=p['peer'],json={**scope,'work_job_id':str(uuid4())}).status_code==404
+    lease=await test_db.get(ReviewClaim,p['asset'].id)
+    lease.expires_at=datetime.utcnow()-timedelta(seconds=1)
+    await test_db.commit()
+    assert client.post(url+'renew',headers=p['user'],json=old).status_code==409
+    other=acquire('peer').json()
+    assert other['asset_id']==old['asset_id'] and other['token']!=old['token']
+    assert client.post(url+'release',headers=p['user'],json=old).status_code==200
+    assert acquire('user').json()['asset_id'] is None
+    assert client.post(f"/api/annotations/{p['annotations'][0].id}/review",headers=p['user'],
+        json={'approved':True,'claim_token':old['token']}).status_code==409
+    assert assignments(client,p,[2]).status_code==200
+    assert client.post(url+'renew',headers=p['peer'],json=other).status_code==404
+    assert client.post(url+'release',headers=p['peer'],json=other).status_code==200
+    assert acquire('user').json()['asset_id']==str(p['asset'].id)

@@ -19,7 +19,7 @@ from sqlalchemy.exc import DBAPIError
 from models import Asset, Project, Annotation, AnnotationEvent, User, LibraryImage
 from models.project_work import ProjectWorkJob, ProjectWorkItem, MatchQuery
 from schemas.model_service import ModelServiceConfig
-from services.annotations import IMAGE_FIELDS, save_annotation, record_event, register_detection_labels, review
+from services.annotations import active_claim, IMAGE_FIELDS, save_annotation, record_event, register_detection_labels, review
 from services.image_library import iter_id_conditions
 from models.automation import AutomationItem
 from services.automation_review import audit_image, auto_pass, is_helmet_pair
@@ -603,7 +603,7 @@ async def finish_detection_annotation(db,work,project,asset,result):
     evidence=result['evidence']
     pending_automation=await db.scalar(select(AutomationItem.id).where(AutomationItem.annotation_id==current.id,
         AutomationItem.annotation_version==current.version,AutomationItem.status=='needs_review').limit(1))
-    if result['approved'] and not pending_automation:
+    if result['approved'] and not pending_automation and not await active_claim(db,asset.id):
         await review(db,current,asset,True,'AI审核通过：'+result['reason'],work['user_id'],source='ai',kind='detection')
         result['reason']='AI 审核通过：'+result['reason']
     else:
