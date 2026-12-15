@@ -28,7 +28,11 @@ import { useCurrentUser } from '../components/currentUser';
 
 type Event = { id: string; action: string; user_id: number; created_at: string; detail: { version?: number; source?: string; comment?: string } };
 
-export default function DetectionWorkspace({initial,cropLabels,imageView,setImageView}:{initial:{asset:Asset;project:Project};cropLabels:string[];imageView:ImageView;setImageView:(view:ImageView)=>void}) {
+type ToolMode = DetectionTool | 'focus';
+export default function DetectionWorkspace({initial,cropLabels,imageView,setImageView,mode,setTool,pointName,setPointName}:{
+  initial:{asset:Asset;project:Project};cropLabels:string[];imageView:ImageView;setImageView:(view:ImageView)=>void;
+  mode:ToolMode;setTool:(mode:ToolMode)=>void;pointName?:string;setPointName:(name:string|undefined)=>void;
+}) {
   const { message: notice, modal } = App.useApp();
   const { assetId = '' } = useParams();
   const navigate = useNavigate();
@@ -67,9 +71,7 @@ export default function DetectionWorkspace({initial,cropLabels,imageView,setImag
   const { boxes, negative } = draft.present;
   const [selectedIndex, setSelected] = useState(-1);
   const [label, setLabel] = useState('');
-  const [mode, setTool] = useState<DetectionTool | 'focus'>('draw');
   const tool = mode === 'focus' ? 'keypoint' : mode;
-  const [pointName,setPointName]=useState<string>();
   const [keypointInput,setKeypointInput]=useState<string[]>([]);
   const dirty = JSON.stringify(draft.present) !== JSON.stringify(baseline);
   const [drawing, setDrawing] = useState(false);

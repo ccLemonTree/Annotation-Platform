@@ -6,6 +6,7 @@ import { getAsset,type Asset } from '../api/assets';
 import { getCachedProject,getProject,type Project } from '../api/projects';
 import ReviewQueue from '../components/ReviewQueue';
 import DetectionWorkspace from './DetectionWorkspace';
+import type { DetectionTool } from '../components/detectionEditor';
 import ImageAnnotationWorkspace from './ImageAnnotationWorkspace';
 import ProjectWorkflow from '../components/ProjectWorkflow';
 import { useCurrentUser } from '../components/currentUser';
@@ -22,6 +23,10 @@ export default function AnnotationWorkspace(){
   const [options,setOptions]=useState<{projectId:string;values:Record<string,string[]>;error?:string}>(),[optionsReload,setOptionsReload]=useState(0);
   const [cropCategories,setCropCategories]=useState<{projectId:string;labels:string[]}>();
   const projectId=data?.project.id,attributeSchema=JSON.stringify(data?.project.label_schema?.object_attributes);
+  // ReviewQueue unmounts the editor while reserving the next image.
+  const [detectionMode,setTool]=useState<DetectionTool | 'focus'>('draw');
+  const [pointName,setPointName]=useState<string>();
+  useEffect(()=>{setTool('draw');setPointName(undefined);},[projectId]);
   const taskType=data?.project.task_type;
   const mode=taskType==='detection'?'detection':'image';
   const cropLabels=cropCategories?.projectId===projectId?cropCategories?.labels||[]:[];
@@ -53,7 +58,9 @@ export default function AnnotationWorkspace(){
   else if(data.asset.id===assetId&&data.project.label_schema?.annotation_scope==='crops'&&data.asset.source_type!=='model_crop')content=<div className="annotation-stage-status"><Alert type="info" title="此项目仅标注裁剪图，原图不在标注队列中" action={<Link to={admin?`/projects/${data.project.id}/images`:'/annotations'}>{admin?'选择项目裁剪图':'返回标注项目'}</Link>}/><AnnotationFullscreenButton/></div>;
   else if(taskType==='segmentation')content=<Alert type="info" title="图像分割标注暂不支持"/>;
   else content=<><ProjectWorkflow project={data.project} active="annotate"/>
-    {mode==='image'?<ImageAnnotationWorkspace {...data} routeAssetId={assetId} cropLabels={cropLabels} imageView={imageView} setImageView={setImageView} suggestions={options?.projectId===projectId?options?.values:{}} suggestionsError={options?.projectId===projectId?options?.error:undefined} onRefreshSuggestions={()=>setOptionsReload(v=>v+1)}/>:<DetectionWorkspace initial={data} cropLabels={cropLabels} imageView={detectionView} setImageView={setDetectionView}/>}</>;
+    {mode==='image'?<ImageAnnotationWorkspace {...data} routeAssetId={assetId} cropLabels={cropLabels} imageView={imageView} setImageView={setImageView} suggestions={options?.projectId===projectId?options?.values:{}} suggestionsError={options?.projectId===projectId?options?.error:undefined} onRefreshSuggestions={()=>setOptionsReload(v=>v+1)}/>:
+      <DetectionWorkspace initial={data} cropLabels={cropLabels} imageView={detectionView} setImageView={setDetectionView}
+        mode={detectionMode} setTool={setTool} pointName={pointName} setPointName={setPointName}/>}</>;
   if (data && assetId && params.get('review_status')==='pending' && taskType!=='segmentation' && error?.id!==assetId) {
     content=<ReviewQueue assetId={assetId} projectId={data.project.id}>{content}</ReviewQueue>;
   }
