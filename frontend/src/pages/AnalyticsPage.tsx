@@ -4,26 +4,26 @@ import { Alert, Button, Card, Col, DatePicker, Popover, Row, Segmented, Select, 
 import { isAxiosError } from 'axios';
 import dayjs from 'dayjs';
 import { getAnalytics } from '../api/analytics';
-import type { Analytics, AnalyticsFilters, OperationKind } from '../api/analytics';
+import type { Analytics, AnalyticsFilters, Effort, OperationKind } from '../api/analytics';
 import { getProjects, type Project } from '../api/projects';
 
-const duration = (seconds: number | null) => {
-  if (seconds == null) return '未采集';
-  if (seconds < 1) return '不足 1 秒';
-  if (seconds < 60) return Math.round(seconds) + ' 秒';
-  const minutes = Math.round(seconds / 60);
-  return minutes < 60 ? (seconds/60).toFixed(1) + ' 分钟' : Math.floor(minutes / 60) + ' 小时 ' + minutes % 60 + ' 分';
+const countText = (value:number) => value.toLocaleString('zh-CN');
+const duration = (seconds:number) => {
+  if (!seconds) return '—';
+  if (seconds < 1) return '< 00:00:01';
+  const total = Math.round(seconds);
+  return [Math.floor(total/3600), Math.floor(total/60)%60, total%60]
+    .map(part=>String(part).padStart(2,'0')).join(':');
 };
 const operationNames = {review:'纯审核', combined:'标注并审核', annotation:'单独标注'};
 const kinds = ['review','combined','annotation'] as const;
 const rate = (count:number, seconds:number) => count && seconds ? (count*3600/seconds).toFixed(1)+' 次/小时' : '—';
-const hours = (seconds:number) => seconds ? duration(seconds) : '—';
 
 function Workload({workload:w, efficiency:e}: Pick<Analytics, 'workload'|'efficiency'>) {
   const [mode,setMode]=useState<OperationKind>('review');
   const totals=e.operations;
   const current=totals[mode];
-  const tableWidth=mode==='annotation'?970:1090;
+  const tableWidth=mode==='annotation'?970:1100;
   const measured=kinds.reduce((sum,key)=>sum+totals[key].measured_seconds,0);
   const estimated=kinds.reduce((sum,key)=>sum+totals[key].estimated_seconds,0);
   const rows=e.users.flatMap(user=>user.operations && user.operations[mode].count
@@ -37,10 +37,10 @@ function Workload({workload:w, efficiency:e}: Pick<Analytics, 'workload'|'effici
         <Col xs={12} md={8} xl={4}><Statistic title="人工返工（次）" value={w.rework_events}/></Col>
       </Row>
       <Typography.Paragraph style={{margin:'18px 0 6px'}}>
-        实测工时 <strong>{hours(measured)}</strong>　历史估算 <strong>{hours(estimated)}</strong>
+        实测工时 <strong>{duration(measured)}</strong>　历史估算工时 <strong>{duration(estimated)}</strong>（时:分:秒）
       </Typography.Paragraph>
       <Typography.Text type="secondary">
-        人工保存 {w.human_annotation_events} 次（{w.human_annotation_images} 张），审核 {w.human_review_events} 次（{w.human_review_images} 张）。
+        人工保存 {countText(w.human_annotation_events)} 次（{countText(w.human_annotation_images)} 张），审核 {countText(w.human_review_events)} 次（{countText(w.human_review_images)} 张）。
         保存并审核只计一次操作。同一张图片由多人处理或重复提交，实际处理图片总数只计一张。
       </Typography.Text>
     </Card>
@@ -55,35 +55,39 @@ function Workload({workload:w, efficiency:e}: Pick<Analytics, 'workload'|'effici
         <Col xs={12} md={8} xl={5}><Statistic title={operationNames[mode]+'（次）'} value={current.count}/></Col>
         <Col xs={12} md={8} xl={5}><Statistic title="实测次数" value={current.measured_count}/></Col>
         <Col xs={12} md={8} xl={5}><Statistic title="估算次数" value={current.estimated_count}/></Col>
-        <Col xs={12} md={8} xl={4}><Statistic title="无工时记录（次）" value={current.untracked}/></Col>
+        <Col xs={12} md={8} xl={4}><Statistic title="未计时（次）" value={current.untracked}/></Col>
       </Row>
+      {current.count>0 && current.measured_count===0 && <Alert showIcon type="info" style={{marginBottom:12}}
+        title="此类操作暂无实测工时，实测效率显示为“—”。未计时的操作只计次数。"/>}
       <Table key={mode} size="small" rowKey="user_id" dataSource={rows} scroll={{x:tableWidth}} pagination={{pageSize:10,hideOnSinglePage:true}}
         locale={{emptyText:'当前范围没有'+operationNames[mode]+'记录'}} columns={[
           {title:'成员',dataIndex:'username',fixed:'start',width:96},
-          {title:'处理图片（张）',dataIndex:'images',width:135,sorter:(a,b)=>a.images-b.images},
-          {title:'总次数',dataIndex:'count',sorter:(a,b)=>a.count-b.count,defaultSortOrder:'descend'},
-          ...(mode==='annotation'?[]:[{title:'通过',dataIndex:'approved',width:60},{title:'驳回',dataIndex:'rejected',width:60}]),
-          {title:'实测',children:[
-            {title:'次数',dataIndex:'measured_count',width:62},
-            {title:'工时',dataIndex:'measured_seconds',render:hours},
-            {title:'效率',width:112,render:(_,r)=>rate(r.measured_count,r.measured_seconds)},
-          ]},
-          {title:'历史估算',children:[
-            {title:'次数',dataIndex:'estimated_count',width:62},
-            {title:'工时',dataIndex:'estimated_seconds',render:hours},
-            {title:'效率',width:112,render:(_,r)=>rate(r.estimated_count,r.estimated_seconds)},
-          ]},
-          {title:'无工时（次）',dataIndex:'untracked',width:95},
+          {title:'处理图片（张）',dataIndex:'images',align:'right',width:130,render:countText,sorter:(a,b)=>a.images-b.images},
+          {title:'总次数',dataIndex:'count',align:'right',width:92,render:countText,sorter:(a,b)=>a.count-b.count,defaultSortOrder:'descend'},
+          ...(mode==='annotation'?[]:[
+            {title:'通过',dataIndex:'approved',width:65,align:'right' as const,render:countText},
+            {title:'驳回',dataIndex:'rejected',width:65,align:'right' as const,render:countText},
+          ]),
+          ...(['measured','estimated'] as const).map(source=>({
+            title:source==='measured'?'实测':'历史估算',align:'center' as const,
+            children:[
+              {title:'次数',dataIndex:source+'_count',width:68,align:'right' as const,render:countText},
+              {title:'工时',dataIndex:source+'_seconds',width:94,align:'right' as const,render:duration},
+              {title:'效率',width:120,align:'right' as const,
+                render:(_:unknown,r:Effort)=>rate(r[`${source}_count`],r[`${source}_seconds`])},
+            ],
+          })),
+          {title:'未计时',dataIndex:'untracked',width:75,align:'right',render:countText},
         ]}/>
       <Typography.Paragraph type="secondary" style={{margin:'14px 0 0'}}>
-        实测从图片就绪开始，到提交为止。历史按同人同项目的相邻操作间隔估算，可能包含加载等待。
-        首次操作或间隔超过 60 秒的历史操作只计工作量。两种效率分别计算。
+        工时统一显示为时、分、秒。实测效率 = 实测次数 × 3,600 ÷ 实测总秒数。历史估算用同一公式，只用可估算的次数和秒数。
+        <br/>实测从图片就绪到提交，切到后台或空闲 60 秒暂停。历史按同一成员在同一项目的相邻操作间隔估算，可能包含加载等待。
       </Typography.Paragraph>
     </Card>
     <Card title="模型与其他操作" size="small">
       <Space wrap size="large">
-        <span>模型生成 {w.automatic_annotation_events} 次</span><span>自动审核结论 {w.automatic_review_events} 次</span>
-        <span>导入 {w.import_events} 次</span><span>批处理 {w.batch_events} 次</span><span>来源未知 {w.unknown_events} 次</span>
+        <span>模型生成 {countText(w.automatic_annotation_events)} 次</span><span>自动审核结论 {countText(w.automatic_review_events)} 次</span>
+        <span>导入 {countText(w.import_events)} 次</span><span>批处理 {countText(w.batch_events)} 次</span><span>来源未知 {countText(w.unknown_events)} 次</span>
       </Space>
     </Card>
   </Space>;

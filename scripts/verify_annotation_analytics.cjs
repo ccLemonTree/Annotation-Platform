@@ -12,7 +12,7 @@ async function verify(page, origin = 'http://127.0.0.1:5178') {
   page.on('response', res => { if (res.status() >= 400) networkErrors.push(`${res.status()} ${res.url()}`); });
   const projectId = 'a0000000-0000-4000-8000-000000000001';
   const assetId = 'b0000000-0000-4000-8000-000000000001';
-  let role = 'admin', timed = false, failAnalytics = false;
+  let role = 'admin', timed = false, failAnalytics = false, historical = false;
   const project = { id: projectId, project_name: '分析验收项目', tenant_id: 1,
     task_type: 'detection', status: 'active', label_schema: { labels: ['人'] } };
   const asset = { id: assetId, project_id: projectId, original_name: 'fixture.png', width: 64, height: 48,
@@ -24,19 +24,34 @@ async function verify(page, origin = 'http://127.0.0.1:5178') {
   const operations=()=>{
     const metric=(count,measured,estimated)=>({count,images:Math.max(1,count-1),approved:0,rejected:0,measured_count:timed&&measured?1:0,
       measured_seconds:timed?measured:0,estimated_count:1,estimated_seconds:estimated,untracked:count-(timed&&measured?2:1)});
+    if(historical){
+      const empty={count:0,images:0,approved:0,rejected:0,measured_count:0,measured_seconds:0,estimated_count:0,estimated_seconds:0,untracked:0};
+      const combined={...empty};
+      for(const row of historyRows)for(const key of Object.keys(combined))combined[key]+=row.operations.combined[key];
+      return {review:empty,combined,annotation:empty};
+    }
     return {review:metric(2,15,5),combined:metric(1,0,10),annotation:metric(6,45,20)};
   };
+  const historyRows=[
+    {username:'成员 A',count:2819,images:2817,estimated_count:2811,estimated_seconds:16768.308064},
+    {username:'成员 B',count:83,images:83,estimated_count:78,estimated_seconds:858.313817},
+  ].map(({username,...stats},index)=>({
+    user_id:index+1,username,operations:{combined:{...stats,approved:stats.count,rejected:0,
+      measured_count:0,measured_seconds:0,untracked:stats.count-stats.estimated_count}},
+  }));
   const fixture = () => ({
     quality: { total: 3, approved: 1, rejected: 1, pending: 1, negative_samples: 1,
       sources: { manual: 2, model: 1, unknown: 0 }, review_origins: { human: 1, automatic: 1, unknown: 0 },
       process_pass_rate: .5, categories: [{ label: '人', boxes: 5, assets: 2 }] },
-    workload: { human_processed_images: 7, human_annotation_images: 6, human_review_images: 2, import_events: 5, batch_events: 4, human_annotation_events: 7, automatic_annotation_events: 12, human_review_events: 3,
+    workload: historical ? {human_processed_images:2900,human_annotation_images:2900,human_review_images:2900,human_annotation_events:2902,
+      automatic_annotation_events:0,human_review_events:2902,automatic_review_events:0,rework_events:0,unknown_events:0,import_events:0,batch_events:0}
+      : { human_processed_images: 7, human_annotation_images: 6, human_review_images: 2, import_events: 5, batch_events: 4, human_annotation_events: 7, automatic_annotation_events: 12, human_review_events: 3,
       automatic_review_events: 9, rework_events: 2, unknown_events: 0 },
     efficiency: { operations: operations(), timing_status: timed ? 'collected' : 'not_collected', active_seconds: timed ? 60 : null,
       annotation_seconds: timed ? 45 : null, review_seconds: timed ? 15 : null,
       timed_annotation_events: timed ? 1 : 0, timed_review_events: timed ? 1 : 0,
       annotation_per_hour: timed ? 80 : null, review_per_hour: timed ? 240 : null,
-      users: timed ? [{ operations:operations(), user_id: 1, approved_events: 2, rejected_events: 1, annotation_images: 6, review_images: 2, username: 'fixture', active_seconds: 60, annotation_seconds: 45, review_seconds: 15,
+      users: historical ? historyRows.map(row=>({...row,operations:{...operations(),...row.operations}})) : timed ? [{ operations:operations(), user_id: 1, approved_events: 2, rejected_events: 1, annotation_images: 6, review_images: 2, username: 'fixture', active_seconds: 60, annotation_seconds: 45, review_seconds: 15,
         annotation_events: 7, review_events: 3, timed_annotation_events: 1, timed_review_events: 1,
         annotation_per_hour: 80, review_per_hour: 240 }] : [] },
     definitions: { quality: '当前流程不是独立测试集准确率。', workload: '人工与自动事件分别计数。',
@@ -111,6 +126,9 @@ async function verify(page, origin = 'http://127.0.0.1:5178') {
     assert.equal(await stat('本类处理图片（张）'),'1');
     assert.deepEqual((await page.locator('tbody tr[data-row-key]').first().locator('td').allTextContents()).slice(0,3),['fixture','1','2']);
     assert(!((await page.locator('body').innerText()).includes('笔')));
+    const cells=()=>page.locator('tbody tr[data-row-key]').first().locator('td').allTextContents();
+    assert.ok((await cells()).includes('00:00:15'), 'short measured duration should use HH:mm:ss');
+    assert.ok((await cells()).includes('00:00:05'), 'estimated duration must use the same format');
     checks.push('distinct images and operation counts appear separately for the scope and each reviewer');
     await page.getByPlaceholder('不限开始日期').click();
     await page.getByText('近 7 天',{exact:true}).click();
@@ -136,6 +154,17 @@ async function verify(page, origin = 'http://127.0.0.1:5178') {
     await page.getByText('统计读取失败，请重试',{exact:true}).waitFor();
     assert.equal(await page.getByRole('cell',{name:'240.0 次/小时',exact:true}).count(),0);
     failAnalytics=false;
+    historical=true;
+    await page.getByRole('button',{name:/^重\s*试$/}).click();
+    await page.getByText('标注并审核',{exact:true}).click();
+    await page.getByRole('cell',{name:'603.5 次/小时',exact:true}).waitFor();
+    assert.deepEqual((await cells()).slice(-7),['0','—','—','2,811','04:39:28','603.5 次/小时','8']);
+    await page.getByText(/此类操作暂无实测工时/).waitFor();
+    await page.getByRole('cell',{name:'00:14:18',exact:true}).waitFor();
+    await page.getByRole('cell',{name:'327.2 次/小时',exact:true}).waitFor();
+    await page.waitForTimeout(350);
+    await page.screenshot({path:path.resolve(__dirname,'../output/playwright/analytics-estimated.png'),fullPage:true});
+    checks.push('historical hours, absent samples and exact rate denominator');
     role='annotator';
     await page.goto(`${origin}/annotate/${assetId}?from=annotation&review_status=pending`);
     await page.getByText(/自动计时中/).waitFor();
