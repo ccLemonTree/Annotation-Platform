@@ -1,6 +1,7 @@
 """Short, renewable reservations for the existing project review queue."""
 from datetime import datetime, timedelta
 from uuid import UUID, uuid4
+from typing import Literal
 
 from fastapi import APIRouter, Depends, HTTPException
 from pydantic import BaseModel
@@ -18,6 +19,7 @@ from schemas.object_attributes import AttributeFilters
 from schemas.annotation import Queue, AnnotationResponse
 from services.project_work import prioritize_review
 from services.annotation_scope import eligible_assets
+from services.project_workflow import dataset_scope
 
 router = APIRouter(prefix='/review-claims')
 TTL = timedelta(minutes=5)
@@ -111,16 +113,18 @@ async def release(data: Reservation, db: AsyncSession = Depends(get_db_session),
 
 
 @router.get('/progress')
-async def progress(project_id: UUID, db: AsyncSession = Depends(get_db_session), user: User = Depends(get_current_user)):
+async def progress(project_id: UUID, db: AsyncSession = Depends(get_db_session), user: User = Depends(get_current_user),
+                   work_job_id: UUID | None = None, image_kind: Literal['all','originals','crops'] = 'all'):
     project = await scoped_project(db, project_id, user.tenant_id)
     kind = 'detection' if project.task_type == 'detection' else 'image'
+    scope = await dataset_scope(db, project, work_job_id, image_kind)
     state = Annotation.status_for_query(kind)
     rows = (await db.execute(select(state, User.username, func.count(), func.count(ReviewClaim.asset_id))
         .select_from(Annotation).join(Asset, Asset.id == Annotation.asset_id)
         .outerjoin(User, and_(User.id == Annotation.reviewer_id, User.tenant_id == user.tenant_id))
         .outerjoin(ReviewClaim, and_(ReviewClaim.asset_id == Asset.id, ReviewClaim.expires_at > datetime.utcnow()))
         .where(Annotation.project_id == project.id, Annotation.is_latest.is_(True),
-               Annotation.has_project_format(project.task_type), eligible_assets(project))
+               Annotation.has_project_format(project.task_type), eligible_assets(project), *scope)
         .group_by(state, User.username))).all()
     counts = {}
     remaining = claimed = 0

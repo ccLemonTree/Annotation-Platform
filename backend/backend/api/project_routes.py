@@ -26,6 +26,7 @@ from models import (
     ValidationSet,
 )
 from services.annotation_scope import eligible_assets
+from services.project_workflow import dataset_scope
 
 from database import get_db_session as get_db
 from models import User, Project
@@ -99,6 +100,20 @@ async def set_assignments(project_id:UUID,request:ProjectAssignments,db:AsyncSes
     db.add_all([ProjectMember(project_id=project_id,user_id=id) for id in ids])
     await db.commit()
     return {'user_ids':ids}
+
+
+@router.get('/{project_id}/annotation-scopes')
+async def annotation_scopes(project_id: UUID, db: AsyncSession = Depends(get_db), user: User = Depends(get_current_superuser)):
+    project = await scoped_project(db, project_id, user.tenant_id)
+    job = ProjectWorkJob
+    rows = await db.execute(select(job.id, job.operation, job.options['workflow_name'].as_string(),
+        job.options['title'].as_string(), job.options['workflow_step'].as_integer(), job.created_at)
+        .where(job.project_id==project.id, job.options['workflow_id'].as_string().is_not(None),
+               job.options['batch_root'].as_string().is_(None),
+               job.options['queue_deleted'].as_boolean().is_not(True))
+        .order_by(job.created_at.desc(), job.id.desc()))
+    return [dict(id=id, operation=op, name=name, title=title, step=step, created_at=created)
+            for id,op,name,title,step,created in rows]
 
 
 @router.get('/{project_id}/preannotation-batches')
@@ -475,10 +490,12 @@ async def delete_project(
     return None
 
 
-@router.get("/{project_id}/stats", response_model=ProjectStats)
+@router.get("/{project_id}/stats", response_model=ProjectStats, response_model_exclude_unset=True)
 async def get_project_stats(
     project_id: UUID,
     scope:Literal['all','annotation']='all',
+    work_job_id: UUID | None = None,
+    image_kind: Literal['all','originals','crops'] = 'all',
     tenant_id: int = Depends(get_tenant_id),
     db: AsyncSession = Depends(get_db),
     current_user: User = Depends(get_current_user)
@@ -499,11 +516,20 @@ async def get_project_stats(
             detail="无权访问此项目"
         )
 
-    if scope=='annotation':
-        statuses=(await db.execute(select(Asset.annotation_status,func.count()).where(
-            Asset.project_id==project.id,eligible_assets(project)).group_by(Asset.annotation_status))).all()
-        counts=dict(statuses);total=sum(counts.values());annotated=counts.get('completed',0)+counts.get('reviewed',0);reviewed=counts.get('reviewed',0)
+    if scope=='annotation' or work_job_id or image_kind!='all':
+        conditions=await dataset_scope(db,project,work_job_id,image_kind)
+        kind='detection' if project.task_type=='detection' else 'image'
+        state=Annotation.status_for_query(kind)
+        # Count the latest version for this task, even when the asset summary is stale.
+        total,annotated,reviewed,pending,rejected=(await db.execute(
+            select(func.count(Asset.id),func.count(Annotation.id),
+                   func.count().filter(state=='approved'),func.count().filter(state=='pending'),
+                   func.count().filter(state=='rejected'))
+            .select_from(Asset).outerjoin(Annotation,(Annotation.asset_id==Asset.id)
+                & Annotation.is_latest.is_(True) & Annotation.has_project_format(project.task_type))
+            .where(Asset.project_id==project.id,eligible_assets(project),*conditions))).one()
         return ProjectStats(project_id=project.id,total_assets=total,annotated_count=annotated,reviewed_count=reviewed,
+            pending_count=pending,rejected_count=rejected,work_job_id=work_job_id,image_kind=image_kind,
             annotation_progress=100*annotated/total if total else 0,review_progress=100*reviewed/total if total else 0)
     # 计算进度
     annotation_progress = (project.annotated_count / project.total_assets * 100) if project.total_assets > 0 else 0

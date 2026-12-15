@@ -4,6 +4,7 @@ import { Link, useNavigate, useSearchParams } from 'react-router-dom';
 import apiClient, { API_BASE_URL } from '../api/client';
 
 import type { Annotation, NextClaim, Reservation } from '../api/annotations';
+import { datasetScope } from '../api/projects';
 import { preloadAsset } from '../api/assets';
 import { preloadImageBlob } from '../utils/imageBlobCache';
 
@@ -16,13 +17,16 @@ const Session = createContext<{
 export const useReviewQueue = () => useContext(Session);
 
 export function ReviewProgress({projectId,revision}: {projectId: string;revision?: string}) {
+  const [params]=useSearchParams();
+  const {work_job_id,image_kind}=datasetScope(params);
+  const scoped=!!work_job_id||image_kind!=='all';
   const [progress,setProgress] = useState<Progress>();
   useEffect(() => {
     let active = true;
     let timer: number;
     const refresh = async () => {
       try {
-        const result = await apiClient.get<Progress>(url + '/progress', { params: { project_id: projectId }, skipErrorToast:true });
+        const result = await apiClient.get<Progress>(url + '/progress', { params: { project_id: projectId,work_job_id,image_kind }, skipErrorToast:true });
         if (active) setProgress(result.data);
       } catch {
         if (active) setProgress(undefined);
@@ -32,9 +36,9 @@ export function ReviewProgress({projectId,revision}: {projectId: string;revision
     };
     timer = window.setTimeout(refresh, 250);
     return () => { active=false; clearTimeout(timer); };
-  }, [projectId,revision]);
+  }, [projectId,revision,work_job_id,image_kind]);
   return progress ? <Space wrap size="small" aria-label="项目协同审核进度">
-    <Typography.Text strong>项目待审 {progress.remaining}</Typography.Text>
+    <Typography.Text strong>{scoped?'范围待审':'项目待审'} {progress.remaining}</Typography.Text>
     <Typography.Text type="secondary">已领取 {progress.claimed}</Typography.Text>
     {progress.reviewers.map(row => <Tag key={row.username}>{row.username} 已审 {row.count}</Tag>)}
   </Space> : null;

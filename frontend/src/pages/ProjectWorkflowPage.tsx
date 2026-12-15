@@ -1,10 +1,10 @@
 import { lazy, Suspense, useEffect, useState } from 'react';
 import { Link, useParams, useSearchParams } from 'react-router-dom';
 import { Alert, Button, Card, Space, Spin } from 'antd';
-import { getCachedProject, getProject, type Project } from '../api/projects';
+import { getCachedProject, getProject, datasetScope, type Project } from '../api/projects';
 import ProjectWorkflow from '../components/ProjectWorkflow';
 import ProjectExport from '../components/ProjectExport';
-import type { ExportScope } from '../components/ProjectExport';
+import DatasetScopeBar from '../components/DatasetScopeBar';
 import ImageAnnotationExport from '../components/ImageAnnotationExport';
 import FrozenDatasetList from '../components/FrozenDatasetList';
 import type { AttributeSchema } from '../api/objectAttributes';
@@ -16,11 +16,9 @@ const AutomationReviewQueue = lazy(() => import('../components/automation/Automa
 
 export default function ProjectWorkflowPage({stage}:{stage:'deliver'|'test'|'capture'|'automation'|'review'}) {
   const {projectId}=useParams();
-  const [params,setParams]=useSearchParams();
-  const imageKind=params.get('image_kind');
-  const scope:ExportScope={work_job_id:params.get('work_job_id')||undefined,image_kind:imageKind==='crops'||imageKind==='originals'?imageKind:'all'};
-  const scoped=!!scope.work_job_id||scope.image_kind!=='all';
-  const scopeName={all:'原图与裁剪图',originals:'仅原图',crops:'仅裁剪图'}[scope.image_kind];
+  const [params]=useSearchParams();
+  const scope=datasetScope(params);
+  const scopeKey=JSON.stringify([projectId,scope]);
   const [result,setResult]=useState<{id:string;project?:Project;failed?:boolean} | undefined>(()=>{
     const project=projectId?getCachedProject(projectId):undefined;
     return project?{id:project.id,project}:undefined;
@@ -47,10 +45,9 @@ export default function ProjectWorkflowPage({stage}:{stage:'deliver'|'test'|'cap
     <ProjectWorkflow project={project} active={stage==='capture'?'images':stage==='deliver'?'deliver':stage==='review'?'review':'prepare'}/>
     <Suspense fallback={<div role="status"><Spin /> 正在加载项目内容…</div>}>{stage==='capture'?<SmartEyePage embeddedProject={project}/>:stage==='automation'?<AutomationPage embeddedProject={project}/>:stage==='review'?<AutomationReviewQueue projectId={project.id}/>:<Space orientation="vertical" size="middle" style={{width:'100%'}}>
       <Card title="导出与冻结数据" id="freeze-data"><p className="workspace-help">先确认图片范围和标注版本，再冻结数据。下方训练任务选择已经冻结的版本。</p>
-        {scoped&&<Alert style={{marginBottom:12}} type="info" title={`${scope.work_job_id?`工作流步骤 ${scope.work_job_id.slice(0,8)} 的结果`:'项目图片'} · ${scopeName}`}
-          action={<Button size="small" onClick={()=>setParams({})}>切换到全部项目图片</Button>}/>}
-        <Space wrap>{project.task_type==='detection'?<ProjectExport projectId={project.id} scope={scope} hasKeypoints={!!project.label_schema?.keypoints?.length} onFrozen={freezeQueued}/>:
-          project.task_type!=='segmentation'&&<ImageAnnotationExport projectId={project.id} taskType={project.task_type} scope={scope}
+        <DatasetScopeBar key={project.id} project={project} refresh={snapshotRevision}/>
+        <Space wrap>{project.task_type==='detection'?<ProjectExport key={scopeKey} projectId={project.id} scope={scope} hasKeypoints={!!project.label_schema?.keypoints?.length} onFrozen={freezeQueued}/>:
+          project.task_type!=='segmentation'&&<ImageAnnotationExport key={scopeKey} projectId={project.id} taskType={project.task_type} scope={scope}
             onFrozen={snapshotsChanged} classificationMode={project.label_schema?.classification_mode}
             attributeSchema={project.task_type==='classification'?undefined:project.label_schema?.object_attributes as AttributeSchema|undefined}/>}</Space></Card>
       <FrozenDatasetList key={`snapshots-${project.id}`} projectId={project.id} revision={snapshotRevision} onDeleted={snapshotsChanged}

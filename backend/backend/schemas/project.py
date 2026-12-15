@@ -2,7 +2,7 @@
 项目相关的数据模型
 """
 from pydantic import BaseModel, Field, ConfigDict, field_validator, model_validator, StrictInt
-from typing import Annotated, Optional
+from typing import Annotated, Optional, Literal
 from datetime import datetime
 from uuid import UUID
 from models.project import TaskType, ProjectStatus
@@ -118,6 +118,10 @@ class ProjectStats(BaseModel):
     total_assets: int
     annotated_count: int
     reviewed_count: int
+    pending_count: int = 0
+    rejected_count: int = 0
+    work_job_id: UUID | None = None
+    image_kind: Literal['all','originals','crops'] = 'all'
     annotation_progress: float = Field(..., description="标注进度百分比")
     review_progress: float = Field(..., description="复核进度百分比")
 

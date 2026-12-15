@@ -97,29 +97,33 @@ def simple_split(rows, labels, mode, ratios, budgets, groups=None):
             empty_requested_splits=[name for name in ('train','val','test') if ratios[name]>0 and name not in splits.values()])
     return result
 
-async def export_rows(db, project, approved_only, lock=True, *, scope=()):
+async def export_rows(db, project, approved_only, lock=True, *, scope=(), excluded_counts=None):
     query=select(Asset,Annotation).outerjoin(Annotation,
         (Annotation.asset_id==Asset.id)&(Annotation.is_latest==true())).where(
         Asset.project_id==project.id,eligible_assets(project),*scope).order_by(Asset.id)
     rows, excluded = [], []
     allowed_statuses = ('approved',) if approved_only else ('approved', 'pending')
+    def collect(asset, ann):
+        if ann is None or 'boxes' not in ann.annotation_data:
+            reason = 'unannotated'
+        elif ann.status_for('detection') not in allowed_statuses:
+            reason = ann.status_for('detection') or 'other'
+        elif any('yolo_class_id' in box for box in ann.annotation_data['boxes']):
+            reason = 'unmapped'
+        else:
+            detection_boxes(ann.annotation_data, asset.width, asset.height)
+            rows.append((asset, ann))
+            return
+        excluded.append(str(asset.id))
+        if excluded_counts is not None:
+            excluded_counts[reason] += 1
+
     if lock:
-        iterable = (await db.execute(query.with_for_update(of=Asset))).all()
-        for asset, ann in iterable:
-            if (ann is None or 'boxes' not in ann.annotation_data or ann.status_for('detection') not in allowed_statuses
-                    or any('yolo_class_id' in box for box in ann.annotation_data['boxes'])):
-                excluded.append(str(asset.id))
-            else:
-                detection_boxes(ann.annotation_data, asset.width, asset.height)
-                rows.append((asset, ann))
+        for asset, ann in (await db.execute(query.with_for_update(of=Asset))).all():
+            collect(asset, ann)
     else:
         async for asset, ann in await db.stream(query.execution_options(yield_per=2000)):
-            if (ann is None or 'boxes' not in ann.annotation_data or ann.status_for('detection') not in allowed_statuses
-                    or any('yolo_class_id' in box for box in ann.annotation_data['boxes'])):
-                excluded.append(str(asset.id))
-            else:
-                detection_boxes(ann.annotation_data, asset.width, asset.height)
-                rows.append((asset, ann))
+            collect(asset, ann)
     return rows, excluded
 
 def category_labels(project, rows, selected):
@@ -335,17 +339,24 @@ async def selection_rows(project, rows, labels, selection, format, keypoints, re
 
 
 async def preview_simple_split(db, project, selected, approved_only, selection, *, scope=(), format='yolo', require_keypoints=False):
-    rows, excluded = await export_rows(db, project, approved_only, lock=False, scope=scope)
+    reasons = Counter()
+    rows, excluded = await export_rows(db, project, approved_only, lock=False, scope=scope, excluded_counts=reasons)
+    total = len(rows) + len(excluded)
     labels = category_labels(project, rows, selected)
     keypoints = pose_keypoints(project, format)
     require_keypoints = bool(keypoints and require_keypoints)
     rows, skipped = pose_rows(rows, labels, keypoints, require_keypoints)
     rows, result = await selection_rows(project, rows, labels, selection, format, keypoints, require_keypoints)
     result.pop('leakage_report',None)
-    result.update(labels=labels, excluded_asset_ids=excluded + skipped + result['excluded_asset_ids'],
+    if skipped:
+        reasons['keypoints'] = len(skipped)
+    if result['excluded_asset_ids']:
+        reasons['selection'] = len(result['excluded_asset_ids'])
+    result.update(labels=labels, scope_total=total, excluded_counts=dict(reasons),
+        excluded_asset_ids=excluded + skipped + result['excluded_asset_ids'],
         preview_token=split_token(rows,labels,result['splits'],approved_only,format,keypoints,require_keypoints,
                                   result.get('validation_upload')),
-        review_counts=dict(Counter(ann.status_for('detection') for asset,ann in rows if str(asset.id) in result['splits'])))
+        review_counts=dict(Counter(ann.status_for('detection') for asset,ann in rows if not getattr(asset,'validation_file',None) and str(asset.id) in result['splits'])))
     return result
 
 async def _build_package(project, rows, excluded, format, labels, approved_only, splits, policy=None, selection_result=None,

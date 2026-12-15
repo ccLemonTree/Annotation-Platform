@@ -1,6 +1,6 @@
 import {preloadRoute} from '../routePreload';
 import { Link, useSearchParams } from 'react-router-dom';
-import type { Project } from '../api/projects';
+import { datasetScope, type Project } from '../api/projects';
 import { useCurrentUser } from './currentUser';
 
 export default function ProjectWorkflow({project,active}:{project:Project;active:'images'|'prepare'|'annotate'|'review'|'deliver'|'test'|'settings'}) {
@@ -8,7 +8,9 @@ export default function ProjectWorkflow({project,active}:{project:Project;active
   const admin=useCurrentUser()?.role==='admin';
   const [params]=useSearchParams();
   const scope=new URLSearchParams();
-  for(const key of ['work_job_id','image_kind','kind'])if(params.get(key))scope.set(key,params.get(key)!);
+  const {work_job_id,image_kind}=datasetScope(params);
+  if(work_job_id)scope.set('work_job_id',work_job_id);
+  if(image_kind!=='all')scope.set('image_kind',image_kind);
   const annotation=`/annotations?project_id=${project.id}${scope.size?'&'+scope:''}`;
   const stages=[
     {key:'images',label:'接入数据',to:`${base}/images`},

@@ -1,0 +1,73 @@
+import { useEffect, useState } from 'react';
+import { Alert, Button, Col, Row, Select, Space, Spin, Statistic, Tag, Typography } from 'antd';
+import { Link, useSearchParams } from 'react-router-dom';
+import { datasetScope, getAnnotationScopes, getAnnotationStats, type AnnotationStats, type Project, type ScopeStep } from '../api/projects';
+import { useCurrentUser } from './currentUser';
+
+export default function DatasetScopeBar({project,refresh=0}: {project:Project; refresh?:number}) {
+  const [params,setParams]=useSearchParams();
+  const {work_job_id:job,image_kind:kind}=datasetScope(params);
+  const admin=useCurrentUser()?.role==='admin';
+  const crops=project.label_schema?.annotation_scope==='crops';
+  const [steps,setSteps]=useState<ScopeStep[]>([]);
+  const [failed,setFailed]=useState(false);
+  const [retry,setRetry]=useState(0);
+  const key=JSON.stringify([project.id,job,kind,crops,refresh,retry]);
+  const [loaded,setLoaded]=useState<{key:string;stats?:AnnotationStats}>();
+  const stats=loaded?.key===key?loaded.stats:undefined;
+  useEffect(()=>{
+    if(!admin)return;
+    const controller=new AbortController();
+    getAnnotationScopes(project.id,controller.signal).then(rows=>{
+      if(!controller.signal.aborted){setSteps(rows);setFailed(false);}
+    }).catch(()=>{if(!controller.signal.aborted)setFailed(true);});
+    return ()=>controller.abort();
+  },[project.id,admin,refresh,retry]);
+  useEffect(()=>{
+    const controller=new AbortController();
+    getAnnotationStats(project.id,{work_job_id:job,image_kind:kind},controller.signal)
+      .then(stats=>{if(!controller.signal.aborted)setLoaded({key,stats});})
+      .catch(()=>{if(!controller.signal.aborted)setLoaded({key});});
+    return ()=>controller.abort();
+  },[key,job,kind,project.id]);
+  const change=(id?:string,imageKind=kind)=>{
+    const next=new URLSearchParams(params);
+    if(id)next.set('work_job_id',id);else next.delete('work_job_id');
+    if(imageKind==='all')next.delete('image_kind');else next.set('image_kind',imageKind);
+    next.delete('page');
+    setParams(next);
+  };
+  const options=steps.map(step=>({value:step.id,label:[
+    step.name||'工作流',step.step==null?'':`第 ${step.step+1} 步`,
+    step.title||step.operation,step.id.slice(0,8),
+  ].filter(Boolean).join(' · ')}));
+  if(job&&!steps.some(step=>step.id===job))options.unshift({value:job,label:'工作流结果 · '+job.slice(0,8)});
+  const vector=project.task_type==='vector';
+  return <section aria-label="标注与冻结范围" style={{marginBottom:18}}>
+    <Space wrap style={{marginBottom:14,maxWidth:'100%'}}>
+      <Typography.Text strong>图片范围</Typography.Text>
+      {job&&<Tag color="blue">工作流结果</Tag>}
+      <Select aria-label="图片范围" value={job||''} showSearch optionFilterProp="label" style={{width:'min(370px, 68vw)'}}
+        options={[{value:'',label:'全部项目图片'},...options]} onChange={id=>change(id)}/>
+      <Select aria-label="范围图片类型" value={crops&&kind==='all'?'crops':kind} style={{width:158}}
+        options={crops?[{value:'crops',label:'仅裁剪图'},...(kind==='originals'?[{value:'originals',label:'仅原图（范围外）',disabled:true}]:[])]
+          :[{value:'all',label:'原图与裁剪图'},{value:'originals',label:'仅原图'},{value:'crops',label:'仅裁剪图'}]}
+        onChange={value=>change(job,value)}/>
+      {(job||kind!=='all')&&<Button type="link" onClick={()=>change(undefined,'all')}>切换到全部项目图片</Button>}
+      {failed&&<Button type="link" onClick={()=>setRetry(n=>n+1)}>重新加载工作流步骤</Button>}
+    </Space>
+    {loaded?.key!==key?<Spin size="small"/>:!stats?
+      <Alert type="warning" showIcon title="当前范围统计读取失败，请重试或检查工作流步骤"
+        action={<Button size="small" onClick={()=>setRetry(n=>n+1)}>重试</Button>}/>:
+      <Row gutter={[12,12]}>
+        {[
+          ['可标注图片',stats.total_assets],[vector?'待描述 / 分类':'待标注',stats.total_assets-stats.annotated_count],
+          [vector?'已描述 / 分类':'已标注',stats.annotated_count],['待审核',stats.pending_count],
+          [vector?'描述 / 分类已通过':'已通过',stats.reviewed_count],['已驳回',stats.rejected_count],
+        ].map(([title,value])=><Col xs={8} lg={4} key={title}><Statistic title={title} value={value??'—'} styles={{content:{fontSize:22}}}/></Col>)}
+      </Row>}
+    {crops&&!job&&kind!=='originals'&&project.total_assets>0&&stats?.total_assets===0&&
+      <Alert type="info" showIcon title={`项目已有 ${project.total_assets.toLocaleString('zh-CN')} 张图片，当前仅标注裁剪图`}
+        description={admin?<span>先在<Link to={`/projects/${project.id}/prepare`}>批量处理</Link>中切图，或把标注范围改为「原图与裁剪图」。</span>:'请联系管理员生成裁剪图或调整项目标注范围。'}/>}
+  </section>;
+}

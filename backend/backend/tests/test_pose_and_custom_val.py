@@ -106,6 +106,9 @@ async def test_external_validation_preview_download_and_async_freeze(client, aut
     assert response.status_code==200, response.text
     preview=response.json()
     assert preview['can_freeze'] and preview['images_by_split']=={'train':1 if kind=='yolo_pose' else 2,'val':1}
+    assert preview['scope_total']==2
+    assert preview['review_counts']=={'approved':preview['images_by_split']['train']}
+    assert preview['excluded_counts']==({'keypoints':1} if kind=='yolo_pose' else {})
     assert preview['labels_by_split']['val']=={'人':1,'猫':0}
     body['preview_token']=preview['preview_token']
     download=client.post(path+'/packages',headers=auth_headers,json=body)

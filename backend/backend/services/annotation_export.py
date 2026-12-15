@@ -105,6 +105,8 @@ def prepare_single_attribute_pairs(rows,dataset_format,single_attribute):
 async def training_package(db,project,approved_only=True,dataset_format='portable',sample_source='descriptions',instruction='请描述这张图片。',attribute_filters=None,
                            *,scope=(),source=None,preview=False,preview_token=None,explicit_negatives=False,automatic_negative_job_id=None,single_attribute=None,progress=None,
                            val_ratio=DEFAULT_CLASSIFICATION_VAL_RATIO):
+    # Anchor-only and format-specific filters below do not apply to paired images.
+    image_scope=scope
     negative_queries=[]
     negatives={}
     negative_assets={}
@@ -204,7 +206,7 @@ async def training_package(db,project,approved_only=True,dataset_format='portabl
             MatchQuery.is_retrieval_query()).order_by(MatchQuery.id))).all() if include_queries else []
     if explicit_negatives:
         from services.embedding_negatives import resolve
-        rows,negative_assets,negatives=await resolve(db,project,rows,sample_source,negative_queries)
+        rows,negative_assets,negatives=await resolve(db,project,rows,sample_source,negative_queries,scope=image_scope)
     elif automatic_negative_job_id:
         from services.embedding_recommendation_jobs import automatic_pairs
         rows,negative_assets,negatives=await automatic_pairs(db,project,automatic_negative_job_id,rows,sample_source,approved_only,source)
@@ -242,9 +244,14 @@ async def training_package(db,project,approved_only=True,dataset_format='portabl
             else:
                 token_payload.extend([sorted(splits.items()), allowed_labels, val_ratio])
         token = await run_in_threadpool(_compute_preview_token, token_payload)
+        if preview:
+            total = await db.scalar(select(func.count(Asset.id)).where(
+                Asset.project_id==project.id,eligible_assets(project),*image_scope))
+            summary = dict(preview_token=token,asset_count=len(assets),scope_total=total,
+                           review_counts=dict(Counter(ann.status_for('image') for _,ann in rows)))
         if preview and classification:
-            return dict(preview_token=token,asset_count=len(assets),images_by_split=dict(Counter(splits.values())))
-        if preview:return dict(preview_token=token,asset_count=len(assets),**(
+            return dict(**summary,images_by_split=dict(Counter(splits.values())))
+        if preview:return dict(**summary,**(
             dict(sample_count=(len(pairs) if dataset_format=='infonce' else sum(1+len(candidates) for _,_,candidates in pairs)) if single else len(rows),
                 negative_image_count=len(negative_assets)) if with_negatives or single else {}))
         if preview_token!=token:raise HTTPException(409,'图片或标注版本已变化，请重新预览后再冻结')

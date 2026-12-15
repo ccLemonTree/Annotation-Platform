@@ -216,6 +216,18 @@ async def test_caption_infonce_manual_negatives_freeze_and_train(client,auth_hea
     options={'dataset_format':'infonce','sample_source':'descriptions','explicit_negatives':True}
     preview=client.post(base+'/annotation-snapshots/preview',headers=auth_headers,json=options).json()
     assert preview['sample_count']==1 and preview['negative_image_count']==2 and preview['asset_count']==3
+    from models import ProjectWorkItem,ProjectWorkJob
+    job=ProjectWorkJob(project_id=project.id,user_id=1,operation='img_filter',model={},options={'workflow_id':'fixture'})
+    test_db.add(job)
+    await test_db.flush()
+    for row in (crops[0],crops[2]):
+        test_db.add(ProjectWorkItem(job_id=job.id,asset_id=row.id,content_hash=row.content_hash,
+                                    status='completed',result={'passed':True}))
+    await test_db.commit()
+    scoped=client.post(base+'/annotation-snapshots/preview',headers=auth_headers,
+        json={**options,'work_job_id':str(job.id)}).json()
+    assert scoped['asset_count']==2 and scoped['negative_image_count']==1
+    assert scoped['scope_total']==2
     freeze=client.post(base+'/annotation-snapshots',headers=auth_headers,json={**options,'preview_token':preview['preview_token']})
     assert freeze.status_code==201,freeze.text
     frozen=freeze.json()

@@ -1,3 +1,4 @@
+import { scopeDescription, type DatasetScope } from '../api/projects';
 import { useEffect, useRef, useState } from 'react';
 import { Alert, App, Button, Checkbox, Input, InputNumber, Modal, Select, Space, Spin, Table, Typography } from 'antd';
 import { isAxiosError } from 'axios';
@@ -7,7 +8,24 @@ type Split = 'train' | 'val' | 'test';
 type Selection = { mode: 'ratio' | 'none' | 'custom_val'; ratios: Record<Split, number>; budgets: Record<string, number | null>; check_duplicates: boolean; group_similar: boolean; phash_distance: number; color_distance: number; require_source: boolean };
 type ValidationUpload = { validation_upload_id: string; image_count: number; images_by_label: Record<string, number>; label_mapping: Record<string, string>; kpt_shape: number[] | null };
 type Summary = { labels: string[]; all: { images: number; images_by_label: Record<string, number> }; approved: { images: number; images_by_label: Record<string, number> } };
-export type ExportScope = {work_job_id?:string;image_kind:'all'|'originals'|'crops'};
+export type ExportScope = DatasetScope;
+const excludedLabels:Record<string,string>={unannotated:'未标注',pending:'待审核',rejected:'已驳回',unmapped:'类别未映射',keypoints:'缺少关键点',selection:'划分或预算限制',other:'其他'};
+function FreezeSummary({report}:{report:Record<string,unknown>}) {
+  const counts=report.review_counts as Record<string,number>|undefined;
+  const excluded=(report.excluded_asset_ids as string[]|undefined)?.length??0;
+  const reasons=Object.entries((report.excluded_counts??{}) as Record<string,number>)
+    .map(([reason,n])=>(excludedLabels[reason]??'其他')+' '+n.toLocaleString('zh-CN')+' 张');
+  const included=(counts?.approved??0)+(counts?.pending??0);
+  if(typeof report.scope_total!=='number'||!counts)return null;
+  const external=report.validation_upload?(report.images_by_split as Record<string,number>).val:0;
+  return <Alert type="info" showIcon style={{marginTop:12}} title={
+    `本次范围 ${report.scope_total.toLocaleString('zh-CN')} 张 · 纳入 ${included.toLocaleString('zh-CN')} 张 · 排除 ${excluded.toLocaleString('zh-CN')} 张`}
+    description={<>
+      <div>纳入已通过 {(counts.approved??0).toLocaleString('zh-CN')} 张，待审核 {(counts.pending??0).toLocaleString('zh-CN')} 张。</div>
+      {!!reasons.length&&<div>排除明细  {reasons.join(' · ')}</div>}
+      {!!external&&<div>另含外部验证集 {external.toLocaleString('zh-CN')} 张，单独统计。</div>}
+    </>}/>;
+}
 
 const readable = (data: Record<string, unknown>) => Object.entries(data || {}).map(([key, value]) => `${key}: ${value}`).join(' · ');
 const yoloValidationFiles = 'images/val/example.jpg\nlabels/val/example.txt\ndata.yaml';
@@ -196,9 +214,10 @@ export default function ProjectExport({ projectId, scope, hasKeypoints, onFrozen
   };
   const setRatio = (key: Split, value: number | null) => setSelection(previous => ({ ...previous, ratios: { ...previous.ratios, [key]: value ?? 0 } }));
   return <>
-    <Button onClick={() => setOpen(true)}>导出 / 冻结数据集</Button>
+    <Button onClick={() => {setApproved(true);setOpen(true);}}>导出 / 冻结数据集</Button>
     <Modal title="检测数据导出" open={open} width={960} styles={{ body: { maxHeight: '75dvh', overflowY: 'auto' } }} onCancel={() => { cancelTask(); setOpen(false); }} footer={null}>
-      <Alert type="info" showIcon title="取消勾选「仅审核通过」可纳入待审核标注用于训练。已驳回及其他被排除的图片不会打包。" />
+      <Alert type="info" showIcon title={scopeDescription(scope)}
+        description="使用当前范围内的最新标注。取消「仅审核通过」可纳入待审核图片，已驳回和未标注图片不会打包。" />
       {error && <Alert type="error" showIcon title={error} style={{ marginTop: 12 }} />}
       {busy && <Alert type="info" icon={<Spin size="small" />} showIcon style={{ marginTop: 12 }} title={`正在处理，已等待 ${elapsed} 秒`}
         action={<Button size="small" danger onClick={cancelTask}>取消</Button>} />}
@@ -232,9 +251,10 @@ export default function ProjectExport({ projectId, scope, hasKeypoints, onFrozen
           action={<Button disabled={busy} onClick={()=>setUpload(null)}>清除</Button>}/>}
       </Space>}
       {splitEnabled&&<p><Checkbox checked={selection.group_similar} disabled={busy} onChange={event => setSelection(previous => ({...previous,group_similar:event.target.checked}))}>相似图片自动分组后划分</Checkbox> 同组不拆分，实际比例允许偏差。</p>}
-      <p>当前范围 {eligible?.images ?? '加载中'} 张。{splitEnabled?'每类预算仅限制训练图片，按图片计数。分组划分时按整组限制。':'符合审核和类别范围的图片统一打包。'}</p>
+      <p>按审核条件可用 {eligible?.images.toLocaleString('zh-CN') ?? '加载中'} 张。{splitEnabled?'每类预算仅限制训练图片，按图片计数。分组划分时按整组限制。':'符合审核和类别范围的图片统一打包。'}</p>
       <Table size="small" scroll={{x:700}} pagination={false} rowKey="label" dataSource={selected.map(label => ({ label, available: eligible?.images_by_label[label] ?? 0, budget: selection.budgets[label] ?? null }))} columns={[{ title: '标签', dataIndex: 'label' }, { title: '可用图片', dataIndex: 'available' }, { title: '每类训练图片预算', hidden: !splitEnabled, render: (_: unknown, row: { label: string; budget?: number | null }) => <InputNumber aria-label={`${row.label} 每类训练图片预算`} min={1} precision={0} disabled={busy} placeholder="不限" value={row.budget ?? undefined} onChange={value => setSelection(previous => ({ ...previous, budgets: { ...previous.budgets, [row.label]: value ?? null } }))} /> }, { title: '训练', hidden: !splitEnabled, render: (_: unknown, row: { label: string }) => (report?.labels_by_split as Record<string, Record<string, number>> | undefined)?.train?.[row.label] ?? '-' }, { title: '验证', hidden: !splitEnabled, render: (_: unknown, row: { label: string }) => (report?.labels_by_split as Record<string, Record<string, number>> | undefined)?.val?.[row.label] ?? '-' }, { title: '测试', hidden: !splitEnabled, render: (_: unknown, row: { label: string }) => (report?.labels_by_split as Record<string, Record<string, number>> | undefined)?.test?.[row.label] ?? '-' }]} />
-      {report && <Alert type="info" title={`${splitEnabled?`划分结果：${readable(report.images_by_split as Record<string, unknown>)}`:`不划分：共 ${(report.images_by_split as {all?:number})?.all??0} 张`}；排除 ${((report.excluded_asset_ids as string[]) || []).length} 张`} />}
+      {report && <FreezeSummary report={report}/>}
+      {report && <Alert type="info" title={`${splitEnabled?`划分结果：${readable(report.images_by_split as Record<string, unknown>)}`:`不划分：共 ${(report.images_by_split as {all?:number})?.all??0} 张`}${report.excluded_counts?'':'，排除 '+((report.excluded_asset_ids as string[]) || []).length+' 张'}`} />}
       {report&&report.can_freeze!==false&&<Alert showIcon type={missingTrainingSplits.length?'warning':'success'}
         title={missingTrainingSplits.length?splitEnabled?`可导出，暂不可训练：缺少${missingTrainingSplits.map(split=>split==='train'?'训练集':'验证集').join('、')}`:'可导出或冻结。平台训练需要训练集和验证集。':'可导出，划分满足训练要求'}
         description={missingTrainingSplits.length?<Button disabled={busy} onClick={()=>document.getElementById(splitModeId)?.focus()}>调整划分</Button>:pending?`当前划分包含 ${pending} 张待审核图片，可随冻结版本用于训练。`:'当前划分包含训练集和验证集。'}/>}

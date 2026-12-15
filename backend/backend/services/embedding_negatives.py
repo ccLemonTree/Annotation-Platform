@@ -30,13 +30,13 @@ async def configured(db, project, asset, source):
     return id,row,text
 
 
-async def candidate_rows(db,project,ids):
+async def candidate_rows(db,project,ids,*,scope=()):
     rows=[]
     ids=list(ids)
     for offset in range(0,len(ids),4096):
         rows.extend((await db.execute(select(Asset,Annotation).outerjoin(Annotation,
             (Annotation.asset_id==Asset.id)&Annotation.is_latest.is_(True)).where(
-            Asset.project_id==project.id,Asset.id.in_(ids[offset:offset+4096]),eligible_assets(project)))).all())
+            Asset.project_id==project.id,Asset.id.in_(ids[offset:offset+4096]),eligible_assets(project),*scope))).all())
     return rows
 
 
@@ -81,9 +81,9 @@ def write_selection(db,id,row,project,asset,source,text,hits):
     return row
 
 
-async def resolve(db,project,rows,source,queries):
+async def resolve(db,project,rows,source,queries,*,scope=()):
     candidates={str(asset.id):(asset,annotation) for asset,annotation in await candidate_rows(
-        db,project,{UUID(hit['asset_id']) for row in queries for hit in row.hits})}
+        db,project,{UUID(hit['asset_id']) for row in queries for hit in row.hits},scope=scope)}
     by_anchor={row.query['asset_id']:row for row in queries}
     selected=[]
     assets={}

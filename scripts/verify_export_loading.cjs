@@ -9,7 +9,7 @@ async page => {
   let groupedPreview=false,groupedFreeze=false;
   const held = new Promise(resolve => release = resolve);
   const summaryHeld = new Promise(resolve => releaseSummary = resolve);
-  await page.route('**/src/App.tsx*', route => route.fulfill({ contentType: 'application/javascript', body: `import React from '${react}';import Provider from '/src/ui/PlatformProvider.tsx';import Export from '/src/components/ProjectExport.tsx';export default function App(){return React.createElement(Provider,null,React.createElement(Export,{projectId:'fixture'}));}` }));
+  await page.route('**/src/App.tsx*', route => route.fulfill({ contentType: 'application/javascript', body: `import React from '${react}';import Provider from '/src/ui/PlatformProvider.tsx';import Export from '/src/components/ProjectExport.tsx';export default function App(){return React.createElement(Provider,null,React.createElement(Export,{projectId:'fixture',scope:{image_kind:'all'}}));}` }));
   await page.route(origin+'/api/**', async route => {
     const path = new URL(route.request().url()).pathname;
     if (!path.startsWith('/api/')) return route.continue();
@@ -68,7 +68,7 @@ async page => {
     await page.getByRole('button', { name: '下载 yolo · 1 张', exact: true }).waitFor();
     await page.getByText(/正在处理，已等待/).waitFor({ state: 'hidden' });
     await page.getByLabel('仅审核通过').uncheck();
-    await page.getByText('当前范围 3 张', { exact: false }).waitFor();
+    await page.getByText('按审核条件可用 3 张', { exact: false }).waitFor();
     if (summaryRequests !== 1 || oldRequests !== 0) throw Error(`Expected one summary, got summary=${summaryRequests}, paginated=${oldRequests}`);
     if (downloads !== 1) throw Error('Freeze-only triggered a download');
     const existing = page.getByRole('button', { name: '下载 yolo · 7 张', exact: true });

@@ -89,8 +89,29 @@ function cacheUpdatedProject(id:string,project:Project) {
   if(projectCache.size>40)projectCache.delete(projectCache.keys().next().value!);
   return project;
 }
-export const getAnnotationStats = async (id:string):Promise<Pick<Project,'total_assets'|'annotated_count'|'reviewed_count'>> =>
-  (await apiClient.get(`/api/projects/${id}/stats`,{params:{scope:'annotation'}})).data;
+export type DatasetScope = {work_job_id?:string; image_kind:'all'|'originals'|'crops'};
+export function datasetScope(params:URLSearchParams):DatasetScope {
+  const kind=params.get('image_kind');
+  return {work_job_id:params.get('work_job_id')||undefined,image_kind:kind==='originals'||kind==='crops'?kind:'all'};
+}
+export function scopeDescription(scope:DatasetScope) {
+  const source=scope.work_job_id?`工作流结果 · ${scope.work_job_id.slice(0,8)}`:'全部项目图片';
+  return source+' · '+({all:'按项目标注范围',originals:'仅原图',crops:'仅裁剪图'}[scope.image_kind]);
+}
+export type AnnotationStats = Pick<Project,'total_assets'|'annotated_count'|'reviewed_count'> & {
+  pending_count:number; rejected_count:number;
+};
+export async function getAnnotationStats(id:string,scope:DatasetScope,signal?:AbortSignal):Promise<AnnotationStats> {
+  const {data}=await apiClient.get<AnnotationStats & Partial<DatasetScope>>(`/api/projects/${id}/stats`,
+    {params:{scope:'annotation',...scope},signal,skipErrorToast:true});
+  if ((data.work_job_id||undefined)!==scope.work_job_id || (data.image_kind??'all')!==scope.image_kind)
+    throw Error('图片范围不匹配');
+  return data;
+}
+export type ScopeStep={id:string;name:string|null;operation:string;title:string|null;step:number|null;created_at:string};
+export async function getAnnotationScopes(id:string,signal:AbortSignal) {
+  return (await apiClient.get<ScopeStep[]>(`/api/projects/${id}/annotation-scopes`,{signal,skipErrorToast:true})).data;
+}
 export const updateProject = async (id:string,data:ProjectUpdate,config?:{timeout?:number;skipErrorToast?:boolean}):Promise<Project> =>
   cacheUpdatedProject(id,(await apiClient.put<Project>(`/api/projects/${id}`,data,config)).data);
 export const addProjectLabels = async (id:string,labels:string[]):Promise<Project> =>

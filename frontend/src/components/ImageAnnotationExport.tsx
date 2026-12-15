@@ -1,6 +1,6 @@
 import { useRef, useState } from 'react';
 import { Alert,Button,Checkbox,Input,InputNumber,Modal,Select,Space } from 'antd';
-import type { TaskType } from '../api/projects';
+import { scopeDescription, type TaskType } from '../api/projects';
 import type { AttributeFilters, AttributeSchema } from '../api/objectAttributes';
 import apiClient from '../api/client';
 import { isAxiosError } from 'axios';
@@ -39,7 +39,7 @@ export default function ImageAnnotationExport({projectId,taskType,classification
   const automatic=manualAvailable&&negativeMode==='automatic';
   const generationKey=JSON.stringify([source,!pending,scope]);
   const automatic_negative_job_id=automatic&&generated?.key===generationKey?generated.id:undefined;
-  const [preview,setPreview]=useState<{preview_token:string;asset_count:number;sample_count?:number;negative_image_count?:number;images_by_split?:{train:number;val:number};key:string}>();
+  const [preview,setPreview]=useState<{preview_token:string;asset_count:number;scope_total?:number;review_counts?:{approved?:number;pending?:number};sample_count?:number;negative_image_count?:number;images_by_split?:{train:number;val:number};key:string}>();
   const changeSource=(sample:string)=>{
     if(instruction===instructionFor(source))setInstruction(instructionFor(sample));
     setSource(sample);setError('');
@@ -90,12 +90,13 @@ export default function ImageAnnotationExport({projectId,taskType,classification
     setOpen(false);
   };
   const title=taskType==='classification'?'分类标注':'描述与属性';
-  return <><Button onClick={()=>{setPreview(undefined);setError('');setOpen(true);}}>导出 / 冻结{title}</Button>
+  return <><Button onClick={()=>{setPending(false);setPreview(undefined);setError('');setOpen(true);}}>导出 / 冻结{title}</Button>
     <Modal title={`${title}数据`} open={open} onCancel={close} footer={<Space wrap>
       <Button disabled={busy&&!downloadRequest.current} onClick={close}>{downloadRequest.current?'取消下载':'关闭'}</Button><Button loading={!!downloadRequest.current} disabled={busy||invalidRatio||invalidLimit||automatic&&!automatic_negative_job_id} onClick={download}>下载 ZIP</Button>
       {trainable&&<><Button disabled={busy||invalidRatio||invalidLimit||automatic&&!automatic_negative_job_id||format==='swift_sft'&&!instruction.trim()} onClick={()=>void prepare(false)}>预览冻结范围</Button>
         <Button type="primary" disabled={busy||invalidRatio||!confirmed?.asset_count} onClick={()=>void prepare(true)}>冻结数据</Button></>}
     </Space>}>
+    <Alert type="info" showIcon title={scopeDescription(scope)}/>
     <p>{classification?'按类别和设定比例划分训练集与验证集。同一父图或同内容的图片归入同一划分，实际比例可能略有偏差。ZIP 包含 train、val 和类别编号映射。':
       exportingAttributes?'属性 ZIP 包含图片、属性 CSV、结构化 JSONL 和来源清单。':taskType==='classification'?'通用分类包包含图片、类别 JSONL 和来源清单。':
         '包含图片、描述/类别 JSONL 和来源清单。同一原图的裁剪图应归入同一训练或验证划分。'}</p>
@@ -161,7 +162,11 @@ export default function ImageAnnotationExport({projectId,taskType,classification
       onChange={e=>setPending(e.target.checked)}>{exportingAttributes?'包含待审核属性标注':'包含待审核标注（含匹配判定，不含AI分歧待复核项）'}</Checkbox>
     {trainable&&confirmed&&<Alert type={confirmed.asset_count?'info':'warning'}
       title={single||explicit_negatives||automatic?`本次冻结 ${confirmed.sample_count||0} 条配对，包含 ${confirmed.negative_image_count||0} 张负图`:`本次冻结范围 ${confirmed.asset_count} 张图片`}
-      description={confirmed.images_by_split&&`训练集 ${confirmed.images_by_split.train} 张，验证集 ${confirmed.images_by_split.val} 张`} style={{marginTop:12}}/>}
+      description={<>
+        {confirmed.scope_total!==undefined&&<div>本次范围 {confirmed.scope_total} 张 · 纳入 {confirmed.asset_count} 张 · 排除 {confirmed.scope_total-confirmed.asset_count} 张</div>}
+        {confirmed.review_counts&&<div>纳入的图片标注中，已通过 {confirmed.review_counts.approved??0} 张，待审核 {confirmed.review_counts.pending??0} 张。</div>}
+        {confirmed.images_by_split&&<div>训练集 {confirmed.images_by_split.train} 张，验证集 {confirmed.images_by_split.val} 张</div>}
+      </>} style={{marginTop:12}}/>}
     {error&&<Alert type="error" title={error} style={{marginTop:12}}/>}
   </Modal>
     {picker&&<EmbeddingNegatives projectId={projectId} scope={scope} source={source} onClose={()=>setPicker(false)}

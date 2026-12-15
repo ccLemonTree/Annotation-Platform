@@ -3,7 +3,7 @@ import { Link, useParams, useSearchParams } from 'react-router-dom';
 import { Alert, App, AutoComplete, Button, Card, Checkbox, Collapse, Input, Modal, Select, Space, Table, Tag } from 'antd';
 import { DeleteOutlined, UploadOutlined } from '@ant-design/icons';
 import type { TableColumnsType } from 'antd';
-import { getAssets, deleteAsset,getAllAssetIds,getProjectAssetCollections } from '../api/assets';
+import { readAssetImageKind, getAssets, deleteAsset,getAllAssetIds,getProjectAssetCollections } from '../api/assets';
 import type { Asset } from '../api/assets';
 import { getImages, associateImages, deleteImage, getImageCollections, assignImageCollection, classifyImages, createImageCollection } from '../api/images';
 import type { LibraryImage, ImageFilters, ImageCollection } from '../api/images';
@@ -38,7 +38,7 @@ export default function AssetsPage() {
 function AssetsView({projectId}:{projectId?:string}) {
   const admin=useCurrentUser()?.role==='admin';
   const { message: notice, modal } = App.useApp();
-  const [params]=useSearchParams();
+  const [params,setParams]=useSearchParams();
   const workJobId=projectId?params.get('work_job_id')||undefined:undefined;
   const resultKind=params.get('kind');
   const annotationSearch=new URLSearchParams();
@@ -72,10 +72,16 @@ function AssetsView({projectId}:{projectId?:string}) {
   const [includeImported,setIncludeImported]=useState(false);
   const [reload,setReload] = useState(0);
   const [listRevision,setListRevision] = useState(0);
-  const [imageKind,setImageKind]=useState<'all'|'originals'|'crops'>('all');
-  const [previousWorkJobId,setPreviousWorkJobId]=useState(workJobId);
-  if(previousWorkJobId!==workJobId){
-    setPreviousWorkJobId(workJobId);setPage(1);setSelected([]);
+  const imageKind=readAssetImageKind(params.get('image_kind'));
+  const setImageKind=(kind:string)=>{
+    const next=new URLSearchParams(params);
+    if(kind==='all')next.delete('image_kind');else next.set('image_kind',kind);
+    setParams(next);
+  };
+  const scopeKey=JSON.stringify([workJobId,imageKind]);
+  const [previousScope,setPreviousScope]=useState(scopeKey);
+  if(previousScope!==scopeKey){
+    setPreviousScope(scopeKey);setPage(1);setSelected([]);
   }
   if(imageKind!=='all')annotationSearch.set('image_kind',imageKind);
   if(filters.collection_id)annotationSearch.set('collection_id',filters.collection_id);
@@ -260,7 +266,7 @@ function AssetsView({projectId}:{projectId?:string}) {
         }}/>} 
       </div>
     </div>
-    {projectId&&project&&<Collapse style={{marginBottom:20}} onChange={keys=>setFiltersOpen(keys.includes('filters'))} items={[{key:'filters',label:'筛选与批量管理',children:<Space wrap><Select aria-label="项目图片来源" style={{width:180,maxWidth:'100%'}} value={imageKind} onChange={value=>{setImageKind(value);setPage(1);setSelected([]);}} options={[{value:'all',label:'全部项目图片'},{value:'originals',label:'仅原图'},{value:'crops',label:'仅裁剪图'}]}/>
+    {projectId&&project&&<Collapse style={{marginBottom:20}} onChange={keys=>setFiltersOpen(keys.includes('filters'))} items={[{key:'filters',label:'筛选与批量管理',children:<Space wrap><Select aria-label="项目图片来源" style={{width:180,maxWidth:'100%'}} value={imageKind} onChange={setImageKind} options={[{value:'all',label:'全部项目图片'},{value:'originals',label:'仅原图'},{value:'crops',label:'仅裁剪图'}]}/>
       <AnnotationLabelFilter schema={project.label_schema} value={filters.label} onChange={label=>filter({...filters,label})}/>
       <SceneFilter label="项目图片场景" value={filters.scene} onChange={scene=>filter({...filters,scene})} groups={sceneGroups} scenes={rows.flatMap(row=>row.scene_labels||[])}/>
       <ImageSourceFilters value={filters} projectId={projectId} disabled={busy} onChange={filter}/>

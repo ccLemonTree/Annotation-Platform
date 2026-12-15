@@ -5,7 +5,7 @@ import { Spin } from 'antd';
 import type { TableColumnsType } from 'antd';
 import { annotationReviewStatus, getAnnotations } from '../api/annotations';
 import type { Annotation } from '../api/annotations';
-import { getCachedProject, getProject, getProjects, getAnnotationStats, getPreannotationBatches, type PreannotationBatch } from '../api/projects';
+import { getCachedProject, getProject, getProjects, datasetScope, getPreannotationBatches, type PreannotationBatch } from '../api/projects';
 import type { Project } from '../api/projects';
 import { getAsset } from '../api/assets';
 import type { WorkflowHistoryConfig } from '../api/projectWork';
@@ -15,6 +15,7 @@ import ContinueAnnotation from '../components/ContinueAnnotation';
 import AnnotationLabelFilter from '../components/AnnotationLabelFilter';
 import JsonView from '../components/JsonView';
 import ProjectWorkflow from '../components/ProjectWorkflow';
+import DatasetScopeBar from '../components/DatasetScopeBar';
 import ProjectAnnotationTools from '../components/ProjectAnnotationTools';
 import ProjectAnnotationScope from '../components/ProjectAnnotationScope';
 const ProjectProcessingWorkflow = lazy(() => import('../components/ProjectProcessingWorkflow'));
@@ -69,10 +70,11 @@ export default function AnnotationsPage() {
   };
   const reviewing = !preparing;
   const aiPending=params.get('ai_pending')==='1';
-  const workJobId=params.get('work_job_id')||undefined;
-  const imageKind=params.get('image_kind')==='originals'?'originals':params.get('image_kind')==='crops'?'crops':undefined;
+  const {work_job_id:workJobId,image_kind:kindFilter}=datasetScope(params);
+  const imageKind=kindFilter==='all'?undefined:kindFilter;
   const annotationSearch = new URLSearchParams(params);
   annotationSearch.set('stage','annotate');
+  annotationSearch.set('image_kind',kindFilter);
   const status = statuses.some(item => item.value === params.get('review_status')) ? params.get('review_status')! : undefined;
   const q = params.get('q')?.trim() || undefined;
   const label = params.get('label') || undefined;
@@ -87,7 +89,6 @@ export default function AnnotationsPage() {
   const kind=project?.task_type==='detection'?'detection':project?'image':undefined;
   const configuredLabels = Array.isArray(project?.label_schema?.labels) ? (project.label_schema.labels as string[]).filter(Boolean) : [];
   const unconfiguredLabels = !!project && ['detection', 'classification'].includes(project.task_type) && !configuredLabels.length;
-  const [stats,setStats]=useState<Pick<Project,'total_assets'|'annotated_count'|'reviewed_count'>>();
   const [rows, setRows] = useState<ReviewRow[]>([]);
   const [importDetails, setImportDetails] = useState<ReviewRow>();
   const [total, setTotal] = useState(0), [loading, setLoading] = useState(true);
@@ -107,6 +108,7 @@ export default function AnnotationsPage() {
     if (!projectId) return;
     const next = new URLSearchParams({ project_id: projectId, kind: 'detection', review_status: 'pending' });
     if (id) next.set('work_job_id', id);
+    if (imageKind) next.set('image_kind',imageKind);
     setParams(next);
   };
   useEffect(() => {
@@ -148,14 +150,6 @@ export default function AnnotationsPage() {
       .finally(() => { if (active) setLoading(false); });
     return () => { active = false; };
   }, [projectId, reviewing, status, q, label, annotationSource, aiPending, workJobId, imageKind, page, pageSize, reload]);
-  useEffect(() => {
-    let active = true;
-    setStats(undefined);
-    if (projectId) getAnnotationStats(projectId).then(value => { if (active) setStats(value); })
-      .catch(() => { if (active) setStats(undefined); });
-    return () => { active = false; };
-  }, [projectId, reload]);
-
   const update = (next: { page?: number; page_size?: number; review_status?: string; q?: string; label?: string; annotation_source?: string; kind?: string }) => {
     const search = new URLSearchParams(params);
     for (const [key, value] of Object.entries(next)) {
@@ -197,16 +191,14 @@ export default function AnnotationsPage() {
     return `/annotations?${query}`;
   };
   const hasProjectImages = (project?.total_assets ?? 0) > 0;
-  const missingCrops = project?.label_schema?.annotation_scope==='crops' && hasProjectImages && stats?.total_assets===0;
   let emptyRecords = '暂无已保存的标注';
   if (error) emptyRecords = '读取失败，请重试';
-  else if (missingCrops) emptyRecords = '还没有可标注的裁剪图';
   else if (status || q || label || annotationSource || workJobId || imageKind) emptyRecords = '没有符合条件的标注';
   else if (project?.task_type === 'segmentation') emptyRecords = '暂无已保存的分割标注记录';
   else if (project?.task_type === 'vector') emptyRecords = '暂无图片描述或分类标注；检索匹配标注见上方审核区';
-  else if (project && !(stats?.total_assets ?? project.total_assets)) emptyRecords = '当前标注范围暂无图片';
-  const counts = (item: Project, scoped=false) => <Row gutter={[12, 12]}>
-    {[[scoped?'可标注图片':'图片', item.total_assets], [item.task_type==='vector'?'待描述 / 分类':'待标注', Math.max(0, item.total_assets - item.annotated_count)],
+  else if (project && !project.total_assets) emptyRecords = '当前标注范围暂无图片';
+  const counts = (item: Project) => <Row gutter={[12, 12]}>
+    {[['图片', item.total_assets], [item.task_type==='vector'?'待描述 / 分类':'待标注', Math.max(0, item.total_assets - item.annotated_count)],
       [item.task_type==='vector'?'已描述 / 分类':'已标注', item.annotated_count], [item.task_type==='vector'?'描述 / 分类已通过':'已通过', item.reviewed_count]].map(([title, value]) =>
       <Col span={6} key={title}><Statistic title={title} value={value} styles={{ content: { fontSize: 22 } }} /></Col>)}
   </Row>;
@@ -249,13 +241,10 @@ export default function AnnotationsPage() {
       extra={!projectId&&admin&&<Link to="/image-semantics/history">旧图片库生成批次</Link>}>
     {error && <Alert type="error" showIcon title={error} action={<Button size="small" onClick={() => setReload(n => n + 1)}>重试读取</Button>} style={{ marginBottom: 16 }} />}
     {projectId ? <>
-      {project && <div style={{ marginBottom: 20 }}>{counts({...project,...stats},true)}</div>}
+      {project && <DatasetScopeBar key={project.id} project={project} refresh={reload}/>}
       {unconfiguredLabels && <Alert type="warning" showIcon style={{ marginBottom: 16 }}
         title={admin?(hasProjectImages?'请先设置标注类别':'先添加图片，再设置标注类别'):'请联系管理员设置标注类别'}
         action={admin && <Link to={`/projects/${project.id}/settings?edit=1`}><Button size="small" type="primary">设置标注类别</Button></Link>} />}
-      {missingCrops&&<Alert type="info" showIcon style={{marginBottom:16}}
-        title={`项目已有 ${project.total_assets.toLocaleString('zh-CN')} 张图片，当前仅标注裁剪图`}
-        description={admin?<span>先在<Link to={`/projects/${projectId}/prepare`}>批量处理</Link>中切图，或把标注范围改为「原图与裁剪图」。</span>:'请联系管理员生成裁剪图或调整项目标注范围。'}/>}
       {reviewing&&project?.task_type==='vector'&&<MatchReviews key={project.id+String(project.label_schema?.annotation_scope)} projectId={project.id}/>}
       {project&&<>
         <div className="page-toolbar">
@@ -279,7 +268,7 @@ export default function AnnotationsPage() {
           </Space>
         </div>
       </>}
-      {reviewing && status==='pending' && <ReviewProgress key={projectId} projectId={projectId}/>}
+      {reviewing && status==='pending' && <ReviewProgress key={JSON.stringify([projectId,workJobId,imageKind])} projectId={projectId}/>}
       {reviewing&&<>
       <div className="page-toolbar">
         <div className="page-toolbar-fields">
@@ -299,6 +288,7 @@ export default function AnnotationsPage() {
       </div>
       {batchError && <Alert type="warning" title="预标注批次读取失败，请刷新结果" />}
       {selectedBatch && status === 'pending' && !aiPending && <p>可直接审核本批已生成的标注。后台继续处理，点击「刷新结果」查看新增图片。</p>}
+      {admin && <p className="workspace-help">文件名、标注标签、来源和审核状态仅筛选列表。冻结沿用上方图片范围，默认仅纳入已通过的最新标注。</p>}
       <Table columns={columns} dataSource={rows} rowKey="id" loading={loading} scroll={{ x: 1080 }}
         locale={{ emptyText: emptyRecords }}
         pagination={{ current: page, pageSize, total, showSizeChanger: true, pageSizeOptions: [20, 50, 100],
