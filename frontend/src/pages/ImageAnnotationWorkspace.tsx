@@ -9,7 +9,7 @@ import { isAxiosError } from 'axios';
 import type { Asset,AssetNeighbors,AssetAttributeFilters,AssetImageKind } from '../api/assets';
 import { getAssetNeighbors,getAssets,getProjectAssetCollections,readAssetImageKind } from '../api/assets';
 import type { Project } from '../api/projects';
-import WorkActivityTracker from '../components/WorkActivityTracker';
+import WorkActivityTracker, {type FinishWork} from '../components/WorkActivityTracker';
 import { useReviewQueue } from '../components/ReviewQueue';
 import { createAnnotation,readAnnotationHistory,historyError,updateAnnotation,annotationReviewStatus, reviewAnnotation,type Annotation } from '../api/annotations';
 import AnnotationImageViewer, {AnnotationCropLabelSelect,AnnotationImageKindSelect} from '../components/AnnotationImageViewer';
@@ -67,6 +67,8 @@ export default function ImageAnnotationWorkspace({asset,project,routeAssetId,cro
   const [attributeValueInput,setAttributeValueInput]=useState(attributeValue||'');
   const [readAttempt,setReadAttempt]=useState(0);
   const [readError,setReadError]=useState('');
+  const finishWork=useRef<FinishWork | null>(null);
+  const [readyImage,setReadyImage]=useState<string>();
   const session=useReviewQueue();
   const loading=!!session.paused||loadedAssetId!==asset.id || (!!routeAssetId&&routeAssetId!==asset.id);
   const dirty=!!original&&JSON.stringify(draft)!==original;
@@ -110,9 +112,9 @@ export default function ImageAnnotationWorkspace({asset,project,routeAssetId,cro
   useEffect(()=>()=>{navigationRequest.current++;},[asset.id]);
   useEffect(()=>{if(!dirty)return;const warn=(event:BeforeUnloadEvent)=>{event.preventDefault();};window.addEventListener('beforeunload',warn);return()=>window.removeEventListener('beforeunload',warn);},[dirty]);
   const fail=(error:unknown)=>setError(isAxiosError(error)&&typeof error.response?.data?.detail==='string'?error.response.data.detail:'操作失败，请重试');
-  const saveDraft=async()=>{
+  const saveDraft=async(work_session=finishWork.current?.())=>{
     const data=draft.skipped?{labels:[],description:'',skipped:true}:draft;
-    const ann=current?await updateAnnotation(current.id,{kind:'image',base_version:current.version,annotation_data:data,claim_token:session.token,expected_status:annotationReviewStatus(current,'image')}):await createAnnotation({asset_id:asset.id,kind:'image',base_version:0,annotation_data:data,claim_token:session.token});
+    const ann=current?await updateAnnotation(current.id,{kind:'image',base_version:current.version,annotation_data:data,work_session,claim_token:session.token,expected_status:annotationReviewStatus(current,'image')}):await createAnnotation({asset_id:asset.id,kind:'image',base_version:0,annotation_data:data,work_session,claim_token:session.token});
     setCurrent(ann);setVersions(rows=>[ann,...rows.map(row=>({...row,is_latest:false}))]);setOriginal(JSON.stringify(data));setDraft(data);
     return ann;
   };
@@ -128,7 +130,8 @@ export default function ImageAnnotationWorkspace({asset,project,routeAssetId,cro
     setNavigationReload(value=>value+1);
   }catch(error){fail(error);}finally{writing.current=false;setBusy(false);}};
   const review=async(approved:boolean)=>{if(!current||!hasImageAnnotation||loading||writing.current||dirty||annotationReviewStatus(current,'image')===(approved?'approved':'rejected'))return;writing.current=true;setBusy(true);setError('');try{
-    const updated=await reviewAnnotation(current.id,{kind:'image', approved,review_comment:comment,claim_token:session.token,expected_status:annotationReviewStatus(current,'image')});setCurrent(updated);setVersions(rows=>rows.map(a=>a.id===updated.id?updated:a));session.next?.();setNavigationReload(value=>value+1);
+    const work_session=finishWork.current?.();
+    const updated=await reviewAnnotation(current.id,{kind:'image', approved,review_comment:comment,work_session,claim_token:session.token,expected_status:annotationReviewStatus(current,'image')});setCurrent(updated);setVersions(rows=>rows.map(a=>a.id===updated.id?updated:a));session.next?.();setNavigationReload(value=>value+1);
   }catch(error){fail(error);}finally{writing.current=false;setBusy(false);}};
   const go=(id:string,query=params)=>navigate(`/annotate/${id}?${query}`);
   const canApproveNext=!loading&&!busy&&!jumping&&(!!draft.skipped||(classification?!!draft.labels.length:
@@ -137,9 +140,10 @@ export default function ImageAnnotationWorkspace({asset,project,routeAssetId,cro
     if(!canApproveNext||writing.current)return;
     writing.current=true;setBusy(true);setError('');
     try{
-      const ann=dirty||!current||!hasImageAnnotation?await saveDraft():current;
+      const work_session=finishWork.current?.();
+      const ann=dirty||!current||!hasImageAnnotation?await saveDraft(work_session):current;
       if(annotationReviewStatus(ann,'image')!=='approved'){
-        const updated=await reviewAnnotation(ann.id,{kind:'image', approved:true,review_comment:comment,claim_token:session.token,expected_status:annotationReviewStatus(ann,'image')});
+        const updated=await reviewAnnotation(ann.id,{kind:'image', approved:true,review_comment:comment,work_session,claim_token:session.token,expected_status:annotationReviewStatus(ann,'image')});
         setCurrent(updated);setVersions(rows=>rows.map(row=>row.id===updated.id?updated:row));
       }
       if(session.next){session.next();return;}
@@ -254,8 +258,8 @@ export default function ImageAnnotationWorkspace({asset,project,routeAssetId,cro
   </Space>;
   return <Card className="image-annotation-workspace" title={<Space wrap><span>{project.project_name}</span><Tag>{classification?'图片分类':attributeMode?'图片描述与属性':'图片描述标注'}</Tag></Space>}
     extra={<Space wrap><Button onClick={()=>setShowShortcuts(true)}>快捷键</Button><AnnotationFullscreenButton/>{!classification&&<CurrentImageAnalysis assetId={asset.id} name={asset.original_name} attributesAvailable={!!project.label_schema?.object_attributes} disabled={loading||busy||jumping} onApply={applyAnalysis}/>}</Space>}>
-    <WorkActivityTracker key={asset.id} projectId={project.id} assetId={asset.id} enabled={!loading&&!busy&&!jumping&&!error}
-      initialActivity={!dirty && (fromReview || reviewStatus==='pending' || session.token) ? 'review' : 'annotation'}/>
+    <WorkActivityTracker finishRef={finishWork} key={asset.id} projectId={project.id} assetId={asset.id} enabled={readyImage===asset.id&&!loading&&!busy&&!jumping&&!error}
+      initialActivity={(fromReview || reviewStatus==='pending' || session.token) ? 'review' : 'annotation'}/>
     <div className="image-annotation-navigation"><Link to={back}>{workJobId&&admin?'返回处理结果':fromAttributes?'返回批量处理':fromAnnotation?'返回人工标注':fromReview?'返回审核列表':project.task_type==='vector'?'返回向量标注':admin?'返回项目图片':'返回标注与审核'}</Link>
       <Space wrap>
         {neighbors?.previous_id&&<Link aria-disabled={busy||jumping} onClick={event=>{if(busy||jumping)event.preventDefault();}} to={`/annotate/${neighbors.previous_id}?${params}`}>上一张</Link>}
@@ -285,7 +289,7 @@ export default function ImageAnnotationWorkspace({asset,project,routeAssetId,cro
     {navigationError&&<Alert type="error" showIcon title={navigationError} action={<Button size="small" onClick={()=>setNavigationReload(value=>value+1)}>重试切图读取</Button>}/>}
     {collectionError&&<Alert type="error" showIcon title={collectionError} action={<Button size="small" onClick={()=>setCollectionReload(value=>value+1)}>重试图片集读取</Button>}/>}
     {neighbors?.matched===false&&<Alert type="info" showIcon title={neighbors.total?'当前图片已不符合筛选，上一张 / 下一张仍在筛选结果中切换':'当前筛选已无匹配图片，可清除筛选查看全部'} action={<Button size="small" disabled={dirty||busy||jumping} onClick={()=>void filterQueue({label:undefined,crop_label:[],review_status:undefined,collection_id:undefined,attribute_key:undefined,attribute_value:undefined,attribute_state:undefined,image_kind:undefined})}>清除筛选</Button>}/>}
-    <div className="image-annotation-panels" ref={canvasPanels}><section className="image-annotation-picture" aria-label="当前标注图片">{!routeAssetId||routeAssetId===asset.id?<AnnotationImageViewer asset={asset} view={imageView} setView={setImageView}/>:<Spin/>}
+    <div className="image-annotation-panels" ref={canvasPanels}><section className="image-annotation-picture" aria-label="当前标注图片" onLoadCapture={event=>{if(event.target instanceof SVGImageElement)setReadyImage(asset.id);}}>{!routeAssetId||routeAssetId===asset.id?<AnnotationImageViewer asset={asset} view={imageView} setView={setImageView}/>:<Spin/>}
     </section><div className="image-annotation-sidebar"><section className="image-annotation-fields" aria-label="标注内容" tabIndex={0}><Space orientation="vertical" size={attributeMode?'small':'middle'} style={{width:'100%'}}>
       <Checkbox data-annotation-skip checked={!!draft.skipped} disabled={loading||busy} onChange={e=>setDraft(e.target.checked?{labels:[],description:'',skipped:true}:{...empty})}>无法判断 / 跳过（不作负样本）</Checkbox>
       {draft.skipped&&<Typography.Text type="secondary">切图会保存跳过状态。按 R 可同时审核通过。</Typography.Text>}

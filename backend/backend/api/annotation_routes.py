@@ -184,7 +184,8 @@ async def create_annotation(annotation_data: AnnotationCreate, db: AsyncSession 
     await check_claim(db, asset.id, current_user.id, annotation_data.claim_token)
     data=annotation_data.annotation_data
     kind=annotation_data.kind or ('detection' if 'boxes' in data else 'image')
-    annotation = await save_annotation(db, asset, data, annotation_data.base_version, current_user.id,kind=kind)
+    annotation = await save_annotation(db, asset, data, annotation_data.base_version, current_user.id,
+                                       kind=kind,work_session=annotation_data.work_session)
     await db.commit()
     await db.refresh(annotation)
     return annotation
@@ -202,7 +203,8 @@ async def update_annotation(annotation_id: UUID, annotation_data: AnnotationUpda
     kind=annotation_data.kind or ('detection' if 'boxes' in data else 'image')
     if annotation_data.expected_status and previous.status_for(kind) != annotation_data.expected_status:
         raise HTTPException(409, '审核状态已变化，请重新加载最新标注')
-    annotation = await save_annotation(db, asset, data, annotation_data.base_version, current_user.id,kind=kind)
+    annotation = await save_annotation(db, asset, data, annotation_data.base_version, current_user.id,
+                                       kind=kind,work_session=annotation_data.work_session)
     await db.commit()
     await db.refresh(annotation)
     return annotation
@@ -221,7 +223,8 @@ async def review_annotation(annotation_id: UUID, review_data: AnnotationReview,
     if review_data.pending_only and annotation.status_for(review_data.kind) != 'pending':
         raise HTTPException(409, '此标注已审核，请刷新待审核列表')
     await review(db, annotation, asset, review_data.approved, review_data.review_comment, current_user.id,kind=review_data.kind,
-                 claim_token=review_data.claim_token,expected_status=review_data.expected_status)
+                 claim_token=review_data.claim_token,expected_status=review_data.expected_status,
+                 work_session=review_data.work_session)
     await db.commit()
     await db.refresh(annotation)
     return annotation

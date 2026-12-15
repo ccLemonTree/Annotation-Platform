@@ -12,7 +12,13 @@ class AnnotationBase(BaseModel):
     annotation_data: Dict[str, Any] = Field(..., description="标注数据(JSON)")
 
 
+class WorkSession(BaseModel):
+    session_id: UUID
+    sequence: StrictInt = Field(ge=0, le=2147483647)
+
+
 class ReviewGuard(BaseModel):
+    work_session: WorkSession | None = None
     claim_token: UUID | None = None
     expected_status: Literal['pending', 'approved', 'rejected'] | None = None
 

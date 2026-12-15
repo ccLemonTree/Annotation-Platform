@@ -4,7 +4,7 @@ import { Alert, Button, Card, Col, DatePicker, Popover, Row, Segmented, Select, 
 import { isAxiosError } from 'axios';
 import dayjs from 'dayjs';
 import { getAnalytics } from '../api/analytics';
-import type { Analytics, AnalyticsFilters, EfficiencyUser, WorkActivity } from '../api/analytics';
+import type { Analytics, AnalyticsFilters, OperationKind } from '../api/analytics';
 import { getProjects, type Project } from '../api/projects';
 
 const duration = (seconds: number | null) => {
@@ -14,53 +14,65 @@ const duration = (seconds: number | null) => {
   const minutes = Math.round(seconds / 60);
   return minutes < 60 ? (seconds/60).toFixed(1) + ' 分钟' : Math.floor(minutes / 60) + ' 小时 ' + minutes % 60 + ' 分';
 };
-const rate = (value: number | null) => value == null ? '—' : value.toFixed(1) + ' 次/小时';
-const coverage = (matched: number, total: number) => total ? `${matched} / ${total}（${(matched*100/total).toFixed(1)}%）` : '—';
+const operationNames = {review:'纯审核', combined:'标注并审核', annotation:'单独标注'};
+const kinds = ['review','combined','annotation'] as const;
+const rate = (count:number, seconds:number) => count && seconds ? (count*3600/seconds).toFixed(1)+' 笔/小时' : '—';
+const hours = (seconds:number) => seconds ? duration(seconds) : '—';
 
 function Workload({workload:w, efficiency:e}: Pick<Analytics, 'workload'|'efficiency'>) {
-  const [mode,setMode]=useState<WorkActivity>('review');
-  const review=mode==='review';
-  const label=review?'审核':'标注';
-  const count=review?w.human_review_events:w.human_annotation_events;
-  const timed=e[`timed_${mode}_events`];
+  const [mode,setMode]=useState<OperationKind>('review');
+  const totals=e.operations;
+  const current=totals[mode];
+  const measured=kinds.reduce((sum,key)=>sum+totals[key].measured_seconds,0);
+  const estimated=kinds.reduce((sum,key)=>sum+totals[key].estimated_seconds,0);
+  const rows=e.users.flatMap(user=>user.operations && user.operations[mode].count
+    ? [{user_id:user.user_id,username:user.username,...user.operations[mode]}] : []);
   return <Space orientation="vertical" size="middle" style={{width:'100%'}}>
     <Card title="人工工作量">
       <Row gutter={[16,16]}>
-        <Col xs={12} lg={6}><Statistic title="人工审核（去重图片）" value={w.human_review_images}/></Col>
-        <Col xs={12} lg={6}><Statistic title="人工标注（去重图片）" value={w.human_annotation_images}/></Col>
+        {kinds.map(key=><Col key={key} xs={12} lg={6}><Statistic title={operationNames[key]+'（笔）'} value={totals[key].count}/></Col>)}
         <Col xs={12} lg={6}><Statistic title="人工返工（次）" value={w.rework_events}/></Col>
-        <Col xs={12} lg={6}><Statistic title="去重活跃时长" value={duration(e.active_seconds)}/></Col>
       </Row>
-      <Typography.Paragraph type="secondary" style={{margin:'18px 0 0'}}>
-        保存标注 {w.human_annotation_events} 次 · 提交审核 {w.human_review_events} 次。同图多次操作只算一张，跨成员重复图片在总数中去重。
+      <Typography.Paragraph style={{margin:'18px 0 6px'}}>
+        实测工时 <strong>{hours(measured)}</strong>　历史估算 <strong>{hours(estimated)}</strong>
       </Typography.Paragraph>
+      <Typography.Text type="secondary">
+        人工保存 {w.human_annotation_events} 次（{w.human_annotation_images} 张），审核 {w.human_review_events} 次（{w.human_review_images} 张）。
+        同一次保存并审核只计一笔工时，图片张数分别去重。
+      </Typography.Text>
     </Card>
     <Card>
       <Space wrap style={{width:'100%',justifyContent:'space-between',marginBottom:18}}>
         <Typography.Title level={5} style={{margin:0}}>成员效率</Typography.Title>
-        <Segmented aria-label="效率类型" value={mode} options={[{label:'审核',value:'review'},{label:'标注',value:'annotation'}]}
-          onChange={value=>setMode(value as WorkActivity)}/>
+        <Segmented aria-label="效率类型" value={mode} options={kinds.map(key=>({label:operationNames[key],value:key}))}
+          onChange={value=>setMode(value as OperationKind)}/>
       </Space>
       <Row gutter={[16,16]} style={{marginBottom:16}}>
-        <Col xs={24} md={8}><Statistic title={label+'活跃时长'} value={duration(e[`${mode}_seconds`])}/></Col>
-        <Col xs={24} md={8}><Statistic title="计时覆盖（匹配次数 / 总次数）" value={coverage(timed,count)}/></Col>
-        <Col xs={24} md={8}><Statistic title={'每小时'+label+'次数'} value={rate(e[`${mode}_per_hour`])}/></Col>
+        <Col xs={12} md={6}><Statistic title={operationNames[mode]+'（笔）'} value={current.count}/></Col>
+        <Col xs={12} md={6}><Statistic title="实测笔数" value={current.measured_count}/></Col>
+        <Col xs={12} md={6}><Statistic title="估算笔数" value={current.estimated_count}/></Col>
+        <Col xs={12} md={6}><Statistic title="无工时记录（笔）" value={current.untracked}/></Col>
       </Row>
-      {count>timed && <Alert showIcon type="warning" style={{marginBottom:16}}
-        title={`有 ${count-timed} 次${label}没有匹配到计时记录，已计入工作量，不计入效率。`}
-        description="短时间内连续操作、旧版计时缺失或模式不匹配都会影响效率估算。请结合计时覆盖率查看。"/>}
-      <Table<EfficiencyUser> key={mode} size="small" rowKey="user_id" dataSource={e.users} scroll={{x:review?990:790}} pagination={{pageSize:10,hideOnSinglePage:true}}
-        locale={{emptyText:'当前范围没有人工操作或活跃时间'}} columns={[
-          {title:'成员',dataIndex:'username',fixed:'start',width:120},
-          {title:label+'图片（张）',dataIndex:mode+'_images',sorter:(a,b)=>a[`${mode}_images`]-b[`${mode}_images`],defaultSortOrder:'descend'},
-          {title:label+'操作（次）',dataIndex:mode+'_events'},
-          ...(review?[{title:'通过（次）',dataIndex:'approved_events'},{title:'驳回（次）',dataIndex:'rejected_events'}]:[]),
-          {title:'活跃时长',dataIndex:mode+'_seconds',render:duration},
-          {title:'计时覆盖',render:(_,row)=>coverage(row[`timed_${mode}_events`],row[`${mode}_events`])},
-          {title:label+'效率',dataIndex:mode+'_per_hour',render:rate},
+      <Table key={mode} size="small" rowKey="user_id" dataSource={rows} scroll={{x:1150}} pagination={{pageSize:10,hideOnSinglePage:true}}
+        locale={{emptyText:'当前范围没有'+operationNames[mode]+'记录'}} columns={[
+          {title:'成员',dataIndex:'username',fixed:'start',width:115},
+          {title:'总笔数',dataIndex:'count',sorter:(a,b)=>a.count-b.count,defaultSortOrder:'descend'},
+          ...(mode==='annotation'?[]:[{title:'通过',dataIndex:'approved'},{title:'驳回',dataIndex:'rejected'}]),
+          {title:'实测',children:[
+            {title:'笔数',dataIndex:'measured_count'},
+            {title:'工时',dataIndex:'measured_seconds',render:hours},
+            {title:'效率',render:(_,r)=>rate(r.measured_count,r.measured_seconds)},
+          ]},
+          {title:'历史估算',children:[
+            {title:'笔数',dataIndex:'estimated_count'},
+            {title:'工时',dataIndex:'estimated_seconds',render:hours},
+            {title:'效率',render:(_,r)=>rate(r.estimated_count,r.estimated_seconds)},
+          ]},
+          {title:'无工时',dataIndex:'untracked'},
         ]}/>
-      <Typography.Paragraph type="secondary" style={{margin:'12px 0 0'}}>
-        工作台自动计时，空闲 60 秒或切到后台暂停。效率只用有计时记录的人工操作计算。通过和驳回仅统计图片审核，匹配审核另计入审核总次数。
+      <Typography.Paragraph type="secondary" style={{margin:'14px 0 0'}}>
+        实测从图片就绪开始，到提交为止。历史按同人同项目的相邻操作间隔估算，可能包含加载等待。
+        首笔或间隔超过 60 秒的历史操作只计工作量。两种效率分别计算。
       </Typography.Paragraph>
     </Card>
     <Card title="模型与其他操作" size="small">
@@ -71,7 +83,6 @@ function Workload({workload:w, efficiency:e}: Pick<Analytics, 'workload'|'effici
     </Card>
   </Space>;
 }
-
 function Quality({quality:q}: Pick<Analytics,'quality'>) {
   return <Card title="最新标注状态">
     <Row gutter={[16,16]}>{[

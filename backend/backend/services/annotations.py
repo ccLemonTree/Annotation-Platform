@@ -131,7 +131,7 @@ async def sync_state(db, asset):
             annotated_count=Project.annotated_count + delta, reviewed_count=Project.reviewed_count + reviewed_delta))
 
 async def save_annotation(db, asset, data, base_version, user_id, source='manual', workflow_attribute_schema=None, kind=None,
-                          allow_crop_source=False, reset_review_kind=None):
+                          allow_crop_source=False, reset_review_kind=None, work_session=None):
     project = await db.scalar(_lock_project_shared(
         select(Project).where(Project.id == asset.project_id, project_condition(db)), db
     ).execution_options(populate_existing=True))
@@ -226,12 +226,13 @@ async def save_annotation(db, asset, data, base_version, user_id, source='manual
     db.add(annotation)
     await db.flush()
     record_event(db, asset, user_id, 'update' if previous else 'create', {
-        'annotation_id': str(annotation.id), 'version': version, 'previous_version': base_version, 'annotation_data': data,'source':source})
+        'annotation_id': str(annotation.id), 'version': version, 'previous_version': base_version, 'annotation_data': data,'source':source,
+        **({'work_session': work_session.model_dump(mode='json')} if work_session else {})})
     await sync_state(db, asset)
     return annotation
 
 async def review(db, annotation, asset, approved, comment, user_id, source='manual', kind=None,
-                 claim_token=None, expected_status=None):
+                 claim_token=None, expected_status=None, work_session=None):
     if source == 'manual':
         claim = await check_claim(db, asset.id, user_id, claim_token)
         status = annotation.status_for(kind)
@@ -278,7 +279,8 @@ async def review(db, annotation, asset, approved, comment, user_id, source='manu
     annotation.reviewer_id = user_id if source=='manual' else None
     annotation.reviewed_at = datetime.utcnow()
     record_event(db, asset, user_id, 'approve' if approved else 'reject', {
-        'annotation_id': str(annotation.id), 'version': annotation.version, 'comment': comment,'source':source,'kind':kind})
+        'annotation_id': str(annotation.id), 'version': annotation.version, 'comment': comment,'source':source,'kind':kind,
+        **({'work_session': work_session.model_dump(mode='json')} if work_session else {})})
     await sync_state(db, asset)
 
 async def remove(db, annotation, asset, user_id):

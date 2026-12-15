@@ -36,6 +36,7 @@ export interface Annotation {
 }
 
 interface ReviewGuard {
+  work_session?: import('./analytics').WorkSession;
   claim_token?: string;
   expected_status?: Annotation['review_status'];
 }

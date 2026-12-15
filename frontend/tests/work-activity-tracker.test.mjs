@@ -47,14 +47,15 @@ function harness() {
   };
 }
 
-test('no input means no time; interaction starts short activity heartbeats', async () => {
-  const h = harness(); await h.tick(); assert.equal(h.requests.length, 0);
-  h.event('pointerdown'); await h.tick();
+test('a ready picture starts timing without any manual input', async () => {
+  const h = harness(); await h.tick();
   assert.equal(h.requests.length, 1);
   const data = h.requests[0];
   assert.equal(data.sequence, 1); assert.equal(data.activity, 'annotation');
-  assert.equal(Date.parse(data.ended_at)-Date.parse(data.started_at), 30000);
-  h.stop();
+  assert.equal(Date.parse(data.ended_at)-Date.parse(data.started_at), 15000);
+  const stamp=h.stop();
+  assert.equal(stamp.session_id,data.session_id);assert.equal(stamp.sequence,1);
+  assert.deepEqual(h.stop(),stamp);
 });
 
 test('activity capture observes canvas keyboard/pointer events before propagation is stopped', () => {
@@ -63,20 +64,20 @@ test('activity capture observes canvas keyboard/pointer events before propagatio
   h.stop();
 });
 
-test('hidden and unfocused windows pause; idle time is bounded and resumes only on input', async () => {
+test('hidden and unfocused windows pause and idle time is bounded', async () => {
   const h = harness(); h.event('keydown'); await h.tick();
   h.hidden(true); h.event('visibilitychange'); await h.tick(90000);
   assert.equal(h.requests.length, 1);
   h.hidden(false); h.event('visibilitychange'); await h.tick();
-  assert.equal(h.requests.length, 1);
+  assert.equal(h.requests.length, 2);
   h.event('pointermove'); await h.tick();
   h.focus(false); h.event('blur'); await h.tick();
-  assert.equal(h.requests.length, 2);
+  assert.equal(h.requests.length, 3);
   h.focus(true); h.event('keydown');
   for (let i = 0; i < 6; i++) await h.tick();
-  assert.equal(h.requests.length, 6); // Exactly 60 seconds since last input.
+  assert.equal(h.requests.length, 7); // Exactly 60 seconds since last input.
   h.event('keydown'); await h.tick();
-  assert.equal(h.requests.length, 7); h.stop();
+  assert.equal(h.requests.length, 8); h.stop();
 });
 
 test('failed heartbeat retries the same session and sequence; cleanup flushes remaining time', async () => {
@@ -89,7 +90,7 @@ test('failed heartbeat retries the same session and sequence; cleanup flushes re
   assert.equal(Date.parse(h.requests.at(-1).ended_at)-Date.parse(h.requests.at(-1).started_at), 3000);
 });
 
-test('fast R includes the foreground viewing time, long untouched sessions do not', async () => {
+test('fast R includes viewing time and a delayed browser timer still clips at 60 seconds', async () => {
   const h = harness();
   await h.advance(3200);
   h.event('keydown'); h.stop();
@@ -98,7 +99,8 @@ test('fast R includes the foreground viewing time, long untouched sessions do no
   const idle = harness();
   await idle.advance(90000);
   idle.event('keydown'); await idle.advance(500); idle.stop();
-  assert.equal(Date.parse(idle.requests[0].ended_at)-Date.parse(idle.requests[0].started_at), 500);
+  await new Promise(resolve => setImmediate(resolve));
+  assert.deepEqual(idle.requests.map(r=>Date.parse(r.ended_at)-Date.parse(r.started_at)),[30000,30000,500]);
 });
 
 

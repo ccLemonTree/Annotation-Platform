@@ -452,3 +452,68 @@ async def test_timing_is_scoped_to_asset_and_accounts_for_submission_delay(analy
     assert row['timed_review_events']==1 and row['review_events']==3
     assert row['review_seconds']==row['active_seconds']==10
     assert row['annotation_seconds'] is None and row['review_per_hour']==360
+
+@pytest.mark.asyncio
+async def test_combined_effort_history_and_measured_submission(analytics_client,auth_headers,test_db,test_asset):
+    from models.work_session import WorkActivityInterval
+    asset=test_asset
+    at=datetime(2026,12,15,1)
+    session=str(uuid4())
+    def add(action,offset,version,**extra):
+        test_db.add(AnnotationEvent(project_id=asset.project_id,asset_id=asset.id,user_id=1,action=action,
+            detail=dict(source='manual',annotation_id=str(UUID(int=version)),**extra),created_at=at+timedelta(seconds=offset)))
+    add('approve',0,1)
+    add('update',4,2)
+    add('approve',4.09,2)
+    add('reject',7.09,3)
+    add('create',87,4)
+    stamp={'session_id':session,'sequence':2}
+    add('update',95,5,work_session=stamp)
+    add('approve',99,5,work_session=stamp)
+    for i,(start,end) in enumerate([(87,91),(90,94)]):
+        test_db.add(WorkActivityInterval(project_id=asset.project_id,asset_id=asset.id,user_id=1,
+            session_id=UUID(session),sequence=i+1,activity='review',started_at=at+timedelta(seconds=start),ended_at=at+timedelta(seconds=end)))
+    await test_db.commit()
+    result=summary(analytics_client,auth_headers,asset.project_id)
+    report=result['efficiency']['operations']
+    assert report['combined']['count']==2
+    assert report['combined']['measured_seconds']==7
+    assert report['combined']['estimated_seconds']==4
+    assert report['review']['estimated_seconds']==3
+    assert report['review']['untracked']==1 and report['annotation']['untracked']==1
+    assert report['review']['rejected']==1
+    assert result['workload']['human_annotation_events']==3 and result['workload']['human_review_events']==4
+    assert result['efficiency']['users'][0]['operations']==report
+
+
+def test_session_bound_to_saved_version_and_review(client,auth_headers,test_asset):
+    activity=heartbeat(test_asset)
+    stamp={'session_id':activity['session_id'],'sequence':1}
+    payload=dict(asset_id=str(test_asset.id),kind='detection',annotation_data={'boxes':[]},work_session=stamp)
+    assert client.post('/api/annotations',json={**payload,'work_session':{**stamp,'sequence':-1}},
+                       headers=auth_headers).status_code==422
+    assert client.post('/api/analytics/activity',json=activity,headers=auth_headers).status_code==200
+    saved=client.post('/api/annotations',headers=auth_headers,json=payload)
+    assert saved.status_code==201,saved.text
+    review=client.post('/api/annotations/'+saved.json()['id']+'/review',headers=auth_headers,
+        json=dict(kind='detection',approved=True,work_session=stamp))
+    assert review.status_code==200,review.text
+    report=summary(client,auth_headers,test_asset.project_id)['efficiency']['operations']
+    assert report['combined']['measured_seconds']==20 and report['combined']['measured_count']==1
+    assert report['annotation']['count']==report['review']['count']==0
+
+
+def test_history_never_joins_different_versions_people_or_projects():
+    from types import SimpleNamespace
+    from services.work_effort import summarize_operations
+    def op(at,kind,version,project=1,user=1,stamp=None):
+        return SimpleNamespace(user_id=user,asset_id=project,project_id=project,annotation_id=version,
+            action=kind,created_at=datetime(2026,12,1)+timedelta(seconds=at),work_session=stamp)
+    users,totals=summarize_operations([
+        op(0,'create',1),op(1,'approve',2),op(5,'update',3),
+        op(6,'approve',3,user=2),op(7,'approve',3,project=2),
+        op(9,'update',4,project=2,stamp={'session_id':'missing','sequence':1}),
+    ],[])
+    assert totals['combined']['count']==0
+    assert totals['annotation']['estimated_seconds']==4 and totals['annotation']['untracked']==2
+    assert totals['review']['estimated_seconds']==1 and users[2]['review']['untracked']==1

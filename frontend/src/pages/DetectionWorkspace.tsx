@@ -22,7 +22,7 @@ import { createAnnotation, readAnnotationHistory, historyError, annotationReview
 import type { Annotation, LabelRemovalPreview } from '../api/annotations';
 import { rememberAnnotationProgress } from '../components/annotationProgress';
 import ModelPrediction from '../components/ModelPrediction';
-import WorkActivityTracker from '../components/WorkActivityTracker';
+import WorkActivityTracker, {type FinishWork} from '../components/WorkActivityTracker';
 import {AnnotationFullscreenButton} from '../components/AnnotationStage';
 import { useCurrentUser } from '../components/currentUser';
 
@@ -114,7 +114,9 @@ export default function DetectionWorkspace({initial,cropLabels,imageView,setImag
   const loading=asset?.id!==assetId || (!readError && loadedId!==assetId);
   const retryRead=()=>setReadAttempt(n=>n+1);
   const historical=!!viewed&&!viewed.is_latest;
-  const session = useReviewQueue();
+  const finishWork=useRef<FinishWork | null>(null);
+  const [readyImage,setReadyImage]=useState<string>();
+  const session=useReviewQueue();
   const pendingBatch = !!workJobId && reviewStatus === 'pending';
   const readonly = !!session.paused || !!readError || loading || historical || (pendingBatch && neighbors?.matched === false);
   const width = asset?.width || 1, height = asset?.height || 1;
@@ -340,11 +342,12 @@ export default function DetectionWorkspace({initial,cropLabels,imageView,setImag
       setError('无法自动保存：请检查项目类别或当前标注状态'); return false;
     }
     if (!boxes.length && !negative) { setError('无框时请先确认此图没有项目中的目标，自动保存未完成'); return false; }
+    const work_session=finishWork.current?.();
     saving.current = true; setBusy(true); setError('');
     try {
       const data = {boxes:boxes.map(b=>({...b})),negative};
-      if (latest) await updateAnnotation(latest.id, { kind:'detection', annotation_data: data, base_version: latest.version, claim_token:session.token, expected_status:annotationReviewStatus(latest,'detection') });
-      else await createAnnotation({ asset_id: assetId, kind:'detection', annotation_data: data, base_version: 0, claim_token:session.token });
+      if (latest) await updateAnnotation(latest.id, { kind:'detection', annotation_data: data, base_version: latest.version, work_session, claim_token:session.token, expected_status:annotationReviewStatus(latest,'detection') });
+      else await createAnnotation({ asset_id: assetId, kind:'detection', annotation_data: data, base_version: 0, work_session, claim_token:session.token });
       await refresh(); notice.success('标注已保存，等待审核'); return true;
     } catch { setError('保存失败；若版本冲突，请先记录当前修改，再重新加载最新版本'); return false; }
     finally { saving.current = false; setBusy(false); }
@@ -373,6 +376,7 @@ export default function DetectionWorkspace({initial,cropLabels,imageView,setImag
   const review = async (approved: boolean, commentText?: string) => {
     if (saving.current || ((annotationLabel || reviewStatus || collectionId) && !neighbors)) return;
     if (approved ? !canApprove : (!latest || !hasDetection || dirty || readonly || busy || drawing || jumping)) return;
+    const work_session=finishWork.current?.();
     saving.current = true; setBusy(true); setError('');
     let savedAnn: Annotation | undefined;
     let reviewed = false;
@@ -381,13 +385,13 @@ export default function DetectionWorkspace({initial,cropLabels,imageView,setImag
       if (approved && dirty) {
         const data = { boxes: boxes.map(b => ({ ...b })), negative };
         target = latest
-          ? await updateAnnotation(latest.id, { kind: 'detection', annotation_data: data, base_version: latest.version, claim_token:session.token, expected_status:annotationReviewStatus(latest,'detection') })
-          : await createAnnotation({ asset_id: assetId, kind: 'detection', annotation_data: data, base_version: 0, claim_token:session.token });
+          ? await updateAnnotation(latest.id, { kind: 'detection', annotation_data: data, base_version: latest.version, work_session, claim_token:session.token, expected_status:annotationReviewStatus(latest,'detection') })
+          : await createAnnotation({ asset_id: assetId, kind: 'detection', annotation_data: data, base_version: 0, work_session, claim_token:session.token });
         savedAnn = target;
       }
       if (!target) return;
       const comment = approved ? '人工核对通过' : (commentText?.trim() || '需要修改');
-      const updated = await reviewAnnotation(target.id, { kind: 'detection', approved, review_comment: comment, pending_only: !!session.token, claim_token:session.token, expected_status:annotationReviewStatus(target,'detection') });
+      const updated = await reviewAnnotation(target.id, { kind: 'detection', approved, review_comment: comment, pending_only: !!session.token, work_session, claim_token:session.token, expected_status:annotationReviewStatus(target,'detection') });
       reviewed = true;
       if (!approved) {
         setRejectOpen(false);
@@ -520,9 +524,9 @@ export default function DetectionWorkspace({initial,cropLabels,imageView,setImag
   </Radio.Group>;
   return <Card className="detection-workspace" title={project && asset?.id===assetId ? `${project.project_name} · ${asset?.original_name || ''}` : '检测标注工作台'}
     extra={asset&&<Space wrap><Link to={fromAutomationReview?`/review-queue?project_id=${asset.project_id}`:(fromReview || fromAnnotation) ? `/annotations?${returnParams.toString()}` : isAdmin ? `/projects/${asset.project_id}/images${workJobId?`?work_job_id=${workJobId}`:''}` : `/annotations?project_id=${asset.project_id}`}>{fromAutomationReview?'返回管理员待审队列':`返回 ${project?.project_name || '当前项目'} ${fromAnnotation ? '人工标注' : fromReview || !isAdmin ? '标注与审核' : '项目图片'}`}</Link><AnnotationFullscreenButton/></Space>}>
-    {asset && <WorkActivityTracker key={asset.id} projectId={asset.project_id} assetId={asset.id}
-      enabled={!!image && !error && !readonly && !busy && !jumping && !removalOpen && !!labels.length}
-      initialActivity={!dirty && (fromReview || reviewStatus==='pending' || session.token) ? 'review' : 'annotation'} />}
+    {asset && <WorkActivityTracker finishRef={finishWork} key={asset.id} projectId={asset.project_id} assetId={asset.id}
+      enabled={readyImage===assetId && !error && !readonly && !busy && !jumping && !removalOpen && !!labels.length}
+      initialActivity={(fromReview || reviewStatus==='pending' || session.token) ? 'review' : 'annotation'} />}
     <div className="workspace-alerts">
     {(!labels.length || pendingCategories) && project && <Alert type="warning" showIcon title={pendingCategories?(labels.length?'请在框列表中为导入的框设置类别。':isAdmin?'请先添加类别，再为导入的框设置类别。':'请联系管理员添加类别，再为导入的框设置类别。'):isAdmin?'添加标注类别后即可画框。':'此项目尚未配置标注类别，请联系管理员设置。'}
       action={isAdmin&&<Button size="small" disabled={readonly||busy||drawing||dirty} onClick={()=>void openLabels()}>设置类别</Button>}
@@ -582,7 +586,7 @@ export default function DetectionWorkspace({initial,cropLabels,imageView,setImag
         <Tag>{loading ? '读取中' : readError ? '标注未加载' : dirty ? '未保存' : latest&&hasDetection ? `v${latest.version} · ${{pending:'待审核',approved:'已通过',rejected:'已驳回'}[annotationReviewStatus(latest,'detection')]}` : '待标注'}</Tag>}
     </Space>
     <div className="workspace-grid" ref={canvasPanels}>
-      <div className="workspace-image-column">
+      <div className="workspace-image-column" onLoadCapture={event=>{if(event.target instanceof SVGImageElement)setReadyImage(assetId);}}>
         <div style={{position:'relative',display:'flex',flexDirection:'column',flex:1,minHeight:0}} aria-busy={loading}>
         {(loading||!showingSource&&!image&&!imageState.previewError)&&<div role="status" style={{position:'absolute',top:12,right:12,zIndex:1,padding:'6px 12px',background:'var(--ui-surface)',borderRadius:6}}>{loading&&image?'正在加载标注…':'正在加载图片…'}</div>}
         {loading || readError ? image && <img src={image} alt="当前图片预览" style={{position:'absolute',inset:0,width:'100%',height:'100%',maxHeight:'70dvh',objectFit:'contain'}}/> :

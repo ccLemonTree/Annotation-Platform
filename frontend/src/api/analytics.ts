@@ -1,12 +1,20 @@
 import apiClient, { API_BASE_URL } from './client';
 
 export type WorkActivity = 'annotation' | 'review';
-export interface ActivityHeartbeat {
-  project_id: string; asset_id: string; session_id: string; sequence: number; activity: WorkActivity;
+export interface WorkSession {session_id:string; sequence:number}
+export interface ActivityHeartbeat extends WorkSession {
+  project_id: string; asset_id: string; activity: WorkActivity;
   started_at: string; ended_at: string;
 }
 export interface ActivityReceipt { duplicate: boolean; accepted_seconds: number }
+export type OperationKind = 'review'|'combined'|'annotation';
+export interface Effort {
+  count:number; approved:number; rejected:number; untracked:number;
+  measured_count:number; measured_seconds:number; estimated_count:number; estimated_seconds:number;
+}
+export type Operations = Record<OperationKind,Effort>;
 export interface EfficiencyUser {
+  operations: Operations | null;
   user_id: number; username: string; active_seconds: number | null;
   annotation_seconds: number | null; review_seconds: number | null;
   annotation_images: number; review_images: number; annotation_events: number; review_events: number;
@@ -27,6 +35,7 @@ export interface Analytics {
     human_review_events: number; automatic_review_events: number; rework_events: number; unknown_events: number; import_events: number; batch_events: number;
   };
   efficiency: {
+    operations: Operations;
     timing_status: 'collected' | 'not_collected'; active_seconds: number | null;
     annotation_seconds: number | null; review_seconds: number | null;
     timed_annotation_events: number; timed_review_events: number;

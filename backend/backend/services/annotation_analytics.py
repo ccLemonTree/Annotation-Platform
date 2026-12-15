@@ -11,6 +11,7 @@ from sqlalchemy.exc import IntegrityError
 
 from models import Annotation, AnnotationEvent, Asset, Project, User
 from models.work_session import WorkActivityInterval
+from services.work_effort import summarize_operations
 
 MAX_INTERVAL_SECONDS = 30
 MAX_HEARTBEAT_AGE_SECONDS = 120
@@ -114,8 +115,8 @@ async def annotation_analytics(db, user, project_id, window, section="all"):
     result = dict(definitions=dict(
         quality='按所选日期内创建的最新标注统计当前状态。通过率为通过数除以已审核数，不能代替独立测试集评测。',
         workload='按发生时间统计操作次数。张数按图片去重，同一张图由多人操作时，项目总数只计一张。模型、导入和批处理单列，复用不计工作量。',
-        timing='每人跨标签页去重。两种模式可能重叠，总时长取并集。某段时间内同图只有一种操作时按实际操作归类。',
-        efficiency='以同人、同项目、同图的计时记录匹配操作，提交允许 2 秒延迟。效率为匹配次数除以该模式活跃小时数。缺失时长不推算。'))
+        timing='图片就绪后自动计时，提交时结束，后台和空闲超过 60 秒暂停。同一次保存并审核只计一笔，重叠工时去重。',
+        efficiency='历史按同一人同项目连续提交的间隔估算，超过 60 秒不计。同版本保存后 2 秒内审核合并为一笔。每小时效率仅使用对应时长和有时长的笔数。'))
     if section != 'workload':
         result['quality'] = await _quality(db, scope, project_id, window, dated)
     if section != 'quality':
@@ -310,9 +311,10 @@ async def _workload(db, user, scope, project_id, window, dated):
     base = [*scope, *([event.project_id == project_id] if project_id else [])]
     # Aggregate bulk jobs before transferring rows. Only legacy events need an annotation lookup.
     events = select(
-        event.asset_id, event.user_id, event.action, event.created_at,
+        event.project_id, event.asset_id, event.user_id, event.action, event.created_at,
+        event.detail['annotation_id'].as_string().label('annotation_id'),
+        event.detail['work_session'].label('work_session'),
         source.label('source'),
-        case((source.is_(None), event.detail['annotation_id'].as_string())).label('legacy_id'),
         case((event.action == 'update', event.detail['previous_version'].as_integer())).label('previous_version'),
     ).join(Project, Project.id == event.project_id).where(
         *base, *dated(event.created_at), event.action.in_(actions)).cte('events')
@@ -340,9 +342,9 @@ async def _workload(db, user, scope, project_id, window, dated):
     rows = (await db.execute(select(events).where(individual))).all()
     legacy_ids: set[UUID] = set()
     for row in rows:
-        if row.legacy_id:
+        if row.source is None and row.annotation_id:
             try:
-                legacy_ids.add(UUID(row.legacy_id))
+                legacy_ids.add(UUID(row.annotation_id))
             except (ValueError, TypeError, AttributeError):
                 continue
     by_id = {}
@@ -357,7 +359,7 @@ async def _workload(db, user, scope, project_id, window, dated):
     updates = []
     for row in rows:
         activity = mode(row.action)
-        annotation = by_id.get(_norm_id(row.legacy_id)) if row.legacy_id else None
+        annotation = by_id.get(_norm_id(row.annotation_id)) if row.source is None and row.annotation_id else None
         if annotation and (annotation.annotation_source in AUTOMATIC if activity == 'annotation' else automatic_review(annotation)):
             workload[f'automatic_{activity}_events'] += 1
         elif annotation and activity == 'annotation' and annotation.annotation_source in IMPORTS + BATCH + ('reuse',):
@@ -386,7 +388,8 @@ async def _workload(db, user, scope, project_id, window, dated):
         intervals.append(WorkActivityInterval.ended_at > window.start)
     if window.end:
         intervals.append(WorkActivityInterval.started_at < window.end)
-    query = select(WorkActivityInterval.user_id, WorkActivityInterval.asset_id, WorkActivityInterval.activity,
+    query = select(WorkActivityInterval.project_id, WorkActivityInterval.user_id, WorkActivityInterval.asset_id,
+        WorkActivityInterval.session_id, WorkActivityInterval.sequence, WorkActivityInterval.activity,
         WorkActivityInterval.started_at, WorkActivityInterval.ended_at
     ).join(Project, Project.id == WorkActivityInterval.project_id).where(*intervals)
     times = defaultdict(list)
@@ -406,7 +409,12 @@ async def _workload(db, user, scope, project_id, window, dated):
         pos = bisect_left(values, start)
         return pos < len(values) and values[pos] <= end + grace
 
-    for uid, asset_id, activity, started, ended in (await db.execute(query)).all():
+    clock_rows = (await db.execute(query)).all()
+    user_operations, operations_total = summarize_operations(
+        (op for values in human.values() for op in values), clock_rows, window)
+    for interval in clock_rows:
+        uid, asset_id, activity = interval.user_id, interval.asset_id, interval.activity
+        started, ended = interval.started_at, interval.ended_at
         start = max(started, window.start) if window.start else started
         end = min(ended, window.end) if window.end else ended
         other = 'review' if activity == 'annotation' else 'annotation'
@@ -442,6 +450,7 @@ async def _workload(db, user, scope, project_id, window, dated):
                 f'{activity}_images': len({op.asset_id for op in operations if op.asset_id is not None}),
                 f'timed_{activity}_events': matched,
                 f'{activity}_per_hour': matched*3600/duration if duration and matched else None})
+        row['operations'] = user_operations.get(uid)
         users.append(row)
     active_seconds = sum(r['active_seconds'] or 0 for r in users)
     efficiency = dict(timing_status='collected' if active_seconds else 'not_collected', users=users,
@@ -451,4 +460,5 @@ async def _workload(db, user, scope, project_id, window, dated):
         count = sum(r[f'timed_{activity}_events'] for r in users)
         efficiency.update({f'{activity}_seconds': duration or None, f'timed_{activity}_events': count,
                            f'{activity}_per_hour': count*3600/duration if duration and count else None})
+    efficiency['operations'] = operations_total
     return dict(workload=workload, efficiency=efficiency)
