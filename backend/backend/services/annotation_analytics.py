@@ -411,7 +411,7 @@ async def _workload(db, user, scope, project_id, window, dated):
         return pos < len(values) and values[pos] <= end + grace
 
     clock_rows = (await db.execute(query)).all()
-    user_operations, operations_total = summarize_operations(
+    user_operations, operations_total, by_date, by_project = summarize_operations(
         (op for values in human.values() for op in values), clock_rows, window)
     for interval in clock_rows:
         uid, asset_id, activity = interval.user_id, interval.asset_id, interval.activity
@@ -443,14 +443,18 @@ async def _workload(db, user, scope, project_id, window, dated):
             approved_events=sum(op.action == 'approve' for op in reviews),
             rejected_events=sum(op.action == 'reject' for op in reviews),
             active_seconds=seconds(union_intervals(all_intervals)) if all_intervals else None)
+        processed_images = set()
         for activity in ('annotation', 'review'):
             operations = human[uid, activity]
+            activity_images = {op.asset_id for op in operations if op.asset_id is not None}
+            processed_images.update(activity_images)
             duration = seconds(union_intervals(grouped[uid, activity]))
             matched = sum(timed(op, activity) for op in operations)
             row.update({f'{activity}_seconds': duration or None, f'{activity}_events': len(operations),
-                f'{activity}_images': len({op.asset_id for op in operations if op.asset_id is not None}),
+                f'{activity}_images': len(activity_images),
                 f'timed_{activity}_events': matched,
                 f'{activity}_per_hour': matched*3600/duration if duration and matched else None})
+        row['processed_images'] = len(processed_images)
         row['operations'] = user_operations.get(uid)
         users.append(row)
     active_seconds = sum(r['active_seconds'] or 0 for r in users)
@@ -462,4 +466,6 @@ async def _workload(db, user, scope, project_id, window, dated):
         efficiency.update({f'{activity}_seconds': duration or None, f'timed_{activity}_events': count,
                            f'{activity}_per_hour': count*3600/duration if duration and count else None})
     efficiency['operations'] = operations_total
+    efficiency['by_date'] = by_date
+    efficiency['by_project'] = by_project
     return dict(workload=workload, efficiency=efficiency)

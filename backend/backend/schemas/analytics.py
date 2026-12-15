@@ -15,6 +15,7 @@ def utc_naive(value: datetime) -> datetime:
 class AnalyticsRange(BaseModel):
     start: datetime | None = None
     end: datetime | None = None
+    utc_offset_minutes: int = Field(default=480, ge=-720, le=840)
 
     @field_validator('start', 'end')
     @classmethod

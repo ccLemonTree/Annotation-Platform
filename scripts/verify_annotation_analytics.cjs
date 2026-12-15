@@ -11,6 +11,7 @@ async function verify(page, origin = 'http://127.0.0.1:5178') {
   page.on('requestfailed', req => networkErrors.push(`${req.url()} ${req.failure()?.errorText}`));
   page.on('response', res => { if (res.status() >= 400) networkErrors.push(`${res.status()} ${res.url()}`); });
   const projectId = 'a0000000-0000-4000-8000-000000000001';
+  const secondId = 'a0000000-0000-4000-8000-000000000002';
   const assetId = 'b0000000-0000-4000-8000-000000000001';
   let role = 'admin', timed = false, failAnalytics = false, historical = false;
   const project = { id: projectId, project_name: '分析验收项目', tenant_id: 1,
@@ -30,28 +31,44 @@ async function verify(page, origin = 'http://127.0.0.1:5178') {
       for(const row of historyRows)for(const key of Object.keys(combined))combined[key]+=row.operations.combined[key];
       return {review:empty,combined,annotation:empty};
     }
-    return {review:metric(2,15,5),combined:metric(1,0,10),annotation:metric(6,45,20)};
+    return {review:{...metric(2,15,5),approved:1,rejected:1},combined:{...metric(1,0,10),approved:1},annotation:metric(6,45,20)};
   };
   const historyRows=[
     {username:'成员 A',count:2819,images:2817,estimated_count:2811,estimated_seconds:16768.308064},
     {username:'成员 B',count:83,images:83,estimated_count:78,estimated_seconds:858.313817},
   ].map(({username,...stats},index)=>({
-    user_id:index+1,username,operations:{combined:{...stats,approved:stats.count,rejected:0,
+    user_id:index+1,username,processed_images:stats.images,operations:{combined:{...stats,approved:stats.count,rejected:0,
       measured_count:0,measured_seconds:0,untracked:stats.count-stats.estimated_count}},
   }));
+  const charts=()=>{
+    const query=queries.at(-1);
+    const day=i=>new Date(Date.parse(query.start)+8*3600000+i*86400000).toISOString().slice(0,10);
+    const summary=(images,count,measured_count,measured_seconds,estimated_count,estimated_seconds)=>
+      ({images,count,measured_count,measured_seconds,estimated_count,estimated_seconds});
+    if(!query.project_id) return {
+      by_project:{[projectId]:summary(4,6,0,0,2,15),[secondId]:summary(2,3,0,0,1,20)},
+      by_date:{[day(0)]:summary(6,9,0,0,3,35)},
+    };
+    const total=historical?summary(2900,2902,0,0,2889,17626.621881):summary(6,9,2,60,3,35);
+    const daily=historical?[total]:[
+      summary(1,1,0,0,1,5),summary(2,2,0,0,1,10),summary(1,1,0,0,1,20),null,
+      summary(1,1,0,0,0,0),summary(2,2,1,45,0,0),summary(2,2,1,15,0,0)];
+    return {by_project:{[projectId]:total},by_date:Date.parse(query.end)-Date.parse(query.start)===7*86400000
+      ? Object.fromEntries(daily.flatMap((data,i)=>data?[[day(i),data]]:[])):{[day(0)]:total}};
+  };
   const fixture = () => ({
     quality: { total: 3, approved: 1, rejected: 1, pending: 1, negative_samples: 1,
       sources: { manual: 2, model: 1, unknown: 0 }, review_origins: { human: 1, automatic: 1, unknown: 0 },
       process_pass_rate: .5, categories: [{ label: '人', boxes: 5, assets: 2 }] },
     workload: historical ? {human_processed_images:2900,human_annotation_images:2900,human_review_images:2900,human_annotation_events:2902,
       automatic_annotation_events:0,human_review_events:2902,automatic_review_events:0,rework_events:0,unknown_events:0,import_events:0,batch_events:0}
-      : { human_processed_images: 7, human_annotation_images: 6, human_review_images: 2, import_events: 5, batch_events: 4, human_annotation_events: 7, automatic_annotation_events: 12, human_review_events: 3,
+      : { human_processed_images: 6, human_annotation_images: 6, human_review_images: 2, import_events: 5, batch_events: 4, human_annotation_events: 7, automatic_annotation_events: 12, human_review_events: 3,
       automatic_review_events: 9, rework_events: 2, unknown_events: 0 },
-    efficiency: { operations: operations(), timing_status: timed ? 'collected' : 'not_collected', active_seconds: timed ? 60 : null,
+    efficiency: { ...charts(), operations: operations(), timing_status: timed ? 'collected' : 'not_collected', active_seconds: timed ? 60 : null,
       annotation_seconds: timed ? 45 : null, review_seconds: timed ? 15 : null,
       timed_annotation_events: timed ? 1 : 0, timed_review_events: timed ? 1 : 0,
       annotation_per_hour: timed ? 80 : null, review_per_hour: timed ? 240 : null,
-      users: historical ? historyRows.map(row=>({...row,operations:{...operations(),...row.operations}})) : timed ? [{ operations:operations(), user_id: 1, approved_events: 2, rejected_events: 1, annotation_images: 6, review_images: 2, username: 'fixture', active_seconds: 60, annotation_seconds: 45, review_seconds: 15,
+      users: historical ? historyRows.map(row=>({...row,operations:{...operations(),...row.operations}})) : timed ? [{ operations:operations(), processed_images:6, user_id: 1, approved_events: 2, rejected_events: 1, annotation_images: 6, review_images: 2, username: 'fixture', active_seconds: 60, annotation_seconds: 45, review_seconds: 15,
         annotation_events: 7, review_events: 3, timed_annotation_events: 1, timed_review_events: 1,
         annotation_per_hour: 80, review_per_hour: 240 }] : [] },
     definitions: { quality: '当前流程不是独立测试集准确率。', workload: '人工与自动事件分别计数。',
@@ -85,7 +102,7 @@ async function verify(page, origin = 'http://127.0.0.1:5178') {
         : { workload: fixture().workload, efficiency: fixture().efficiency, definitions: fixture().definitions } });
     }
     if (p === '/api/auth/me') return route.fulfill({ json: { id: 1, tenant_id: 1, username: 'fixture', role } });
-    if (p === '/api/projects') return route.fulfill({ json: { items: [project], total: 1 } });
+    if (p === '/api/projects') return route.fulfill({ json: { items: [project,{...project,id:secondId,project_name:'第二个统计测试项目'}], total: 2 } });
     if (p === `/api/projects/${projectId}`) return route.fulfill({ json: project });
     if (p === `/api/assets/${assetId}`) return route.fulfill({ json: asset });
     if (p === `/api/assets/${assetId}/neighbors`) return route.fulfill({ json: { position: 1, total: 1, previous_id: null, next_id: null } });
@@ -111,6 +128,15 @@ async function verify(page, origin = 'http://127.0.0.1:5178') {
     assert(!queries.at(-1).project_id && queries.at(-1).start && queries.at(-1).end);
     await page.getByRole('menuitem',{name:/质量与效率分析/}).waitFor();
     await page.getByText('模型生成 12 次').waitFor();
+    const chart=page.getByRole('group',{name:/项目统计图/});
+    const panel=page.locator('.ant-card').filter({has:page.getByText('项目工作量与效率',{exact:true})});
+    await panel.locator('strong').filter({hasText:'分析验收项目'}).waitFor();
+    await chart.locator('svg').first().locator('rect[fill="transparent"]').last().click();
+    await panel.locator('strong').filter({hasText:'第二个统计测试项目'}).waitFor();
+    await chart.getByText('180.0',{exact:true}).waitFor();
+    fs.mkdirSync(path.resolve(__dirname, '../output/playwright'), {recursive:true});
+    await panel.screenshot({path:path.resolve(__dirname,'../output/playwright/analytics-projects.png')});
+    checks.push('single day compares projects and reveals full project names and historical rates');
     assert.equal(await page.getByText('最新标注状态').count(),0);
     await page.getByText('标注质量',{exact:true}).click();
     await page.getByText('最新标注状态').waitFor();
@@ -118,33 +144,43 @@ async function verify(page, origin = 'http://127.0.0.1:5178') {
     checks.push('administrator nav, today by default, workload and quality requested separately');
     timed=true;
     await page.goto(`${origin}/analytics?project_id=${projectId}`);
-    await page.getByRole('cell',{name:'240.0 次/小时',exact:true}).waitFor();
+    await page.getByText('成员效率',{exact:true}).waitFor();
     assert.equal(queries.at(-1).project_id,projectId);
     const stat=title=>page.locator('.ant-statistic').filter({hasText:title}).locator('.ant-statistic-content').innerText();
-    assert.equal(await stat('实际处理图片（张）'),'7');
+    assert.equal(await stat('实际处理图片（张）'),'6');
     assert.equal(await stat('总操作次数'),'9');
-    assert.equal(await stat('本类处理图片（张）'),'1');
-    assert.deepEqual((await page.locator('tbody tr[data-row-key]').first().locator('td').allTextContents()).slice(0,3),['fixture','1','2']);
-    assert(!((await page.locator('body').innerText()).includes('笔')));
+    assert.equal(await page.getByLabel('效率类型').count(),0);
+    assert.doesNotMatch(await page.locator('body').innerText(),/笔|未计时/);
     const cells=()=>page.locator('tbody tr[data-row-key]').first().locator('td').allTextContents();
-    assert.ok((await cells()).includes('00:00:15'), 'short measured duration should use HH:mm:ss');
-    assert.ok((await cells()).includes('00:00:05'), 'estimated duration must use the same format');
-    checks.push('distinct images and operation counts appear separately for the scope and each reviewer');
+    assert.deepEqual(await cells(),['fixture','6','9','2','1','2','00:01:00','120.0 次/小时','3','00:00:35','308.6 次/小时']);
+    checks.push('combined row uses distinct images and weighted rates for measured and estimated time');
     await page.getByPlaceholder('不限开始日期').click();
     await page.getByText('近 7 天',{exact:true}).click();
-    await page.waitForFunction(()=>document.body.innerText.includes('240.0 次/小时'));
+    await page.getByRole('cell',{name:'120.0 次/小时',exact:true}).waitFor();
     const days=Date.parse(queries.at(-1).end)-Date.parse(queries.at(-1).start);
     assert.equal(days,7*86400000);
-    await page.getByText('标注并审核',{exact:true}).click();
-    await page.getByRole('cell',{name:'360.0 次/小时',exact:true}).waitFor();
-    await page.getByText('单独标注',{exact:true}).click();
-    await page.getByRole('cell',{name:'80.0 次/小时',exact:true}).waitFor();
-    assert.equal(await stat('本类处理图片（张）'),'5');
-    await page.getByText('纯审核',{exact:true}).click();
-    await page.getByRole('cell',{name:'240.0 次/小时',exact:true}).waitFor();
+    assert.equal(queries.at(-1).utc_offset_minutes,'480');
+    assert.equal(await chart.locator('svg').count(),4);
+    assert.equal(await chart.locator('svg').first().locator('g[fill] rect').count(),7);
+    assert.equal(await chart.locator('svg').last().locator('circle').count(),5);
+    await chart.press('ArrowLeft');
+    await chart.getByText('00:00:45',{exact:true}).waitFor();
+    await chart.getByText('80.0',{exact:true}).waitFor();
+    await chart.locator('svg').first().locator('rect[fill="transparent"]').nth(6).hover();
+    await chart.getByText('240.0',{exact:true}).waitFor();
+    checks.push('daily bars and lines share a keyboard and pointer selection, missing hours stay empty');
     await page.waitForTimeout(400);
-    fs.mkdirSync(path.resolve(__dirname, '../output/playwright'), {recursive:true});
+    await chart.blur();
+    await panel.screenshot({path:path.resolve(__dirname,'../output/playwright/analytics-daily.png')});
+    await page.evaluate(()=>window.scrollTo(0,0));
     await page.screenshot({path:path.resolve(__dirname,'../output/playwright/annotation-analytics.png'),fullPage:true});
+    const requests=queries.length;
+    await page.getByText('按项目',{exact:true}).click();
+    await chart.getByText('120.0',{exact:true}).waitFor();
+    await chart.getByText('308.6',{exact:true}).waitFor();
+    assert.equal(await chart.locator('svg').first().locator('g[fill] rect').count(),1);
+    assert.equal(queries.length,requests);
+    checks.push('project comparison uses range-wide distinct images and weighted rates without fetching again');
     await page.setViewportSize({width:815,height:950});
     assert.equal(await page.evaluate(()=>document.documentElement.scrollWidth>innerWidth),false);
     await page.setViewportSize({width:1440,height:1100});
@@ -152,14 +188,13 @@ async function verify(page, origin = 'http://127.0.0.1:5178') {
     failAnalytics=true;
     await page.getByRole('button',{name:'刷新统计'}).click();
     await page.getByText('统计读取失败，请重试',{exact:true}).waitFor();
-    assert.equal(await page.getByRole('cell',{name:'240.0 次/小时',exact:true}).count(),0);
+    assert.equal(await page.getByRole('cell',{name:'120.0 次/小时',exact:true}).count(),0);
     failAnalytics=false;
     historical=true;
     await page.getByRole('button',{name:/^重\s*试$/}).click();
-    await page.getByText('标注并审核',{exact:true}).click();
     await page.getByRole('cell',{name:'603.5 次/小时',exact:true}).waitFor();
-    assert.deepEqual((await cells()).slice(-7),['0','—','—','2,811','04:39:28','603.5 次/小时','8']);
-    await page.getByText(/此类操作暂无实测工时/).waitFor();
+    assert.deepEqual(await cells(),['成员 A','2,817','2,819','2,819','0','0','—','—','2,811','04:39:28','603.5 次/小时']);
+    assert.doesNotMatch(await page.locator('body').innerText(),/未计时/);
     await page.getByRole('cell',{name:'00:14:18',exact:true}).waitFor();
     await page.getByRole('cell',{name:'327.2 次/小时',exact:true}).waitFor();
     await page.waitForTimeout(350);

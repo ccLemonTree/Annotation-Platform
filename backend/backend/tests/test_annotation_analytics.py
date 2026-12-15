@@ -114,6 +114,39 @@ def test_half_open_utc_time_filters_and_empty_period(analytics_client, auth_head
     empty = summary(analytics_client, auth_headers, test_asset.project_id, start='2026-10-11T00:00:00Z')
     assert empty['quality']['total'] == 0
     assert empty['workload']['human_annotation_events'] == 0
+    assert empty['efficiency']['by_date'] == empty['efficiency']['by_project'] == {}
+
+
+@pytest.mark.asyncio
+async def test_chart_project_and_local_day_scope(analytics_client, auth_headers, test_db, test_asset, other_project):
+    second = Project(tenant_id=1, project_name='第二项目', task_type='detection')
+    test_db.add(second)
+    await test_db.flush()
+    at = datetime(2026, 12, 14, 15, 59, 55)
+    for pid, asset_id, offset, action in [
+        (test_asset.project_id, test_asset.id, 0, 'approve'),
+        (test_asset.project_id, test_asset.id, 10, 'update'),
+        (test_asset.project_id, test_asset.id, 11, 'approve'),
+        (second.id, None, 20, 'reject'),
+        (other_project.id, None, 25, 'reject'),
+    ]:
+        test_db.add(AnnotationEvent(project_id=pid, asset_id=asset_id, user_id=1, action=action,
+            detail={'source':'manual','annotation_id':str(test_asset.id)}, created_at=at+timedelta(seconds=offset)))
+    await test_db.commit()
+    def chart(**params):
+        return analytics_client.get('/api/analytics', headers=auth_headers, params={'section':'workload', **params})
+    assert chart(utc_offset_minutes=841).status_code == 422
+    result = chart(utc_offset_minutes=480).json()['efficiency']
+    days, projects = result['by_date'], result['by_project']
+    assert set(projects) == {str(test_asset.project_id), str(second.id)}
+    assert projects[str(test_asset.project_id)]['images'] == 1
+    assert projects[str(test_asset.project_id)]['count'] == 2
+    assert projects[str(second.id)]['images'] == 0
+    assert days['2026-12-14']['images'] == days['2026-12-15']['images'] == 1
+    assert days['2026-12-14']['count'] == 1 and days['2026-12-15']['count'] == 2
+    assert days['2026-12-15']['estimated_seconds'] == 10
+    scoped = chart(project_id=str(test_asset.project_id), utc_offset_minutes=0).json()['efficiency']
+    assert scoped['by_date'] == {'2026-12-14': projects[str(test_asset.project_id)]}
 
 
 @pytest.mark.asyncio
@@ -157,6 +190,8 @@ async def test_human_images_deduplicate_per_user_and_mode_with_filtered_totals(
     users = {row['user_id']: row for row in result['efficiency']['users']}
     assert users[1]['annotation_images'] == 2
     assert users[1]['review_images'] == 1
+    assert users[1]['processed_images'] == 2
+    assert users[2]['processed_images'] == 1
     assert users[1]['annotation_events'] == 4 and users[1]['review_events'] == 4
     assert users[2]['annotation_images'] == users[2]['review_images'] == 1
     assert result['efficiency']['annotation_per_hour'] is None
@@ -484,6 +519,9 @@ async def test_combined_effort_history_and_measured_submission(analytics_client,
     assert report['combined']['count']==2 and report['combined']['images']==1
     assert report['review']['images']==report['annotation']['images']==1
     assert result['workload']['human_processed_images']==1
+    assert result['efficiency']['users'][0]['processed_images']==1
+    assert result['efficiency']['by_date']['2026-12-15'] == result['efficiency']['by_project'][str(asset.project_id)] == {
+        'images':1, 'count':5, 'measured_count':1, 'measured_seconds':7, 'estimated_count':2, 'estimated_seconds':7}
     assert report['combined']['measured_seconds']==7
     assert report['combined']['estimated_seconds']==4
     assert report['review']['estimated_seconds']==3
@@ -516,7 +554,7 @@ def test_history_never_joins_different_versions_people_or_projects():
     def op(at,kind,version,project=1,user=1,stamp=None):
         return SimpleNamespace(user_id=user,asset_id=project,project_id=project,annotation_id=version,
             action=kind,created_at=datetime(2026,12,1)+timedelta(seconds=at),work_session=stamp)
-    users,totals=summarize_operations([
+    users,totals,_,_=summarize_operations([
         op(0,'create',1),op(1,'approve',2),op(5,'update',3),
         op(6,'approve',3,user=2),op(7,'approve',3,project=2),
         op(9,'update',4,project=2,stamp={'session_id':'missing','sequence':1}),

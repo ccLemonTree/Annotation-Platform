@@ -19,6 +19,11 @@ def _empty():
             for mode in ('review', 'combined', 'annotation')}
 
 
+def _chart_group():
+    return dict(images=set(), count=0, measured_count=0, measured_seconds=0,
+                estimated_count=0, estimated_seconds=0)
+
+
 def summarize_operations(events, intervals, window=None):
     # A session is client-generated. Never credit another user's time or a different image.
     clocks = defaultdict(list)
@@ -31,11 +36,14 @@ def summarize_operations(events, intervals, window=None):
     users = {}
     totals = _empty()
     all_images = defaultdict(set)
+    by_date, by_project = defaultdict(_chart_group), defaultdict(_chart_group)
+    offset = timedelta(minutes=window.utc_offset_minutes if window else 480)
     for uid, records in by_user.items():
         records.sort(key=lambda e: (e.created_at, e.action not in ('create', 'update')))
         groups = users[uid] = _empty()
         images = defaultdict(set)
         spans = []
+        destinations = {}
         index = 0
         previous = None
         while index < len(records):
@@ -47,6 +55,13 @@ def summarize_operations(events, intervals, window=None):
             else:
                 mode = 'review' if first.action in ('approve','reject','match_review') else 'annotation'
             row = groups[mode]
+            # Credit a paired save and review once, on the day the operation finished.
+            day = by_date[(last.created_at + offset).date()]
+            project = by_project[last.project_id]
+            for bucket in (day, project):
+                bucket['count'] += 1
+                if first.asset_id is not None:
+                    bucket['images'].add(first.asset_id)
             row['count'] += 1
             if first.asset_id is not None:
                 images[mode].add(first.asset_id)
@@ -61,27 +76,29 @@ def summarize_operations(events, intervals, window=None):
                     for part in parts:
                         start = max(part.started_at, window.start) if window and window.start else part.started_at
                         stop = min(part.ended_at, window.end) if window and window.end else part.ended_at
-                        spans.append((start, stop, index, mode, 'measured'))
+                        spans.append((start, stop, index, 'measured'))
+                    destinations[index] = (row, day, project)
             elif (previous and previous.project_id == first.project_id and previous.asset_id and first.asset_id
                   and timedelta(0) < first.created_at - previous.created_at <= timedelta(seconds=60)):
-                spans.append((previous.created_at, first.created_at, index, mode, 'estimated'))
+                spans.append((previous.created_at, first.created_at, index, 'estimated'))
+                destinations[index] = (row, day, project)
             previous = last
             index += 1
 
         # Overlapping tabs share a single clock. Give each instant to only one operation.
         credited = set()
         end = None
-        for start, stop, index, mode, source in sorted(spans):
+        for start, stop, index, source in sorted(spans):
             if end is not None:
                 start = max(start, end)
             if start >= stop:
                 continue
             end = stop
-            row = groups[mode]
-            row[source+'_seconds'] += (stop-start).total_seconds()
-            if index not in credited:
-                row[source+'_count'] += 1
-                credited.add(index)
+            elapsed = (stop-start).total_seconds()
+            for bucket in destinations[index]:
+                bucket[source+'_seconds'] += elapsed
+                bucket[source+'_count'] += index not in credited
+            credited.add(index)
         for mode, row in groups.items():
             row['untracked'] = row['count']-row['measured_count']-row['estimated_count']
             for key, value in row.items():
@@ -90,4 +107,7 @@ def summarize_operations(events, intervals, window=None):
             all_images[mode].update(images[mode])
     for mode, row in totals.items():
         row['images'] = len(all_images[mode])
-    return users, totals
+    for series in (by_date, by_project):
+        for bucket in series.values():
+            bucket['images'] = len(bucket['images'])
+    return users, totals, by_date, by_project

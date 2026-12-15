@@ -19,11 +19,12 @@ router = APIRouter()
 @router.get('')
 async def analytics(project_id: UUID | None = None, start: datetime | None = None, end: datetime | None = None,
                     section: Literal['all', 'workload', 'quality'] = 'all',
+                    utc_offset_minutes: int = 480,
                     db: AsyncSession = Depends(get_db_session), user: User = Depends(get_current_user)):
     try:
-        window = AnalyticsRange(start=start, end=end)
+        window = AnalyticsRange(start=start, end=end, utc_offset_minutes=utc_offset_minutes)
     except ValueError:
-        raise HTTPException(422, '时间范围无效：请指定时区，且开始必须早于结束')
+        raise HTTPException(422, '请检查时区偏移和日期范围，开始时间必须早于结束时间')
     return await annotation_analytics(db, user, project_id, window, section)
 
 

@@ -13,8 +13,10 @@ export interface Effort {
   measured_count:number; measured_seconds:number; estimated_count:number; estimated_seconds:number;
 }
 export type Operations = Record<OperationKind,Effort>;
+export type ChartEffort = Omit<Effort,'approved'|'rejected'|'untracked'>;
 export interface EfficiencyUser {
   operations: Operations | null;
+  processed_images: number;
   user_id: number; username: string; active_seconds: number | null;
   annotation_seconds: number | null; review_seconds: number | null;
   annotation_images: number; review_images: number; annotation_events: number; review_events: number;
@@ -36,6 +38,8 @@ export interface Analytics {
   };
   efficiency: {
     operations: Operations;
+    by_date: Record<string,ChartEffort>;
+    by_project: Record<string,ChartEffort>;
     timing_status: 'collected' | 'not_collected'; active_seconds: number | null;
     annotation_seconds: number | null; review_seconds: number | null;
     timed_annotation_events: number; timed_review_events: number;
@@ -43,7 +47,7 @@ export interface Analytics {
   };
   definitions: { quality: string; workload: string; timing: string; efficiency: string };
 }
-export interface AnalyticsFilters { section?: 'quality'|'workload'; project_id?: string; start?: string; end?: string }
+export interface AnalyticsFilters { section?: 'quality'|'workload'; project_id?: string; start?: string; end?: string; utc_offset_minutes?:number }
 
 export async function getAnalytics(params: AnalyticsFilters, signal?: AbortSignal): Promise<Partial<Analytics>> {
   return (await apiClient.get('/api/analytics', { params, signal, timeout:60000, skipErrorToast:true })).data;
