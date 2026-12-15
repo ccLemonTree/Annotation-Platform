@@ -147,6 +147,29 @@ async def test_chart_project_and_local_day_scope(analytics_client, auth_headers,
     assert days['2026-12-15']['estimated_seconds'] == 10
     scoped = chart(project_id=str(test_asset.project_id), utc_offset_minutes=0).json()['efficiency']
     assert scoped['by_date'] == {'2026-12-14': projects[str(test_asset.project_id)]}
+    assert result['users'][0]['by_project'] == projects
+    assert result['users'][0]['by_date'] == days
+
+
+@pytest.mark.asyncio
+async def test_member_charts_keep_daily_images_and_timing_separate(analytics_client, auth_headers, test_db, test_asset):
+    test_db.add(User(id=2, tenant_id=1, username='second', email='second@example.com', password_hash='unused'))
+    await test_db.flush()
+    start = datetime(2026, 12, 14, 2)
+    for uid, offset in [(1, 0), (2, 1), (1, 5), (2, 13), (1, 86400)]:
+        test_db.add(AnnotationEvent(project_id=test_asset.project_id, asset_id=test_asset.id,
+            user_id=uid, action='approve', detail={'source':'manual'}, created_at=start+timedelta(seconds=offset)))
+    await test_db.commit()
+    report = summary(analytics_client, auth_headers, test_asset.project_id, section='workload')['efficiency']
+    one, two = report['users']
+    first, second = '2026-12-14', '2026-12-15'
+    assert one['by_date'][first]['estimated_seconds'] == 5
+    assert two['by_date'][first]['estimated_seconds'] == 12
+    assert one['by_date'][second]['count'] == 1 and second not in two['by_date']
+    assert one['by_project'][str(test_asset.project_id)]['images'] == 1
+    assert report['by_date'][first]['images'] == report['by_project'][str(test_asset.project_id)]['images'] == 1
+    assert report['by_date'][first]['estimated_seconds'] == 17
+    assert report['by_date'][first]['count'] == 4
 
 
 @pytest.mark.asyncio
@@ -520,6 +543,7 @@ async def test_combined_effort_history_and_measured_submission(analytics_client,
     assert report['review']['images']==report['annotation']['images']==1
     assert result['workload']['human_processed_images']==1
     assert result['efficiency']['users'][0]['processed_images']==1
+    assert result['efficiency']['users'][0]['by_date']==result['efficiency']['by_date']
     assert result['efficiency']['by_date']['2026-12-15'] == result['efficiency']['by_project'][str(asset.project_id)] == {
         'images':1, 'count':5, 'measured_count':1, 'measured_seconds':7, 'estimated_count':2, 'estimated_seconds':7}
     assert report['combined']['measured_seconds']==7
@@ -561,4 +585,4 @@ def test_history_never_joins_different_versions_people_or_projects():
     ],[])
     assert totals['combined']['count']==0
     assert totals['annotation']['estimated_seconds']==4 and totals['annotation']['untracked']==2
-    assert totals['review']['estimated_seconds']==1 and users[2]['review']['untracked']==1
+    assert totals['review']['estimated_seconds']==1 and users[2]['operations']['review']['untracked']==1

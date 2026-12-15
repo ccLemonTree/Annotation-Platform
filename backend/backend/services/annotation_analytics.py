@@ -455,7 +455,7 @@ async def _workload(db, user, scope, project_id, window, dated):
                 f'timed_{activity}_events': matched,
                 f'{activity}_per_hour': matched*3600/duration if duration and matched else None})
         row['processed_images'] = len(processed_images)
-        row['operations'] = user_operations.get(uid)
+        row.update(user_operations.get(uid, dict(operations=None, by_date={}, by_project={})))
         users.append(row)
     active_seconds = sum(r['active_seconds'] or 0 for r in users)
     efficiency = dict(timing_status='collected' if active_seconds else 'not_collected', users=users,

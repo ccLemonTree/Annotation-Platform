@@ -40,7 +40,9 @@ def summarize_operations(events, intervals, window=None):
     offset = timedelta(minutes=window.utc_offset_minutes if window else 480)
     for uid, records in by_user.items():
         records.sort(key=lambda e: (e.created_at, e.action not in ('create', 'update')))
-        groups = users[uid] = _empty()
+        groups = _empty()
+        days, projects = defaultdict(_chart_group), defaultdict(_chart_group)
+        users[uid] = dict(operations=groups, by_date=days, by_project=projects)
         images = defaultdict(set)
         spans = []
         destinations = {}
@@ -56,8 +58,8 @@ def summarize_operations(events, intervals, window=None):
                 mode = 'review' if first.action in ('approve','reject','match_review') else 'annotation'
             row = groups[mode]
             # Credit a paired save and review once, on the day the operation finished.
-            day = by_date[(last.created_at + offset).date()]
-            project = by_project[last.project_id]
+            day = days[(last.created_at + offset).date()]
+            project = projects[last.project_id]
             for bucket in (day, project):
                 bucket['count'] += 1
                 if first.asset_id is not None:
@@ -105,6 +107,14 @@ def summarize_operations(events, intervals, window=None):
                 totals[mode][key] += value
             row['images'] = len(images[mode])
             all_images[mode].update(images[mode])
+        # Merge member image sets before replacing them with their individual counts.
+        for member, overall in ((days, by_date), (projects, by_project)):
+            for key, bucket in member.items():
+                target = overall[key]
+                target['images'].update(bucket['images'])
+                for field in ('count', 'measured_count', 'measured_seconds', 'estimated_count', 'estimated_seconds'):
+                    target[field] += bucket[field]
+                bucket['images'] = len(bucket['images'])
     for mode, row in totals.items():
         row['images'] = len(all_images[mode])
     for series in (by_date, by_project):

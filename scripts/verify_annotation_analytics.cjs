@@ -40,7 +40,7 @@ async function verify(page, origin = 'http://127.0.0.1:5178') {
     user_id:index+1,username,processed_images:stats.images,operations:{combined:{...stats,approved:stats.count,rejected:0,
       measured_count:0,measured_seconds:0,untracked:stats.count-stats.estimated_count}},
   }));
-  const charts=()=>{
+  const charts=(member)=>{
     const query=queries.at(-1);
     const day=i=>new Date(Date.parse(query.start)+8*3600000+i*86400000).toISOString().slice(0,10);
     const summary=(images,count,measured_count,measured_seconds,estimated_count,estimated_seconds)=>
@@ -49,8 +49,18 @@ async function verify(page, origin = 'http://127.0.0.1:5178') {
       by_project:{[projectId]:summary(4,6,0,0,2,15),[secondId]:summary(2,3,0,0,1,20)},
       by_date:{[day(0)]:summary(6,9,0,0,3,35)},
     };
-    const total=historical?summary(2900,2902,0,0,2889,17626.621881):summary(6,9,2,60,3,35);
-    const daily=historical?[total]:[
+    if(historical){
+      const counts=[[301,493,327,514,356,447,381],[13,17,0,11,12,16,14]];
+      const times=[[1980,2530,2150,3108,1900,2860,2240.308064],[130,166,0,142,110,151,159.313817]];
+      const series=historyRows.map((row,i)=>counts[i].map((n,j)=>summary(
+        n-(!i&&j===6?2:0),n,0,0,Math.max(0,n-(i?Number(j<6):1+Number(j===6))),times[i][j])));
+      const total=member?member.operations.combined:summary(2900,2902,0,0,2889,17626.621881);
+      const daily=member?series[member.user_id-1]:series[0].map((a,j)=>Object.fromEntries(
+        Object.keys(a).map(k=>[k,a[k]+series[1][j][k]])));
+      return {by_project:{[projectId]:total},by_date:Object.fromEntries(daily.flatMap((d,i)=>d.count?[[day(i),d]]:[]))};
+    }
+    const total=summary(6,9,2,60,3,35);
+    const daily=[
       summary(1,1,0,0,1,5),summary(2,2,0,0,1,10),summary(1,1,0,0,1,20),null,
       summary(1,1,0,0,0,0),summary(2,2,1,45,0,0),summary(2,2,1,15,0,0)];
     return {by_project:{[projectId]:total},by_date:Date.parse(query.end)-Date.parse(query.start)===7*86400000
@@ -68,9 +78,9 @@ async function verify(page, origin = 'http://127.0.0.1:5178') {
       annotation_seconds: timed ? 45 : null, review_seconds: timed ? 15 : null,
       timed_annotation_events: timed ? 1 : 0, timed_review_events: timed ? 1 : 0,
       annotation_per_hour: timed ? 80 : null, review_per_hour: timed ? 240 : null,
-      users: historical ? historyRows.map(row=>({...row,operations:{...operations(),...row.operations}})) : timed ? [{ operations:operations(), processed_images:6, user_id: 1, approved_events: 2, rejected_events: 1, annotation_images: 6, review_images: 2, username: 'fixture', active_seconds: 60, annotation_seconds: 45, review_seconds: 15,
+      users: historical ? historyRows.map(row=>({...row,...charts(row),operations:{...operations(),...row.operations}})) : [{ ...charts(),operations:operations(), processed_images:6, user_id: 1, approved_events: 2, rejected_events: 1, annotation_images: 6, review_images: 2, username: 'fixture', active_seconds: 60, annotation_seconds: 45, review_seconds: 15,
         annotation_events: 7, review_events: 3, timed_annotation_events: 1, timed_review_events: 1,
-        annotation_per_hour: 80, review_per_hour: 240 }] : [] },
+        annotation_per_hour: 80, review_per_hour: 240 }] },
     definitions: { quality: '当前流程不是独立测试集准确率。', workload: '人工与自动事件分别计数。',
       timing: '同一用户跨标签页按区间并集，模式时长不可相加。', efficiency: '只有计时内人工事件进入每小时效率。' },
   });
@@ -197,8 +207,29 @@ async function verify(page, origin = 'http://127.0.0.1:5178') {
     assert.doesNotMatch(await page.locator('body').innerText(),/未计时/);
     await page.getByRole('cell',{name:'00:14:18',exact:true}).waitFor();
     await page.getByRole('cell',{name:'327.2 次/小时',exact:true}).waitFor();
+    assert.equal(await panel.getByRole('combobox').count(),0);
+    const colors=async svg=>svg.locator('g[fill]').evaluateAll(groups=>groups.map(g=>g.getAttribute('fill')));
+    const bars=chart.locator('svg').first(), curves=chart.locator('svg').last();
+    assert.equal(await bars.locator('g[fill] rect').count(),14);
+    assert.equal(new Set(await colors(bars)).size,2);
+    assert.deepEqual(await colors(bars),await colors(curves));
+    assert.equal(await curves.locator('path[stroke-dasharray]').count(),2);
+    assert.equal(await curves.locator('circle').count(),13);
+    await chart.getByText('00:02:39',{exact:true}).waitFor();
+    await chart.getByText('00:37:20',{exact:true}).waitFor();
+    await panel.getByText(/全员去重 393 张/).waitFor();
+    await panel.screenshot({path:path.resolve(__dirname,'../output/playwright/analytics-members.png')});
+    checks.push('members share the same date axis and consistent colors without a member selector');
     await page.waitForTimeout(350);
     await page.screenshot({path:path.resolve(__dirname,'../output/playwright/analytics-estimated.png'),fullPage:true});
+    await page.getByText('按项目',{exact:true}).click();
+    await chart.getByText('603.5',{exact:true}).waitFor();
+    await chart.getByText('327.2',{exact:true}).waitFor();
+    assert.equal(await bars.locator('g[fill] rect').count(),2);
+    await page.setViewportSize({width:815,height:950});
+    assert.equal(await page.evaluate(()=>document.documentElement.scrollWidth>innerWidth),false);
+    await page.setViewportSize({width:1440,height:1100});
+    checks.push('project bars compare both member rates with range-wide deduplication');
     checks.push('historical hours, absent samples and exact rate denominator');
     role='annotator';
     await page.goto(`${origin}/annotate/${assetId}?from=annotation&review_status=pending`);
