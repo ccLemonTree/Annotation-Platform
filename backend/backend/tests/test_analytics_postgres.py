@@ -9,7 +9,7 @@ from alembic import command
 from sqlalchemy import insert, inspect, text
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
-from models import Project, Tenant, User
+from models import Annotation, Asset, Project, Tenant, User
 from schemas.analytics import AnalyticsRange
 from services.annotation_analytics import annotation_analytics
 from tests.test_database_closeout_postgres import bootstrap_module, isolated_pg
@@ -39,6 +39,12 @@ def test_platform_analytics_postgres(isolated_pg):
             FROM generate_series(1,:n) i
         """),dict(n=count,pid=project_id))
         conn.execute(text('ANALYZE annotation_events'))
+        for data in ({'labels':['person']}, {'boxes':None}, {'boxes':[]}, {'boxes':[{'label':'smoke'}]}):
+            asset_id = uuid4()
+            conn.execute(insert(Asset).values(id=asset_id,project_id=project_id,original_name='fixture.jpg',
+                blob_path='fixture.jpg',content_hash=str(asset_id),file_size=1,source_type='upload'))
+            conn.execute(insert(Annotation).values(asset_id=asset_id,project_id=project_id,version=1,is_latest=True,
+                annotation_data=data,annotation_source='auto',review_status='approved'))
 
     async def check():
         async_engine = create_async_engine(engine.url.set(drivername='postgresql+asyncpg'))
@@ -52,7 +58,9 @@ def test_platform_analytics_postgres(isolated_pg):
                     assert result['workload']['human_review_events']==100
                     assert result['workload']['automatic_annotation_events']==(0 if start else count-100)
                 quality=await annotation_analytics(db,actor,project_id,AnalyticsRange(),'quality')
-                assert quality['quality']['total']==0
+                assert quality['quality']['total']==4
+                assert quality['quality']['negative_samples']==1
+                assert quality['quality']['categories']==[{'label':'smoke','boxes':1,'assets':1}]
         finally:
             await async_engine.dispose()
     asyncio.run(check())

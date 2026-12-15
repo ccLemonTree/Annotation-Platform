@@ -143,17 +143,10 @@ async def _quality(db, scope, project_id, window, dated):
         else_='unknown',
     )
     if is_pg:
-        is_neg_expr = case(
-            (and_(
-                func.jsonb_typeof(Annotation.annotation_data['boxes']) == 'array',
-                func.jsonb_array_length(Annotation.annotation_data['boxes']) == 0,
-            ), 1),
-            else_=0,
-        )
-        boxes_col = case(
-            (func.jsonb_typeof(Annotation.annotation_data['boxes']) == 'array', Annotation.annotation_data['boxes']),
-            else_=cast('[]', JSONB),
-        ).label('boxes_arr')
+        # Only an explicit empty array is negative. Non-detection annotations have no boxes.
+        boxes = Annotation.annotation_data['boxes']
+        boxes_col = case((func.jsonb_typeof(boxes) == 'array', boxes)).label('boxes_arr')
+        is_neg_expr = case((func.jsonb_array_length(boxes_col) == 0, 1), else_=0)
     else:
         is_neg_expr = case(
             (and_(
