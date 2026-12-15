@@ -246,7 +246,7 @@ class WorkflowStep(BaseModel):
     min_crop_long_edge: StrictInt = Field(default=0, ge=0, le=32768)
     save_input_boxes: bool | None = None
     overwrite_classification: bool = False
-    auto_approve_confidence: float = Field(default=.9, ge=0, le=1)
+    auto_approve_confidence: float = Field(default=.8, ge=0, le=1)
     branch_config: BranchConfig | None = None
     img_filter_config: ImageFilterConfig | None = None
     box_clean_config: BoxCleanConfig | None = None

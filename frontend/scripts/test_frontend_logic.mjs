@@ -96,7 +96,14 @@ console.log('Running frontend pure logic unit tests...');
 
 // 1. Workflow DAG layout & graph normalization
 const workflowGraph = loadTsModule('src/components/workflow/workflowGraph.ts', {
-  '../../api/modelServices': { DEFAULT_DETECTION_CONFIDENCE: 0.25 },
+  '../../api/modelServices': { DEFAULT_DETECTION_CONFIDENCE: 0.25, DEFAULT_WORKFLOW_APPROVAL_CONFIDENCE: 0.8 },
+});
+
+test('AI review starts at 0.8 and preserves configured thresholds', () => {
+  const review = workflowGraph.createDefaultStep('ai_review', []);
+  assert.equal(review.auto_approve_confidence, 0.8);
+  const { steps } = workflowGraph.normalizeGraph([{ ...review, auto_approve_confidence: 0.9 }]);
+  assert.equal(steps[0].auto_approve_confidence, 0.9);
 });
 
 test('workflowGraph.normalizeGraph builds linear edges and deduplicates keys', () => {

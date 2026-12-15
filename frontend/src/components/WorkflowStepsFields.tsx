@@ -1,6 +1,6 @@
 import { useEffect, useState, type ReactNode } from 'react';
 import { Button, Card, Checkbox, Form, Input, InputNumber, Select, Space, Typography, type FormInstance } from 'antd';
-import { DEFAULT_DETECTION_CONFIDENCE, isModelOffline, type ModelService } from '../api/modelServices';
+import { DEFAULT_DETECTION_CONFIDENCE, DEFAULT_WORKFLOW_APPROVAL_CONFIDENCE, isModelOffline, type ModelService } from '../api/modelServices';
 import { attributeTargets, builtinAttributeTemplates, getAttributeTemplates, resolvedAttributeTemplates, type AttributeSchema, type AttributeTemplate } from '../api/objectAttributes';
 import type { WorkflowOperation, WorkflowStep } from '../api/projectWork';
 import PromptEditor from './PromptEditor';
@@ -105,7 +105,7 @@ export default function WorkflowStepsFields({form,models,attributeDefault,qualit
             </>}
             {detection&&<>
               <Form.Item name={[field.name,'confidence']} label="置信度"><InputNumber min={0} max={1} step={.05} placeholder={String(DEFAULT_DETECTION_CONFIDENCE)}/></Form.Item></>}
-            {review&&<Form.Item name={[field.name,'auto_approve_confidence']} label="模型框自动通过置信度"><InputNumber min={0} max={1} step={.05} placeholder="0.9"/></Form.Item>}
+            {review&&<Form.Item name={[field.name,'auto_approve_confidence']} label="模型框自动通过置信度"><InputNumber min={0} max={1} step={.05} placeholder={String(DEFAULT_WORKFLOW_APPROVAL_CONFIDENCE)}/></Form.Item>}
             {operation==='crop'&&<><Form.Item name={[field.name,'expansion']} label="每侧外扩比例"><InputNumber min={0} max={1} step={.05} placeholder="0.2"/></Form.Item>
               <Form.Item name={[field.name,'min_crop_long_edge']} label="裁剪图最小长边"><InputNumber min={0} max={32768} precision={0} placeholder="0" suffix="px"/></Form.Item></>}
           </Space>

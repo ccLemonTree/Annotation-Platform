@@ -262,7 +262,7 @@ async def test_detection_project_can_chain_crop_filter_and_description(work_env,
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize('score,expected',[(.96,'approved'),(.9,'pending'),(None,'pending')])
+@pytest.mark.parametrize('score,expected',[(.96,'approved'),(.85,'approved'),(.8,'pending'),(None,'pending')])
 async def test_workflow_preannotation_feeds_ai_review(client,auth_headers,work_env,test_engine,monkeypatch,score,expected):
     from models.automation import AutomationItem, AutomationJob
     from schemas.project_work import WorkflowCreate
@@ -300,13 +300,82 @@ async def test_workflow_preannotation_feeds_ai_review(client,auth_headers,work_e
     queue=client.get('/api/annotations',headers=auth_headers,
         params={'project_id':str(env.project.id),'kind':'detection','ai_pending':True})
     assert queue.status_code==200,queue.text
-    assert queue.json()['total']==int(score==.9)
-    if score==.9:
+    assert queue.json()['total']==int(score==.8)
+    if score==.8:
         assert client.post(f'/api/annotations/{annotation.id}/review',headers=auth_headers,
             json={'kind':'detection','approved':True}).status_code==200
         queue=client.get('/api/annotations',headers=auth_headers,
             params={'project_id':str(env.project.id),'kind':'detection','ai_pending':True})
         assert queue.json()['total']==0
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('mode',['recover','exhausted','manual','replaced','invalid','custom'])
+async def test_ai_review_timeout_is_retried_before_manual_fallback(client,auth_headers,work_env,monkeypatch,mode):
+    import json
+    from schemas.project_work import WorkflowCreate
+    from services import project_work, project_workflow
+
+    env=work_env
+    env.project.task_type='detection'
+    env.project.label_schema={'labels':['person']}
+    await env.db.commit()
+    now=1000
+    calls=[]
+    monkeypatch.setattr(project_work,'time',lambda:now)
+    async def detect(*args,**kwargs):
+        return {'boxes':[dict(label='person',x=1,y=2,width=4,height=5,score=.85)]}
+    def respond(request):
+        calls.append(request.extensions['timeout']['read'])
+        if mode=='invalid':return httpx.Response(200,json={})
+        if mode=='exhausted' or len(calls)==1:raise httpx.ReadTimeout('timeout')
+        if len(calls)==2:return httpx.Response(504)
+        verdict=dict(boxes=[dict(index=0,verdict='pass',reason='正确')],completeness='pass',negative='uncertain',reason='完整')
+        return httpx.Response(200,json={'choices':[{'message':{'content':json.dumps(verdict)}}]})
+    monkeypatch.setattr(project_work,'infer',detect)
+    review=dict(operation='ai_review',model_id=env.models[1].id)
+    if mode=='custom':review['auto_approve_confidence']=.9
+    _,job=await project_workflow.create(env.db,env.project,WorkflowCreate(steps=[
+        dict(operation='preannotate',model_id=env.models[0].id),review,
+    ]),env.user.id)
+    async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as worker:
+        assert await project_work.process_one(env.sessions,worker)
+        assert await project_work.process_one(env.sessions,worker)
+        delays={'invalid':[], 'recover':[15,30], 'custom':[15,30], 'manual':[15], 'replaced':[15], 'exhausted':[15,30,60,120]}
+        for delay in delays[mode]:
+            async with env.sessions() as db:
+                item=await db.scalar(select(ProjectWorkItem).where(ProjectWorkItem.job_id==job.id))
+                assert item.status=='retry_wait' and item.result['retry_at']==now+delay
+                annotation=await db.scalar(select(Annotation).where(Annotation.asset_id==env.asset.id))
+                assert annotation.review_status=='pending' and not (annotation.review_by_kind or {}).get('ai_needs_review')
+            if mode=='manual':
+                assert client.post(f'/api/annotations/{annotation.id}/review', headers=auth_headers,
+                    json={'kind':'detection','approved':True}).status_code==200
+            if mode=='replaced':
+                async with env.sessions() as db:
+                    old=await db.get(Annotation,annotation.id)
+                    old.is_latest=False
+                    await db.flush()
+                    db.add(Annotation(project_id=old.project_id,asset_id=old.asset_id,version=2,is_latest=True,
+                        review_status='pending',annotation_source='manual',annotation_data=old.annotation_data))
+                    await db.commit()
+            now+=delay-1
+            assert not await project_work.process_one(env.sessions,worker)
+            now+=1
+            assert await project_work.process_one(env.sessions,worker)
+        now+=600
+        assert not await project_work.process_one(env.sessions,worker)
+    assert calls==[180]*({'invalid':1,'manual':1,'replaced':1,'exhausted':5}.get(mode,3))
+    async with env.sessions() as db:
+        item=await db.scalar(select(ProjectWorkItem).where(ProjectWorkItem.job_id==job.id))
+        if mode=='replaced':
+            assert item.status=='cancelled'
+            assert (await db.scalar(select(Annotation).where(Annotation.asset_id==env.asset.id,Annotation.is_latest.is_(True)))).review_status=='pending'
+            return
+        assert item.status=='completed' and 'retry_at' not in item.result
+        annotation=await db.scalar(select(Annotation).where(Annotation.asset_id==env.asset.id))
+        assert annotation.review_status==('approved' if mode in ('manual','recover') else 'pending')
+        assert bool((annotation.review_by_kind or {}).get('ai_needs_review'))==(mode in ('exhausted','invalid','custom'))
 
 
 @pytest.mark.asyncio

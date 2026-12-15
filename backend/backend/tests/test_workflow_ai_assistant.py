@@ -226,6 +226,7 @@ def test_template_recovers_from_repeated_refusal_without_changing_chat(client, a
             assert boxes['operation']=='preannotate' and boxes['labels']==['yolov5head','yolov5nohead']
             assert review['labels']==boxes['labels']
             assert review['operation']=='ai_review' and review['model_id']==vision
+            assert review['auto_approve_confidence']==.8
             assert '待配置' in str(plan['warnings'])
 
 

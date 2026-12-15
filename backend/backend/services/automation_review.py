@@ -136,7 +136,7 @@ async def audit_image(config, content, boxes, labels, expansion, prompt='', clie
                 '框应覆盖同一人的头部（含佩戴的安全帽），仅框帽子、只框脸、框整个人或错人均不通过。'
             )
         messages,bounds=await asyncio.to_thread(_audit_images,picture,overview,boxes,expansion,indices,description)
-        response=await response_json(client,'POST',config.base_url+config.endpoint,headers=headers(config),json={
+        response=await response_json(client,'POST',config.base_url+config.endpoint,headers=headers(config),timeout=config.timeout_seconds,json={
             'model':config.model_name,'messages':[{'role':'user','content':messages}], 'temperature':0,'max_tokens':768,
             'response_format':{'type':'json_object'},'chat_template_kwargs':{'enable_thinking':False}})
         try:

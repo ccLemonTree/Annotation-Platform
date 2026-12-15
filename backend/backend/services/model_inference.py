@@ -64,6 +64,8 @@ async def response_json(client, method, url, retry_transient=False, **kwargs):
             if retry_transient and attempt == 0 and status in (502, 503, 504):
                 await asyncio.sleep(.5)
                 continue
+            if status == 504:
+                raise HTTPException(504, '模型网关超时，请稍后重试') from None
             reason = ('鉴权失败，请检查服务凭据' if status in (401, 403) else
                 '接口不存在，请检查服务路径' if status == 404 else
                 '网关或模型后端暂时不可用，请稍后重试' if status >= 500 else '请检查服务配置和请求参数')

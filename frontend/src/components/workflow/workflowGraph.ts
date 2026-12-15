@@ -1,6 +1,6 @@
 import type { ModelService } from '../../api/modelServices';
 import type { WorkflowEdge, WorkflowOperation, WorkflowStep } from '../../api/projectWork';
-import { DEFAULT_DETECTION_CONFIDENCE } from '../../api/modelServices';
+import { DEFAULT_DETECTION_CONFIDENCE, DEFAULT_WORKFLOW_APPROVAL_CONFIDENCE } from '../../api/modelServices';
 
 export const WORKFLOW_OPERATIONS: Record<WorkflowOperation, string> = {
   crop: '检测切图',
@@ -243,7 +243,7 @@ export function createDefaultStep(operation: WorkflowOperation, existing: Workfl
     expansion: operation === 'crop' ? 0.2 : undefined,
     min_crop_long_edge: operation === 'crop' ? 0 : undefined,
     save_input_boxes: operation === 'crop' ? false : undefined,
-    auto_approve_confidence: operation === 'ai_review' ? 0.9 : undefined,
+    auto_approve_confidence: operation === 'ai_review' ? DEFAULT_WORKFLOW_APPROVAL_CONFIDENCE : undefined,
     prompt: operation === 'filter' ? '保留主体清晰可见、符合项目目标的图片' : operation === 'quality' ? '画面清晰、主体完整无严重遮挡或模糊' : '',
   };
 }

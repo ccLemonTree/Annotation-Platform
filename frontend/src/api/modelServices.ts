@@ -2,6 +2,7 @@ import apiClient from './client';
 import type { Box } from '../components/detectionEditor';
 
 export const DEFAULT_DETECTION_CONFIDENCE = 0.85;
+export const DEFAULT_WORKFLOW_APPROVAL_CONFIDENCE = 0.8;
 
 export type ModelKind = 'detection' | 'caption' | 'llm' | 'embedding' | 'reranker';
 export type ModelProtocol = 'model_service' | 'openai_chat' | 'openai_embedding' | 'openai_rerank' | 'jev_decide';

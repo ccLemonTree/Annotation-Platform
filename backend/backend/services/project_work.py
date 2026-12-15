@@ -39,6 +39,8 @@ from config.settings import settings
 _worker=None
 logger=logging.getLogger(__name__)
 MAX_AUTO_RETRY_ATTEMPTS = 5
+# Bound vision review separately from the higher-throughput detection workers.
+_review_slots = asyncio.Semaphore(8)
 INTERRUPTED_ERROR='服务重启中断，请重试'
 LEGACY_RETRY_ERRORS=(
     INTERRUPTED_ERROR,
@@ -936,6 +938,8 @@ async def finish(sessions,work,result,error):
                     and item.asset_id is not None
                 )
                 if can_auto_retry:
+                    if work.get('review_retry_annotation_id'):
+                        metadata['review_retry_annotation_id']=work['review_retry_annotation_id']
                     metadata['retry_at']=int(time())+min(300,15*2**min(item.attempt-1,5))
                     item.status='retry_wait'
                 else:
@@ -1058,6 +1062,14 @@ async def process_one(sessions,client):
         if (job.options.get('save_attributes') or job.options.get('save_description')
                 or job.operation in ('preannotate','preannotate_keypoints','ai_review','classify','branch','box_clean','img_transform','script')):
             previous=await db.scalar(select(Annotation).where(Annotation.asset_id==item.asset_id,Annotation.is_latest.is_(True)))
+            if job.operation=='ai_review':
+                original=(item.result or {}).get('review_retry_annotation_id')
+                if original and (not previous or str(previous.id)!=original):
+                    item.status='cancelled';item.error='审核对象已变更，保留现有标注'
+                    await db.commit()
+                    return True
+                if previous:
+                    work['review_retry_annotation_id']=str(previous.id)
             retry_annotation_id=(item.result or {}).get('attribute_retry_annotation_id')
             if retry_annotation_id and (not previous or str(previous.id)!=retry_annotation_id
                     or previous.annotation_source!='auto' or previous.status_for('image')!='pending'
@@ -1213,9 +1225,16 @@ async def process_one(sessions,client):
                 else:
                     work['project_labels']=labels
                     try:
-                        evidence=await audit_image(config,content,boxes,req_labels or labels,options['expansion'],options['prompt'],client)
+                        async with _review_slots:
+                            reviewer=config.model_copy(update={'timeout_seconds':180})
+                            evidence=await audit_image(reviewer,content,boxes,req_labels or labels,options['expansion'],options['prompt'],client)
                     except HTTPException as exc:
-                        evidence=dict(boxes=[],completeness='uncertain',negative='uncertain',reason=str(exc.detail))
+                        if exc.status_code==504 and options.get('workflow_streaming') and work['attempt']<MAX_AUTO_RETRY_ATTEMPTS:
+                            raise
+                        reason=str(exc.detail)
+                        if exc.status_code==504:
+                            reason=f"模型审核超时，已尝试 {work['attempt']} 次，需人工审核"
+                        evidence=dict(boxes=[],completeness='uncertain',negative='uncertain',reason=reason)
                     approved=auto_pass(boxes,evidence,options['auto_approve_confidence'],work['annotation_source'] in ('auto','model'))
                     result=dict(approved=approved,evidence=evidence,reason=evidence['reason'])
             else:

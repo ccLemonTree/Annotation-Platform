@@ -18,6 +18,7 @@ import { DeleteOutlined, PlusOutlined, ThunderboltOutlined } from '@ant-design/i
 import { isAxiosError } from 'axios';
 import {
   DEFAULT_DETECTION_CONFIDENCE,
+  DEFAULT_WORKFLOW_APPROVAL_CONFIDENCE,
   isModelOffline,
   type ModelService,
 } from '../../api/modelServices';
@@ -445,8 +446,8 @@ export default function WorkflowNodeDrawer({
                     max={1}
                     step={0.05}
                     disabled={disabled}
-                    value={step.auto_approve_confidence ?? 0.9}
-                    onChange={v => onUpdateStep({ ...step, auto_approve_confidence: v ?? 0.9 })}
+                    value={step.auto_approve_confidence ?? DEFAULT_WORKFLOW_APPROVAL_CONFIDENCE}
+                    onChange={v => onUpdateStep({ ...step, auto_approve_confidence: v ?? DEFAULT_WORKFLOW_APPROVAL_CONFIDENCE })}
                   />
                 </div>
               )}
