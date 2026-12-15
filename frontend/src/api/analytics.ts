@@ -9,7 +9,7 @@ export interface ActivityHeartbeat extends WorkSession {
 export interface ActivityReceipt { duplicate: boolean; accepted_seconds: number }
 export type OperationKind = 'review'|'combined'|'annotation';
 export interface Effort {
-  count:number; approved:number; rejected:number; untracked:number;
+  count:number; images:number; approved:number; rejected:number; untracked:number;
   measured_count:number; measured_seconds:number; estimated_count:number; estimated_seconds:number;
 }
 export type Operations = Record<OperationKind,Effort>;
@@ -31,7 +31,7 @@ export interface Analytics {
     categories: { label: string; boxes: number; assets: number }[];
   };
   workload: {
-    human_annotation_images: number; human_review_images: number; human_annotation_events: number; automatic_annotation_events: number;
+    human_processed_images: number; human_annotation_images: number; human_review_images: number; human_annotation_events: number; automatic_annotation_events: number;
     human_review_events: number; automatic_review_events: number; rework_events: number; unknown_events: number; import_events: number; batch_events: number;
   };
   efficiency: {

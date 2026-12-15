@@ -22,7 +22,7 @@ async function verify(page, origin = 'http://127.0.0.1:5178') {
   const old = { ...latest, id: 'c0000000-0000-4000-8000-000000000001', version: 1, is_latest: false, review_status: 'rejected' };
   const submissions=[];
   const operations=()=>{
-    const metric=(count,measured,estimated)=>({count,approved:0,rejected:0,measured_count:timed&&measured?1:0,
+    const metric=(count,measured,estimated)=>({count,images:Math.max(1,count-1),approved:0,rejected:0,measured_count:timed&&measured?1:0,
       measured_seconds:timed?measured:0,estimated_count:1,estimated_seconds:estimated,untracked:count-(timed&&measured?2:1)});
     return {review:metric(2,15,5),combined:metric(1,0,10),annotation:metric(6,45,20)};
   };
@@ -30,7 +30,7 @@ async function verify(page, origin = 'http://127.0.0.1:5178') {
     quality: { total: 3, approved: 1, rejected: 1, pending: 1, negative_samples: 1,
       sources: { manual: 2, model: 1, unknown: 0 }, review_origins: { human: 1, automatic: 1, unknown: 0 },
       process_pass_rate: .5, categories: [{ label: '人', boxes: 5, assets: 2 }] },
-    workload: { human_annotation_images: 6, human_review_images: 2, import_events: 5, batch_events: 4, human_annotation_events: 7, automatic_annotation_events: 12, human_review_events: 3,
+    workload: { human_processed_images: 7, human_annotation_images: 6, human_review_images: 2, import_events: 5, batch_events: 4, human_annotation_events: 7, automatic_annotation_events: 12, human_review_events: 3,
       automatic_review_events: 9, rework_events: 2, unknown_events: 0 },
     efficiency: { operations: operations(), timing_status: timed ? 'collected' : 'not_collected', active_seconds: timed ? 60 : null,
       annotation_seconds: timed ? 45 : null, review_seconds: timed ? 15 : null,
@@ -103,19 +103,27 @@ async function verify(page, origin = 'http://127.0.0.1:5178') {
     checks.push('administrator nav, today by default, workload and quality requested separately');
     timed=true;
     await page.goto(`${origin}/analytics?project_id=${projectId}`);
-    await page.getByRole('cell',{name:'240.0 笔/小时',exact:true}).waitFor();
+    await page.getByRole('cell',{name:'240.0 次/小时',exact:true}).waitFor();
     assert.equal(queries.at(-1).project_id,projectId);
+    const stat=title=>page.locator('.ant-statistic').filter({hasText:title}).locator('.ant-statistic-content').innerText();
+    assert.equal(await stat('实际处理图片（张）'),'7');
+    assert.equal(await stat('总操作次数'),'9');
+    assert.equal(await stat('本类处理图片（张）'),'1');
+    assert.deepEqual((await page.locator('tbody tr[data-row-key]').first().locator('td').allTextContents()).slice(0,3),['fixture','1','2']);
+    assert(!((await page.locator('body').innerText()).includes('笔')));
+    checks.push('distinct images and operation counts appear separately for the scope and each reviewer');
     await page.getByPlaceholder('不限开始日期').click();
     await page.getByText('近 7 天',{exact:true}).click();
-    await page.waitForFunction(()=>document.body.innerText.includes('240.0 笔/小时'));
+    await page.waitForFunction(()=>document.body.innerText.includes('240.0 次/小时'));
     const days=Date.parse(queries.at(-1).end)-Date.parse(queries.at(-1).start);
     assert.equal(days,7*86400000);
     await page.getByText('标注并审核',{exact:true}).click();
-    await page.getByRole('cell',{name:'360.0 笔/小时',exact:true}).waitFor();
+    await page.getByRole('cell',{name:'360.0 次/小时',exact:true}).waitFor();
     await page.getByText('单独标注',{exact:true}).click();
-    await page.getByRole('cell',{name:'80.0 笔/小时',exact:true}).waitFor();
+    await page.getByRole('cell',{name:'80.0 次/小时',exact:true}).waitFor();
+    assert.equal(await stat('本类处理图片（张）'),'5');
     await page.getByText('纯审核',{exact:true}).click();
-    await page.getByRole('cell',{name:'240.0 笔/小时',exact:true}).waitFor();
+    await page.getByRole('cell',{name:'240.0 次/小时',exact:true}).waitFor();
     await page.waitForTimeout(400);
     fs.mkdirSync(path.resolve(__dirname, '../output/playwright'), {recursive:true});
     await page.screenshot({path:path.resolve(__dirname,'../output/playwright/annotation-analytics.png'),fullPage:true});
@@ -126,7 +134,7 @@ async function verify(page, origin = 'http://127.0.0.1:5178') {
     failAnalytics=true;
     await page.getByRole('button',{name:'刷新统计'}).click();
     await page.getByText('统计读取失败，请重试',{exact:true}).waitFor();
-    assert.equal(await page.getByRole('cell',{name:'240.0 笔/小时',exact:true}).count(),0);
+    assert.equal(await page.getByRole('cell',{name:'240.0 次/小时',exact:true}).count(),0);
     failAnalytics=false;
     role='annotator';
     await page.goto(`${origin}/annotate/${assetId}?from=annotation&review_status=pending`);

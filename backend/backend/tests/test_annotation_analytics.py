@@ -149,6 +149,11 @@ async def test_human_images_deduplicate_per_user_and_mode_with_filtered_totals(
     assert workload['human_review_events'] == 5
     assert workload['human_annotation_images'] == 2
     assert workload['human_review_images'] == 1
+    assert workload['human_processed_images'] == 2
+    ops = result['efficiency']['operations']
+    assert ops['review']['images'] == 1 and ops['annotation']['images'] == 2
+    assert ops['combined']['images'] == 0
+    assert all(row['operations']['review']['images'] == 1 for row in result['efficiency']['users'])
     users = {row['user_id']: row for row in result['efficiency']['users']}
     assert users[1]['annotation_images'] == 2
     assert users[1]['review_images'] == 1
@@ -476,7 +481,9 @@ async def test_combined_effort_history_and_measured_submission(analytics_client,
     await test_db.commit()
     result=summary(analytics_client,auth_headers,asset.project_id)
     report=result['efficiency']['operations']
-    assert report['combined']['count']==2
+    assert report['combined']['count']==2 and report['combined']['images']==1
+    assert report['review']['images']==report['annotation']['images']==1
+    assert result['workload']['human_processed_images']==1
     assert report['combined']['measured_seconds']==7
     assert report['combined']['estimated_seconds']==4
     assert report['review']['estimated_seconds']==3

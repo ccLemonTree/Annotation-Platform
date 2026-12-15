@@ -30,9 +30,11 @@ def summarize_operations(events, intervals, window=None):
         by_user[event.user_id].append(event)
     users = {}
     totals = _empty()
+    all_images = defaultdict(set)
     for uid, records in by_user.items():
         records.sort(key=lambda e: (e.created_at, e.action not in ('create', 'update')))
         groups = users[uid] = _empty()
+        images = defaultdict(set)
         spans = []
         index = 0
         previous = None
@@ -46,6 +48,8 @@ def summarize_operations(events, intervals, window=None):
                 mode = 'review' if first.action in ('approve','reject','match_review') else 'annotation'
             row = groups[mode]
             row['count'] += 1
+            if first.asset_id is not None:
+                images[mode].add(first.asset_id)
             row['approved'] += last.action == 'approve'
             row['rejected'] += last.action == 'reject'
             stamp = first.work_session
@@ -82,4 +86,8 @@ def summarize_operations(events, intervals, window=None):
             row['untracked'] = row['count']-row['measured_count']-row['estimated_count']
             for key, value in row.items():
                 totals[mode][key] += value
+            row['images'] = len(images[mode])
+            all_images[mode].update(images[mode])
+    for mode, row in totals.items():
+        row['images'] = len(all_images[mode])
     return users, totals

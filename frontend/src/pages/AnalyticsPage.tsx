@@ -16,13 +16,14 @@ const duration = (seconds: number | null) => {
 };
 const operationNames = {review:'纯审核', combined:'标注并审核', annotation:'单独标注'};
 const kinds = ['review','combined','annotation'] as const;
-const rate = (count:number, seconds:number) => count && seconds ? (count*3600/seconds).toFixed(1)+' 笔/小时' : '—';
+const rate = (count:number, seconds:number) => count && seconds ? (count*3600/seconds).toFixed(1)+' 次/小时' : '—';
 const hours = (seconds:number) => seconds ? duration(seconds) : '—';
 
 function Workload({workload:w, efficiency:e}: Pick<Analytics, 'workload'|'efficiency'>) {
   const [mode,setMode]=useState<OperationKind>('review');
   const totals=e.operations;
   const current=totals[mode];
+  const tableWidth=mode==='annotation'?970:1090;
   const measured=kinds.reduce((sum,key)=>sum+totals[key].measured_seconds,0);
   const estimated=kinds.reduce((sum,key)=>sum+totals[key].estimated_seconds,0);
   const rows=e.users.flatMap(user=>user.operations && user.operations[mode].count
@@ -30,15 +31,17 @@ function Workload({workload:w, efficiency:e}: Pick<Analytics, 'workload'|'effici
   return <Space orientation="vertical" size="middle" style={{width:'100%'}}>
     <Card title="人工工作量">
       <Row gutter={[16,16]}>
-        {kinds.map(key=><Col key={key} xs={12} lg={6}><Statistic title={operationNames[key]+'（笔）'} value={totals[key].count}/></Col>)}
-        <Col xs={12} lg={6}><Statistic title="人工返工（次）" value={w.rework_events}/></Col>
+        <Col xs={12} md={8} xl={4}><Statistic title="实际处理图片（张）" value={w.human_processed_images}/></Col>
+        <Col xs={12} md={8} xl={4}><Statistic title="总操作次数" value={kinds.reduce((sum,key)=>sum+totals[key].count,0)}/></Col>
+        {kinds.map(key=><Col key={key} xs={12} md={8} xl={4}><Statistic title={operationNames[key]+'（次）'} value={totals[key].count}/></Col>)}
+        <Col xs={12} md={8} xl={4}><Statistic title="人工返工（次）" value={w.rework_events}/></Col>
       </Row>
       <Typography.Paragraph style={{margin:'18px 0 6px'}}>
         实测工时 <strong>{hours(measured)}</strong>　历史估算 <strong>{hours(estimated)}</strong>
       </Typography.Paragraph>
       <Typography.Text type="secondary">
         人工保存 {w.human_annotation_events} 次（{w.human_annotation_images} 张），审核 {w.human_review_events} 次（{w.human_review_images} 张）。
-        同一次保存并审核只计一笔工时，图片张数分别去重。
+        保存并审核只计一次操作。同一张图片由多人处理或重复提交，实际处理图片总数只计一张。
       </Typography.Text>
     </Card>
     <Card>
@@ -48,31 +51,33 @@ function Workload({workload:w, efficiency:e}: Pick<Analytics, 'workload'|'effici
           onChange={value=>setMode(value as OperationKind)}/>
       </Space>
       <Row gutter={[16,16]} style={{marginBottom:16}}>
-        <Col xs={12} md={6}><Statistic title={operationNames[mode]+'（笔）'} value={current.count}/></Col>
-        <Col xs={12} md={6}><Statistic title="实测笔数" value={current.measured_count}/></Col>
-        <Col xs={12} md={6}><Statistic title="估算笔数" value={current.estimated_count}/></Col>
-        <Col xs={12} md={6}><Statistic title="无工时记录（笔）" value={current.untracked}/></Col>
+        <Col xs={12} md={8} xl={5}><Statistic title="本类处理图片（张）" value={current.images}/></Col>
+        <Col xs={12} md={8} xl={5}><Statistic title={operationNames[mode]+'（次）'} value={current.count}/></Col>
+        <Col xs={12} md={8} xl={5}><Statistic title="实测次数" value={current.measured_count}/></Col>
+        <Col xs={12} md={8} xl={5}><Statistic title="估算次数" value={current.estimated_count}/></Col>
+        <Col xs={12} md={8} xl={4}><Statistic title="无工时记录（次）" value={current.untracked}/></Col>
       </Row>
-      <Table key={mode} size="small" rowKey="user_id" dataSource={rows} scroll={{x:1150}} pagination={{pageSize:10,hideOnSinglePage:true}}
+      <Table key={mode} size="small" rowKey="user_id" dataSource={rows} scroll={{x:tableWidth}} pagination={{pageSize:10,hideOnSinglePage:true}}
         locale={{emptyText:'当前范围没有'+operationNames[mode]+'记录'}} columns={[
-          {title:'成员',dataIndex:'username',fixed:'start',width:115},
-          {title:'总笔数',dataIndex:'count',sorter:(a,b)=>a.count-b.count,defaultSortOrder:'descend'},
-          ...(mode==='annotation'?[]:[{title:'通过',dataIndex:'approved'},{title:'驳回',dataIndex:'rejected'}]),
+          {title:'成员',dataIndex:'username',fixed:'start',width:96},
+          {title:'处理图片（张）',dataIndex:'images',width:135,sorter:(a,b)=>a.images-b.images},
+          {title:'总次数',dataIndex:'count',sorter:(a,b)=>a.count-b.count,defaultSortOrder:'descend'},
+          ...(mode==='annotation'?[]:[{title:'通过',dataIndex:'approved',width:60},{title:'驳回',dataIndex:'rejected',width:60}]),
           {title:'实测',children:[
-            {title:'笔数',dataIndex:'measured_count'},
+            {title:'次数',dataIndex:'measured_count',width:62},
             {title:'工时',dataIndex:'measured_seconds',render:hours},
-            {title:'效率',render:(_,r)=>rate(r.measured_count,r.measured_seconds)},
+            {title:'效率',width:112,render:(_,r)=>rate(r.measured_count,r.measured_seconds)},
           ]},
           {title:'历史估算',children:[
-            {title:'笔数',dataIndex:'estimated_count'},
+            {title:'次数',dataIndex:'estimated_count',width:62},
             {title:'工时',dataIndex:'estimated_seconds',render:hours},
-            {title:'效率',render:(_,r)=>rate(r.estimated_count,r.estimated_seconds)},
+            {title:'效率',width:112,render:(_,r)=>rate(r.estimated_count,r.estimated_seconds)},
           ]},
-          {title:'无工时',dataIndex:'untracked'},
+          {title:'无工时（次）',dataIndex:'untracked',width:95},
         ]}/>
       <Typography.Paragraph type="secondary" style={{margin:'14px 0 0'}}>
         实测从图片就绪开始，到提交为止。历史按同人同项目的相邻操作间隔估算，可能包含加载等待。
-        首笔或间隔超过 60 秒的历史操作只计工作量。两种效率分别计算。
+        首次操作或间隔超过 60 秒的历史操作只计工作量。两种效率分别计算。
       </Typography.Paragraph>
     </Card>
     <Card title="模型与其他操作" size="small">

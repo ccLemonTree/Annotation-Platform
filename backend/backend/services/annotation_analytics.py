@@ -115,8 +115,8 @@ async def annotation_analytics(db, user, project_id, window, section="all"):
     result = dict(definitions=dict(
         quality='按所选日期内创建的最新标注统计当前状态。通过率为通过数除以已审核数，不能代替独立测试集评测。',
         workload='按发生时间统计操作次数。张数按图片去重，同一张图由多人操作时，项目总数只计一张。模型、导入和批处理单列，复用不计工作量。',
-        timing='图片就绪后自动计时，提交时结束，后台和空闲超过 60 秒暂停。同一次保存并审核只计一笔，重叠工时去重。',
-        efficiency='历史按同一人同项目连续提交的间隔估算，超过 60 秒不计。同版本保存后 2 秒内审核合并为一笔。每小时效率仅使用对应时长和有时长的笔数。'))
+        timing='图片就绪后自动计时，提交时结束，后台和空闲超过 60 秒暂停。保存并审核只计一次，重叠工时去重。',
+        efficiency='历史按同一人同项目连续提交的间隔估算，超过 60 秒不计。同版本保存后 2 秒内审核合并为一次。每小时效率按有工时记录的操作次数和对应时长计算。'))
     if section != 'workload':
         result['quality'] = await _quality(db, scope, project_id, window, dated)
     if section != 'quality':
@@ -376,6 +376,7 @@ async def _workload(db, user, scope, project_id, window, dated):
             workload['unknown_events'] += 1
     for activity in ('annotation', 'review'):
         workload[f'human_{activity}_images'] = len(images[activity])
+    workload['human_processed_images'] = len(images['annotation'] | images['review'])
     if updates:
         # A rejection can precede the selected window.
         rejects = (await db.execute(select(event.asset_id, event.created_at,
