@@ -739,6 +739,9 @@ export default function DetectionWorkspace({initial,cropLabels,imageView,setImag
           </div>)}
         </div>}
       </Space>:<div style={{marginTop:12}}>
+        {!!yoloBatches.length&&<Alert type="warning" showIcon style={{marginBottom:12}}
+          title="仅添加项目类别不会更新已导入的 YOLO 框"
+          description="请在上方选择对应的导入批次，按类别表填写各编号的名称，再应用到所选批次。"/>}
         <label htmlFor="new-project-labels">输入类别名称，多个类别用逗号或换行分隔。</label>
         <Input.TextArea id="new-project-labels" aria-label="标注类别" value={labelInput} disabled={labelsSaving}
           placeholder="例如：人、车（用逗号分隔）" autoSize={{minRows:2,maxRows:6}} onChange={event=>setLabelInput(event.target.value)}/>

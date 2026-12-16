@@ -1,4 +1,5 @@
 import httpx
+from uuid import uuid4
 import pytest
 from sqlalchemy import select
 from models import Annotation, Asset
@@ -6,6 +7,47 @@ from schemas.project_work import WorkflowCreate, WorkflowStep, WorkflowDryRunReq
 from services import project_work as work, project_workflow, workflow_dry_run
 from tests.test_project_work import work_env
 from tests.test_workflow_ai_assistant import assistant
+
+
+@pytest.mark.asyncio
+async def test_unresolved_yolo_crop(client, auth_headers, work_env, monkeypatch):
+    s = work_env
+    s.project.task_type = 'detection'
+    s.project.label_schema = {'labels':['helmet','head'], 'annotation_scope':'crops'}
+    batch = str(uuid4())
+    source = dict(label='待设置类别（YOLO 0）', yolo_class_id=0, x=3, y=2, width=2, height=2)
+    assert work.map_crop_boxes([source], [], .8) == []
+    s.db.add(Annotation(project_id=s.project.id, asset_id=s.asset.id, version=1, is_latest=True,
+                        annotation_data={'boxes':[source], 'import_source':{'batch_id':batch}}))
+    await s.db.commit()
+    async def detect(*args, **kwargs):
+        return {'boxes':[dict(label='person', x=2, y=1, width=5, height=7)]}
+    monkeypatch.setattr(work, 'infer', detect)
+    monkeypatch.setattr(workflow_dry_run, 'infer', detect)
+    steps = [dict(operation='crop', model_id=s.models[0].id, expansion=0, inherit_boxes=True),
+             dict(operation='ai_review', model_id=s.models[1].id)]
+    pid, uid = s.project.id, s.user.id
+    report = await workflow_dry_run.run_dry_run(s.db, s.project, WorkflowDryRunRequest(steps=steps))
+    for node in report['nodes']:
+        assert not node['error'] and 'YOLO 编号 0' in node['items'][0]['reason']
+    await s.db.refresh(s.project)
+    flow = await project_workflow.create(s.db, s.project, WorkflowCreate(steps=steps), uid)
+    async with httpx.AsyncClient() as worker:
+        for _ in steps:
+            assert await work.process_one(s.sessions, worker)
+    async with s.sessions() as db:
+        job = await db.scalar(select(work.ProjectWorkItem).where(work.ProjectWorkItem.job_id==flow[1].id))
+        assert job.status=='completed' and 'YOLO 编号 0' in job.result['reason']
+        crop_id = job.asset_id
+        child = await db.scalar(select(Annotation).where(Annotation.asset_id==crop_id))
+        assert child.annotation_data['boxes']==[dict(source, x=1, y=1)]
+        assert child.review_status=='pending'
+    endpoint = f'/api/projects/{pid}/yolo-class-mapping'
+    response = client.post(endpoint, headers=auth_headers, json={'batch_id':batch, 'labels':['head','helmet']})
+    assert response.json()['updated_boxes']==1
+    async with s.sessions() as db:
+        child = await db.scalar(select(Annotation).where(Annotation.asset_id==crop_id, Annotation.is_latest.is_(True)))
+        assert child.annotation_data['boxes']==[dict(label='head', x=1, y=1, width=2, height=2)]
 
 
 def test_mapping_geometry():

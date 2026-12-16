@@ -19,7 +19,7 @@ from services.project_workflow import classification_options, workflow_input_sco
 from services.keypoint_preannotation import crop_target_box, predict_keypoints, workflow_keypoint_names
 from services.model_inference import infer
 from services.object_attributes import analyze as analyze_attributes
-from services.project_work import crop_attribute_template, crop_label, crop_region, map_crop_boxes, read_content
+from services.project_work import crop_attribute_template, crop_label, crop_region, map_crop_boxes, pending_yolo_hint, read_content
 from services.annotation_inputs import pending_model_negative
 from services.script_sandbox import run_script
 
@@ -292,7 +292,10 @@ async def run_dry_run(db, project, request: WorkflowDryRunRequest) -> dict:
                                 'reason': '关键点预标注完成' if result is not boxes else '无待补标关键点',
                                 'boxes': result[:30], 'preview_url': _preview_data_url(content), 'width': width, 'height': height})
                         elif op == 'ai_review':
-                            if sim.get('manual_review'):
+                            if hint := pending_yolo_hint(sim['boxes']):
+                                routed_outputs.append(({'default'}, [sim]))
+                                item_summaries.append({'name':sim['original_name'], 'passed':True, 'reason':hint})
+                            elif sim.get('manual_review'):
                                 routed_outputs.append(({'default'}, [sim]))
                                 item_summaries.append({'name':sim['original_name'], 'passed':True, 'reason':'映射框重叠或截断，需人工复核'})
                             elif not sim['boxes']:
@@ -349,6 +352,8 @@ async def run_dry_run(db, project, request: WorkflowDryRunRequest) -> dict:
                                         child.update(boxes=items, preserve_boxes=bool(items), has_annotation=bool(items),
                                                      manual_review=manual, crop_target_box=None)
                                     reason += f'，映射 {sum(len(c["boxes"]) for c in derived_sims)} 个框，未匹配 {sum(not c["boxes"] for c in derived_sims)} 张'
+                                    if hint := pending_yolo_hint(b for child in derived_sims for b in child['boxes']):
+                                        reason += '。' + hint
                                 previews = [_preview_data_url(c['content'], boxes=c['boxes']) for c in derived_sims[:4]]
                                 if derived_sims:
                                     routed_outputs.append(({'default'}, derived_sims))

@@ -604,12 +604,17 @@ def crop_attribute_template(asset,templates):
     return label,None,None
 
 
+def pending_yolo_hint(boxes):
+    ids = sorted({b['yolo_class_id'] for b in boxes if 'yolo_class_id' in b})
+    if not ids:
+        return ''
+    return 'YOLO 编号 ' + '、'.join(map(str, ids)) + ' 待确认，请在「设置类别」选择对应导入批次并应用编号映射'
+
+
 def map_crop_boxes(boxes, regions, threshold):
     mapped = [[] for _ in regions]
     manual = set()
     for box in boxes:
-        if 'yolo_class_id' in box:
-            raise HTTPException(400, '请先设置原图 YOLO 标注类别')
         x, y, w, h = (box[k] for k in ('x', 'y', 'width', 'height'))
         hits = []
         for i, (left, top, right, bottom) in enumerate(regions):
@@ -641,14 +646,23 @@ async def inherit_crop_boxes(db, asset, children, work):
     regions = [child.device_info['crop']['region'] for child in crops.values()]
     mapped = map_crop_boxes(boxes, regions, work['options']['min_box_retention'])
     saved = skipped = manual = total = 0
+    unresolved = []
     for child, (items, uncertain) in zip(crops.values(), mapped):
         if not items:
             continue
         if await db.scalar(select(Annotation.id).where(Annotation.asset_id == child.id, Annotation.is_latest.is_(True))) or await active_claim(db, child.id):
             skipped += 1
             continue
-        annotation = await save_annotation(db, child, {'boxes':items, 'negative':False}, 0, work['user_id'],
-                                           source='auto', kind='detection', allow_crop_source=True)
+        data = {'boxes':items, 'negative':False}
+        if any('yolo_class_id' in box for box in items):
+            # Class IDs belong to the import batch, not the project's label order.
+            origin = source.annotation_data.get('import_source') or {}
+            data['import_source'] = {'source':'yolo_crop', 'batch_id':origin.get('batch_id')}
+            annotation = await save_annotation(db, child, data, 0, work['user_id'], source='import_yolo')
+            unresolved.extend(items)
+        else:
+            annotation = await save_annotation(db, child, data, 0, work['user_id'],
+                                               source='auto', kind='detection', allow_crop_source=True)
         if uncertain:
             annotation.review_by_kind = {'ai_needs_review':True, 'crop_manual_review':True}
         total += len(items)
@@ -656,7 +670,8 @@ async def inherit_crop_boxes(db, asset, children, work):
         manual += int(uncertain)
     return dict(mapped_box_count=total, mapped_crop_count=saved, manual_crop_count=manual,
                 source_version=source.version if source else None,
-                reason=f'映射 {total} 个框到 {saved} 张切图，重叠或截断需人工复核 {manual} 张，未匹配 {len(crops)-saved-skipped} 张，保留已有标注或领取中 {skipped} 张')
+                reason=f'映射 {total} 个框到 {saved} 张切图，重叠或截断需人工复核 {manual} 张，未匹配 {len(crops)-saved-skipped} 张，保留已有标注或领取中 {skipped} 张'
+                       + ('。' + pending_yolo_hint(unresolved) if unresolved else ''))
 
 
 async def save_crop_source_boxes(db,asset,boxes,user_id):
@@ -1331,7 +1346,9 @@ async def process_one(sessions,client):
             elif work['operation']=='ai_review':
                 boxes=work['annotation_data'].get('boxes')
                 req_labels = options.get('labels') or []
-                if work.get('crop_manual_review'):
+                if hint := pending_yolo_hint(boxes or []):
+                    result={'reason':hint}
+                elif work.get('crop_manual_review'):
                     result={'reason':'映射框重叠或截断，需人工复核'}
                 elif not boxes and is_helmet_pair(req_labels):
                     result={'reason':'无头部框，无法判断是否佩戴安全帽，需人工审核'}
