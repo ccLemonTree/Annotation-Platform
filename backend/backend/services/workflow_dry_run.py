@@ -5,7 +5,7 @@ from io import BytesIO
 from time import perf_counter
 import httpx
 from fastapi import HTTPException
-from PIL import Image
+from PIL import Image, ImageDraw
 from sqlalchemy import select
 
 from models import Annotation, Asset
@@ -19,16 +19,21 @@ from services.project_workflow import classification_options, workflow_input_sco
 from services.keypoint_preannotation import crop_target_box, predict_keypoints, workflow_keypoint_names
 from services.model_inference import infer
 from services.object_attributes import analyze as analyze_attributes
-from services.project_work import crop_attribute_template, crop_label, crop_region, read_content
+from services.project_work import crop_attribute_template, crop_label, crop_region, map_crop_boxes, read_content
 from services.annotation_inputs import pending_model_negative
 from services.script_sandbox import run_script
 
 MAX_STAGE_ITEMS = 6
 
 
-def _preview_data_url(content: bytes, max_side: int = 280) -> str:
+def _preview_data_url(content: bytes, max_side: int = 280, *, boxes=()) -> str:
     with Image.open(BytesIO(content)) as opened:
         pic = opened.convert('RGB')
+        if boxes:
+            draw = ImageDraw.Draw(pic)
+            for box in boxes:
+                x, y = box['x'], box['y']
+                draw.rectangle((x, y, x+box['width'], y+box['height']), outline='#ffcf33', width=max(2, max(pic.size)//140))
         pic.thumbnail((max_side, max_side))
         out = BytesIO()
         pic.save(out, format='JPEG', quality=82)
@@ -38,6 +43,8 @@ def _preview_data_url(content: bytes, max_side: int = 280) -> str:
 async def run_dry_run(db, project, request: WorkflowDryRunRequest) -> dict:
     topo_keys, by_key, adj, entry_keys, resolved_edges = resolve_workflow_dag(request.steps, request.edges)
 
+    if project.task_type != 'detection' and any(step.inherit_boxes for step in request.steps):
+        raise HTTPException(400, '继承检测框仅支持检测项目')
     conds = await workflow_input_scope(db,project,request)
     query = select(Asset).where(Asset.project_id == project.id, *conds).order_by(Asset.created_at.desc(), Asset.id)
     if request.sample_asset_ids:
@@ -89,6 +96,7 @@ async def run_dry_run(db, project, request: WorkflowDryRunRequest) -> dict:
             'source_type': asset.source_type,
             'crop_label': crop_label(asset),
             'boxes': list(data.get('boxes') or []),
+            'manual_review': bool(ann and (ann.review_by_kind or {}).get('crop_manual_review')),
             'crop_target_box': crop_target_box(crop['box'], crop['region'], asset.width, asset.height)
                 if asset.source_type == 'model_crop' and 'boxes' not in data and crop.get('box') and crop.get('region') else None,
             'attributes': dict(data.get('attributes') or {}),
@@ -284,7 +292,10 @@ async def run_dry_run(db, project, request: WorkflowDryRunRequest) -> dict:
                                 'reason': '关键点预标注完成' if result is not boxes else '无待补标关键点',
                                 'boxes': result[:30], 'preview_url': _preview_data_url(content), 'width': width, 'height': height})
                         elif op == 'ai_review':
-                            if not sim['boxes']:
+                            if sim.get('manual_review'):
+                                routed_outputs.append(({'default'}, [sim]))
+                                item_summaries.append({'name':sim['original_name'], 'passed':True, 'reason':'映射框重叠或截断，需人工复核'})
+                            elif not sim['boxes']:
                                 routed_outputs.append(({'default'}, [sim]))
                                 item_summaries.append({'name': sim['original_name'], 'passed': True, 'reason': '无待审正样本框，转人工审核'})
                             else:
@@ -300,37 +311,50 @@ async def run_dry_run(db, project, request: WorkflowDryRunRequest) -> dict:
                             if op == 'detect':
                                 passed = bool(boxes)
                                 if passed:
-                                    routed_outputs.append(({'default'}, [{**sim, 'boxes': boxes}]))
+                                    routed_outputs.append(({'default'}, [{**sim, 'before_detect':sim.get('before_detect',sim['boxes']), 'boxes': boxes}]))
                                 item_summaries.append({'name': sim['original_name'], 'passed': passed, 'reason': f'检出 {len(boxes)} 个目标', 'boxes': boxes[:30], 'preview_url': _preview_data_url(content), 'width': width, 'height': height})
                             elif op == 'preannotate':
-                                routed_outputs.append(({'default'}, [{**sim, 'boxes': boxes}]))
+                                updated = {**sim, 'boxes':boxes, 'preserve_boxes':True}
+                                updated.pop('before_detect', None)
+                                routed_outputs.append(({'default'}, [updated]))
                                 item_summaries.append({'name': sim['original_name'], 'passed': True, 'reason': f'预标注 {len(boxes)} 个目标框', 'boxes': boxes[:30], 'preview_url': _preview_data_url(content), 'width': width, 'height': height})
                             else:
                                 derived_sims = []
-                                previews = []
                                 with Image.open(BytesIO(content)) as opened:
                                     pic = opened.convert('RGB')
+                                    regions = []
                                     for idx, box in enumerate(boxes):
                                         reg = crop_region(box, width, height, step.expansion)
                                         if max(reg[2] - reg[0], reg[3] - reg[1]) < step.min_crop_long_edge:
                                             continue
+                                        regions.append(reg)
+                                        if len(derived_sims) >= MAX_STAGE_ITEMS:
+                                            continue
                                         buf = BytesIO()
                                         pic.crop(reg).save(buf, format='PNG')
                                         raw_c = buf.getvalue()
-                                        if len(derived_sims) < MAX_STAGE_ITEMS:
-                                            derived_sims.append({
-                                                **sim, 'original_name': f"{sim['original_name']}#{box['label']}_{idx+1}",
-                                                'content': raw_c, 'width': reg[2] - reg[0], 'height': reg[3] - reg[1],
-                                                'source_type': 'model_crop', 'crop_label': box['label'], 'boxes': [],
-                                                'crop_target_box': crop_target_box(box, reg, reg[2] - reg[0], reg[3] - reg[1]),
-                                            })
-                                        if len(previews) < 4:
-                                            previews.append(_preview_data_url(raw_c))
+                                        child = {
+                                            **sim, 'original_name': f"{sim['original_name']}#{box['label']}_{idx+1}",
+                                            'content': raw_c, 'width': reg[2] - reg[0], 'height': reg[3] - reg[1],
+                                            'source_type': 'model_crop', 'crop_label': box['label'], 'boxes': [],
+                                            'has_annotation': False, 'preserve_boxes': False, 'manual_review': False,
+                                            'crop_target_box': crop_target_box(box, reg, reg[2] - reg[0], reg[3] - reg[1]),
+                                        }
+                                        child.pop('before_detect', None)
+                                        derived_sims.append(child)
+                                reason = f'切出 {len(derived_sims)} 张目标子图'
+                                if step.inherit_boxes:
+                                    mapped = map_crop_boxes(sim.get('before_detect',sim['boxes']), regions, step.min_box_retention)
+                                    for child, (items, manual) in zip(derived_sims, mapped):
+                                        child.update(boxes=items, preserve_boxes=bool(items), has_annotation=bool(items),
+                                                     manual_review=manual, crop_target_box=None)
+                                    reason += f'，映射 {sum(len(c["boxes"]) for c in derived_sims)} 个框，未匹配 {sum(not c["boxes"] for c in derived_sims)} 张'
+                                previews = [_preview_data_url(c['content'], boxes=c['boxes']) for c in derived_sims[:4]]
                                 if derived_sims:
                                     routed_outputs.append(({'default'}, derived_sims))
                                 item_summaries.append({
                                     'name': sim['original_name'], 'passed': bool(derived_sims),
-                                    'reason': f'切出 {len(derived_sims)} 张目标子图',
+                                    'reason': reason,
                                     'derived_previews': previews,
                                 })
             except HTTPException as exc:

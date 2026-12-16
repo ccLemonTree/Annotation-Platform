@@ -604,6 +604,61 @@ def crop_attribute_template(asset,templates):
     return label,None,None
 
 
+def map_crop_boxes(boxes, regions, threshold):
+    mapped = [[] for _ in regions]
+    manual = set()
+    for box in boxes:
+        if 'yolo_class_id' in box:
+            raise HTTPException(400, '请先设置原图 YOLO 标注类别')
+        x, y, w, h = (box[k] for k in ('x', 'y', 'width', 'height'))
+        hits = []
+        for i, (left, top, right, bottom) in enumerate(regions):
+            if not (left <= x+w/2 < right and top <= y+h/2 < bottom):
+                continue
+            hits.append(i)
+            x1, y1 = max(x, left), max(y, top)
+            x2, y2 = min(x+w, right), min(y+h, bottom)
+            if (x1, y1, x2, y2) != (x, y, x+w, y+h):
+                manual.add(i)
+            if (x2-x1)*(y2-y1) < (threshold - 1e-9)*w*h:
+                continue
+            child = dict(deepcopy(box), x=x1-left, y=y1-top, width=x2-x1, height=y2-y1)
+            for pt in child.get('keypoints', []):
+                if pt['visibility'] and left <= pt['x'] < right and top <= pt['y'] < bottom:
+                    pt.update(x=pt['x']-left, y=pt['y']-top)
+                else:
+                    pt.update(x=0, y=0, visibility=0)
+            mapped[i].append(child)
+        if len(hits) > 1:
+            manual.update(hits)
+    return [(items, i in manual) for i, items in enumerate(mapped)]
+
+
+async def inherit_crop_boxes(db, asset, children, work):
+    source = await db.scalar(select(Annotation).where(Annotation.asset_id == asset.id, Annotation.is_latest.is_(True)))
+    boxes = source.annotation_data.get('boxes', []) if source else []
+    crops = {child.id: child for child in children}
+    regions = [child.device_info['crop']['region'] for child in crops.values()]
+    mapped = map_crop_boxes(boxes, regions, work['options']['min_box_retention'])
+    saved = skipped = manual = total = 0
+    for child, (items, uncertain) in zip(crops.values(), mapped):
+        if not items:
+            continue
+        if await db.scalar(select(Annotation.id).where(Annotation.asset_id == child.id, Annotation.is_latest.is_(True))) or await active_claim(db, child.id):
+            skipped += 1
+            continue
+        annotation = await save_annotation(db, child, {'boxes':items, 'negative':False}, 0, work['user_id'],
+                                           source='auto', kind='detection', allow_crop_source=True)
+        if uncertain:
+            annotation.review_by_kind = {'ai_needs_review':True, 'crop_manual_review':True}
+        total += len(items)
+        saved += 1
+        manual += int(uncertain)
+    return dict(mapped_box_count=total, mapped_crop_count=saved, manual_crop_count=manual,
+                source_version=source.version if source else None,
+                reason=f'映射 {total} 个框到 {saved} 张切图，重叠或截断需人工复核 {manual} 张，未匹配 {len(crops)-saved-skipped} 张，保留已有标注或领取中 {skipped} 张')
+
+
 async def save_crop_source_boxes(db,asset,boxes,user_id):
     previous=await db.scalar(select(Annotation).where(Annotation.asset_id==asset.id,Annotation.is_latest.is_(True)))
     project=await db.scalar(select(Project).where(Project.id==asset.project_id).with_for_update()
@@ -903,9 +958,11 @@ async def finish(sessions,work,result,error):
                 crop_boxes=[crop['box'] for crop in result['crops'] if crop.get('box')]
                 ids, derived_assets = await persist_derived_crops(db, project, asset, result['crops'],
                     expansion=work['options'].get('expansion', 0.0), model=work['model'], job_id=item.job_id)
+                if work['options'].get('inherit_boxes'):
+                    source_annotation.update(await inherit_crop_boxes(db, asset, derived_assets, work))
                 if project.task_type=='detection' and work['options'].get('save_input_boxes') and result.get('source_boxes'):
-                    source_annotation=await save_crop_source_boxes(db,asset,result['source_boxes'],work['user_id'])
-                elif project.task_type=='detection' and work['options'].get('workflow_id') and crop_boxes:
+                    source_annotation.update(await save_crop_source_boxes(db,asset,result['source_boxes'],work['user_id']))
+                elif project.task_type=='detection' and work['options'].get('workflow_id') and crop_boxes and not work['options'].get('inherit_boxes'):
                     project=await db.scalar(select(Project).where(Project.id==project.id).with_for_update().execution_options(populate_existing=True))
                     await register_detection_labels(db,project,crop_boxes)
                 result=dict(asset_ids=ids,detected_count=len(ids),**source_annotation,
@@ -1129,6 +1186,7 @@ async def process_one(sessions,client):
                     return True
                 if previous:
                     work['review_retry_annotation_id']=str(previous.id)
+                    work['crop_manual_review'] = (previous.review_by_kind or {}).get('crop_manual_review')
             retry_annotation_id=(item.result or {}).get('attribute_retry_annotation_id')
             if retry_annotation_id and (not previous or str(previous.id)!=retry_annotation_id
                     or previous.annotation_source!='auto' or previous.status_for('image')!='pending'
@@ -1273,7 +1331,9 @@ async def process_one(sessions,client):
             elif work['operation']=='ai_review':
                 boxes=work['annotation_data'].get('boxes')
                 req_labels = options.get('labels') or []
-                if not boxes and is_helmet_pair(req_labels):
+                if work.get('crop_manual_review'):
+                    result={'reason':'映射框重叠或截断，需人工复核'}
+                elif not boxes and is_helmet_pair(req_labels):
                     result={'reason':'无头部框，无法判断是否佩戴安全帽，需人工审核'}
                 elif not boxes or work['review_state'].get('status')!='pending':
                     result={'reason':'待审核的正样本才执行 AI 审核，负样本由人工审核'}

@@ -160,6 +160,7 @@ function HistoryConfig({ config }: { config: WorkflowHistoryConfig }) {
                   ? [
                       { key: 'expansion', label: '每侧外扩比例', children: step.expansion == null ? '未记录' : `${Math.round(step.expansion * 10000) / 100}%` },
                       { key: 'min', label: '裁剪图最小长边', children: step.min_crop_long_edge == null ? '未记录' : `${step.min_crop_long_edge} px` },
+                      { key: 'inherit', label: '继承原图标注', children: step.inherit_boxes ? `中心在切图内，保留面积 ≥ ${Math.round((step.min_box_retention ?? .8)*100)}%` : '关闭' },
                       { key: 'boxes', label: '检测框映射到切图前的图片', children: step.save_input_boxes == null ? '未记录' : step.save_input_boxes ? '开启' : '关闭' },
                     ]
                   : []),
@@ -320,6 +321,8 @@ export default function ProjectProcessingWorkflow({
         expansion: s.expansion,
         min_crop_long_edge: s.min_crop_long_edge,
         save_input_boxes: s.save_input_boxes,
+        inherit_boxes: s.inherit_boxes,
+        min_box_retention: s.min_box_retention,
         overwrite_classification: s.overwrite_classification,
         auto_approve_confidence: s.auto_approve_confidence,
         attribute_templates: s.attribute_templates ? structuredClone(s.attribute_templates) : undefined,

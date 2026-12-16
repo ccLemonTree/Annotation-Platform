@@ -282,7 +282,7 @@ export function summarizeStep(step: WorkflowStep, models: ModelService[]): { sub
     if (!step.model_id) return { subtitle: '未选择推理模型', warning: '待配置模型，点击选择' };
     if (!model) return { subtitle: `模型 ${step.model_id.slice(0, 8)}`, warning: '模型不可用' };
     const extra = op === 'crop'
-      ? `外扩 ${Math.round((step.expansion ?? 0.2) * 100)}%`
+      ? step.inherit_boxes ? `继承标注 ≥${Math.round((step.min_box_retention ?? .8)*100)}%` : `外扩 ${Math.round((step.expansion ?? 0.2) * 100)}%`
       : ['detect', 'preannotate'].includes(op)
         ? `置信度 ${step.confidence ?? DEFAULT_DETECTION_CONFIDENCE}`
         : step.prompt

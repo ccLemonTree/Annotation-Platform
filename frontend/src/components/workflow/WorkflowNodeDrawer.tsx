@@ -449,6 +449,20 @@ export default function WorkflowNodeDrawer({
             </Space>
 
             {op === 'crop' && (
+              <Space orientation="vertical">
+                <Checkbox checked={!!step.inherit_boxes} disabled={disabled}
+                  onChange={e => onUpdateStep({ ...step, inherit_boxes: e.target.checked })}>
+                  将原图已有标注映射到切图
+                </Checkbox>
+                {step.inherit_boxes && <>
+                  <label>最小框保留面积 <InputNumber min={1} max={100} step={5} suffix="%" disabled={disabled}
+                    value={Math.round((step.min_box_retention ?? .8)*100)}
+                    onChange={value=>onUpdateStep({...step, min_box_retention:(value ?? 80)/100})} /></label>
+                  <Typography.Text type="secondary">仅检测项目。按切图前的标注映射，框中心须在切图内。重叠或截断交人工复核，未匹配不标负样本，已有标注保留。</Typography.Text>
+                </>}
+              </Space>
+            )}
+            {op === 'crop' && (
               <Checkbox
                 checked={!!step.save_input_boxes}
                 disabled={disabled}

@@ -106,6 +106,8 @@ export interface WorkflowStep {
   expansion?: number;
   min_crop_long_edge?: number;
   save_input_boxes?: boolean | null;
+  inherit_boxes?: boolean;
+  min_box_retention?: number;
   overwrite_classification?: boolean;
   keypoint_mode?: KeypointMode;
   keypoint_expansion?: number;

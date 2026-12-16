@@ -13,6 +13,8 @@ export type DraftStep=Omit<WorkflowStep,'labels'|'auto_approve_confidence'>&{lab
 export const serializeSteps=(steps:DraftStep[])=>steps.map(step=>({...step,confidence:step.confidence??undefined,expansion:step.expansion??undefined,
   keypoint_expansion:step.keypoint_expansion??undefined,
   min_crop_long_edge:step.min_crop_long_edge??undefined,auto_approve_confidence:step.auto_approve_confidence??undefined,
+  inherit_boxes:step.operation==='crop'?step.inherit_boxes:undefined,
+  min_box_retention:step.operation==='crop'&&step.inherit_boxes?step.min_box_retention??.8:undefined,
   save_input_boxes:step.operation==='crop'?step.save_input_boxes??false:undefined,
   labels:step.labels?.split(/[,，、;；\n]+/).map(label=>label.trim()).filter(Boolean)}));
 export const draftSteps=(steps:WorkflowStep[])=>steps.map(step=>({...step,labels:step.labels?.join('、')}));
@@ -113,6 +115,13 @@ export default function WorkflowStepsFields({form,models,attributeDefault,qualit
           {operation==='preannotate'&&<Typography.Paragraph type="secondary">保存检测框为待审核标注，自动补充新类别，保留已有检测标注。</Typography.Paragraph>}
           {review&&<Typography.Paragraph type="secondary">核查待审核正样本的框和整图漏标。审核通过才会更新状态，其余交给人工审核。</Typography.Paragraph>}
           {quality&&<Typography.Paragraph type="warning">合格图片进入下一步。明确判为不合格的图片及其标注会从本项目删除。模型调用失败时保留图片，可在步骤明细重试。</Typography.Paragraph>}
+          {operation==='crop'&&<Form.Item name={[field.name,'inherit_boxes']} valuePropName="checked"
+            extra="检测项目使用。框中心须在切图内。未匹配时不标负样本，已有标注保留。">
+            <Checkbox>将原图已有标注映射到切图</Checkbox>
+          </Form.Item>}
+          {operation==='crop'&&steps?.[index]?.inherit_boxes&&<Form.Item name={[field.name,'min_box_retention']} label="最小框保留面积比例" initialValue={.8}>
+            <InputNumber min={.01} max={1} step={.05} />
+          </Form.Item>}
           {operation==='crop'&&<Form.Item name={[field.name,'save_input_boxes']} getValueProps={value=>({checked:value??false})}
             valuePropName="checked" extra="切图类别会自动加入项目。勾选后，检测框也会保存到本步输入图，状态为待审核。已有检测框或负样本会保留。">
             <Checkbox>将检测框映射到切图前的图片</Checkbox>

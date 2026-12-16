@@ -329,6 +329,8 @@ async def create(db, project, request, user_id):
                 task_type=project.task_type,
                 annotation_scope=(project.label_schema or {}).get('annotation_scope', 'all'),
             )
+        if step.inherit_boxes and project.task_type != 'detection':
+            raise HTTPException(400, '继承检测框仅支持检测项目')
         if step.operation == 'crop':
             job.options['save_input_boxes'] = project.task_type == 'detection' and step.save_input_boxes is True
         if step.operation == 'script' and step.script_config:

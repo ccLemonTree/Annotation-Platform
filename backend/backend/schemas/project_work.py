@@ -245,6 +245,8 @@ class WorkflowStep(BaseModel):
     overwrite_keypoints: bool = False
     min_crop_long_edge: StrictInt = Field(default=0, ge=0, le=32768)
     save_input_boxes: bool | None = None
+    inherit_boxes: bool = False
+    min_box_retention: float = Field(default=.8, gt=0, le=1)
     overwrite_classification: bool = False
     auto_approve_confidence: float = Field(default=.8, ge=0, le=1)
     branch_config: BranchConfig | None = None
@@ -255,6 +257,8 @@ class WorkflowStep(BaseModel):
 
     @model_validator(mode='after')
     def validate_operation(self, info: ValidationInfo):
+        if self.inherit_boxes and self.operation != 'crop':
+            raise ValueError('仅检测切图支持继承输入图标注')
         if self.node_key and self.node_key == '__input__':
             raise ValueError('节点标识不能使用保留字 __input__')
         if self.operation in MODEL_WORKFLOW_OPERATIONS:

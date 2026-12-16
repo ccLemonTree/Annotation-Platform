@@ -157,13 +157,15 @@ WORKFLOW_NODE_GUIDE = '''【平台支持的节点 operation】
 
 三、平台模型推理节点（仅可使用列表中真实 model_id；没有合适模型时填 null，保留完整节点配置并在 warnings 标明待配置。不得因缺模型而拒绝生成、乱配无关模型或编造 UUID）：
 - 检测节点用 labels 明确目标。优先匹配专用模型的 default_labels 和 label_mapping。没有专用模型时用 detection_mode=sam3（例如 labels:["sam3_Person"]，prompt 留空）或 grounding（labels:["person"], prompt:"person"）。两者均支持开放词汇，默认标签不是能力上限。
-- “AI 审核”是独立的 ai_review 节点，审核待审检测框。已有待审核框可以直接审核；需要新检测时使用 preannotate → ai_review。detect 只筛选，crop 只输出裁剪图，attributes 只输出属性，都不能代替预标注。
+- “AI 审核”是独立的 ai_review 节点，审核待审检测框。已有待审核框可以直接审核；需要新检测时使用 preannotate → ai_review。detect 只筛选，普通 crop 只输出裁剪图，attributes 只输出属性，都不能代替预标注。
 - 例：先检测人并裁剪，再检测有没有戴安全帽，再交由 AI 审核。每个头部按佩戴状态分两类：yolov5head 为已戴安全帽，yolov5nohead 为未戴安全帽。预标注和 AI 审核均限定这两类，独立核对类别和框。不能用仅检测帽子的单类模型替代；无框交人工。仅明确要求定位安全帽物体时才只标帽子。缺双类检测模型时保留草稿。
 ''' + json.dumps(HELMET_BOX_EXAMPLE, ensure_ascii=False) + '''
 - 佩戴、颜色、着装等属性判断使用 crop → attributes。仅明确要求复核属性值时开启 review_attributes。例：判断并二次复核佩戴属性。
 ''' + json.dumps(HELMET_ATTRIBUTE_EXAMPLE, ensure_ascii=False) + '''
 - 同时要求属性分析和 AI 审核时分开连线，例如 crop → attributes 和 crop → preannotate → ai_review。禁止将 AI 审核合并为属性复核。回复、摘要、警告必须与实际节点和连线一致。
-6. "crop"（检测切图，需 kind="detection" 模型）：可选字段 labels:[], confidence:0.85, expansion:0.2, min_crop_long_edge:0, save_input_boxes:false
+6. "crop"（检测切图，需 kind="detection" 模型）：可选字段 labels:[], confidence:0.85, expansion:0.2, min_crop_long_edge:0, save_input_boxes:false, inherit_boxes:false, min_box_retention:0.8
+   用户要继承原图已有标注到切图时，使用 crop(inherit_boxes:true)，min_box_retention 为保留面积比例 (0,1]，默认 0.8。save_input_boxes 是反向写回人员框，默认关闭。
+   例如从原图检测人员并继承安全帽标注：image_kind="originals"，crop.labels=["person"]，只检测人员，原图已有的 head、helmet 框直接映射，无需再检测安全帽或做属性分析。若要求 AI 审核，直接连接 crop(inherit_boxes:true) → ai_review，沿用原有类别。重叠或截断交人工复核，未匹配保持未标注。
 7. "detect"（目标检测筛选，需 kind="detection" 模型）：labels:[], confidence:0.85
 8. "preannotate"（目标检测预标注，需 kind="detection" 模型）：labels:[], confidence:0.85
    "preannotate_keypoints"（仅用于已配置关键点的检测项目，模型须为 caption 或 llm 且 protocol="openai_chat"）：keypoint_mode:"crop_first"（按目标框裁图识别）或 "full_image"（在原图识别）、keypoint_expansion:0.15、labels:[]、keypoint_names:[]、prompt:""、overwrite_keypoints:false。可接已有检测框的原图、检测或检测切图。
@@ -269,13 +271,19 @@ def _requests_box_review(instruction: str) -> bool:
     return False
 
 
+def _inherit_request(instruction: str) -> bool:
+    if re.search(r'(?:不要|不用|取消|关闭|不需要|无需|不).{0,4}(?:映射|继承|迁移)', instruction):
+        return False
+    return bool(re.search(r'(?:原图|已有|原有|原始).{0,15}(?:标注|框).{0,12}(?:映射|迁移|带到|复制|转到).{0,10}(?:切图|裁剪图|子图|切片)|(?:继承|映射|迁移|复制).{0,10}(?:原图|已有|原有|原始).{0,12}(?:标注|框)', instruction))
+
+
 def _wearing_request(instruction: str) -> bool:
-    return ('安全帽' in instruction and _requests_box_review(instruction)
+    return (not _inherit_request(instruction) and '安全帽' in instruction and _requests_box_review(instruction)
             and bool(re.search(r'戴|带没带|头部框|两类', instruction)))
 
 
 def _helmet_example(instruction: str) -> dict | None:
-    if ('人' not in instruction or not re.search(r'(?:裁剪|切图).*安全帽', instruction, re.S)
+    if (_inherit_request(instruction) or '人' not in instruction or not re.search(r'(?:裁剪|切图).*安全帽', instruction, re.S)
             or re.search(r'不要|无需|不需要|不用|别再|取消|只咨询', instruction)):
         return None
     if _requests_box_review(instruction):
@@ -294,6 +302,23 @@ def _sanitize_generated_workflow(raw: dict, valid_model_ids: set[str], instructi
     if not isinstance(raw_steps, list) or not raw_steps:
         raise ValueError('AI 未返回有效的 steps 节点列表')
 
+    inherit = _inherit_request(instruction)
+    if inherit:
+        crops = [step for step in raw_steps if isinstance(step, dict) and step.get('operation') == 'crop']
+        if not crops:
+            raise ValueError('继承原图标注需要检测切图 crop 节点，开启 inherit_boxes')
+        if len(crops) == 1:
+            crop = crops[0]
+            crop['inherit_boxes'] = True
+            if not re.search(r'写回|同时保存到原图', instruction):
+                crop['save_input_boxes'] = False
+            if re.search(r'裁剪人员|检测并裁剪人员|把人切出来|按人[员体]?框', instruction):
+                crop['labels'] = ['person']
+            ratio = re.search(r'(?:保留|面积|阈值)[^\d，。]{0,8}(\d+(?:\.\d+)?)\s*[%％]', instruction)
+            if ratio:
+                crop['min_box_retention'] = float(ratio[1])/100
+        elif not any(step.get('inherit_boxes') for step in crops):
+            raise ValueError('请在对应的切图步骤开启 inherit_boxes')
     allowed_step_keys = WorkflowStep.model_fields
     cleaned_steps = []
     step_keys: set[str] = set()
@@ -369,6 +394,10 @@ def _sanitize_generated_workflow(raw: dict, valid_model_ids: set[str], instructi
     if _requests_box_review(instruction) and 'ai_review' not in op_by_key.values():
         raise _ReviewPlanError('请保留独立 ai_review 节点。新检测用 preannotate → ai_review，不能用属性复核替代。')
     for edge in resolved_edges:
+        if edge.source in by_key and by_key[edge.source].inherit_boxes:
+            if inherit and by_key[edge.target].operation == 'preannotate' and not re.search('补标|重新标注', instruction):
+                raise ValueError('直接继承标注，移除多余的 preannotate，需审核时直接连接 ai_review')
+            continue
         if by_key[edge.target].operation == 'ai_review' and op_by_key.get(edge.source) in ('attributes', 'crop', 'detect'):
             raise _ReviewPlanError('请分别处理属性与检测框。ai_review 需要待审核框，请连接 preannotate → ai_review，属性分析单独分支。')
     if example is HELMET_OBJECT_EXAMPLE and not any(
@@ -386,7 +415,7 @@ def _sanitize_generated_workflow(raw: dict, valid_model_ids: set[str], instructi
     warnings = raw.get('warnings')
     warnings = [str(w)[:300] for w in warnings if isinstance(w, (str, int, float))][:5] if isinstance(warnings, list) else []
     summary = raw.get('summary')
-    if _wearing_request(instruction):
+    if _wearing_request(instruction) and not any(step.inherit_boxes for step in by_key.values()):
         pairs = [(e.source, e.target) for e in resolved_edges
                  if op_by_key.get(e.source) == 'preannotate' and op_by_key[e.target] == 'ai_review']
         if len(pairs) != 1 or len(incoming_sources.get(pairs[0][1], [])) != 1:
@@ -416,6 +445,8 @@ def _sanitize_generated_workflow(raw: dict, valid_model_ids: set[str], instructi
 def _workflow_inputs(plan, raw, instruction, current, project):
     # Never let a missing model field silently expand a filtered draft to the entire project.
     current = current or {}
+    if any(step.get('inherit_boxes') for step in plan['steps']) and project.task_type not in (None, 'detection'):
+        raise ValueError('继承原图标注仅适用于检测项目')
     filters = raw.get('input_filter', current.get('input_filter') or {})
     if not isinstance(filters, dict):
         raise ValueError('input_filter 应为对象')
@@ -452,6 +483,8 @@ def _workflow_inputs(plan, raw, instruction, current, project):
         return
     if re.search(r'(?:未标注|未检出|已标注|待审核)的?(?:裁剪图|切图)',instruction):
         kind = 'crops'
+    if _inherit_request(instruction) and '原图' in instruction:
+        kind = 'originals'
     if (project.label_schema.get('annotation_scope')=='crops' and
             plan['steps'][0]['operation']=='preannotate'):
         kind = 'crops'
@@ -732,7 +765,7 @@ async def chat_workflow(db, project, request: WorkflowAiChatRequest) -> dict:
                     answer = '已提供内置示例，请检查模型和节点设置。'
                 _workflow_inputs(workflow, parsed['workflow'], instruction, current_workflow, project_snapshot)
                 _validate_workflow_models(workflow, models, project_snapshot, current_workflow, instruction)
-                if _wearing_request(instruction):
+                if _wearing_request(instruction) and not any(step.get('inherit_boxes') for step in workflow['steps']):
                     answer = '已将安全帽佩戴状态标注和 AI 审核分成独立节点。'
                 return dict(action='apply_workflow', reply=answer.strip(), workflow=workflow)
             except HTTPException as exc:
