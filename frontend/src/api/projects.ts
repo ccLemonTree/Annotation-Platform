@@ -99,7 +99,7 @@ export function scopeDescription(scope:DatasetScope) {
   return source+' · '+({all:'按项目标注范围',originals:'仅原图',crops:'仅裁剪图'}[scope.image_kind]);
 }
 export type AnnotationStats = Pick<Project,'total_assets'|'annotated_count'|'reviewed_count'> & {
-  pending_count:number; rejected_count:number;
+  pending_count:number; rejected_count:number; unmapped_count?:number; unmapped_asset_id?:string|null;
 };
 export async function getAnnotationStats(id:string,scope:DatasetScope,signal?:AbortSignal):Promise<AnnotationStats> {
   const {data}=await apiClient.get<AnnotationStats & Partial<DatasetScope>>(`/api/projects/${id}/stats`,

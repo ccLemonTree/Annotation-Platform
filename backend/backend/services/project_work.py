@@ -640,8 +640,11 @@ def map_crop_boxes(boxes, regions, threshold):
 
 
 async def inherit_crop_boxes(db, asset, children, work):
-    source = await db.scalar(select(Annotation).where(Annotation.asset_id == asset.id, Annotation.is_latest.is_(True)))
-    boxes = source.annotation_data.get('boxes', []) if source else []
+    from services.project_labels import crop_source_boxes
+    # The caller holds the parent asset lock through the child writes.
+    source = await db.scalar(select(Annotation).where(Annotation.asset_id == asset.id, Annotation.is_latest.is_(True))
+                             .execution_options(populate_existing=True))
+    boxes = await crop_source_boxes(db, await db.get(Project,asset.project_id), source.annotation_data) if source else []
     crops = {child.id: child for child in children}
     regions = [child.device_info['crop']['region'] for child in crops.values()]
     mapped = map_crop_boxes(boxes, regions, work['options']['min_box_retention'])
@@ -891,6 +894,9 @@ async def finish(sessions,work,result,error):
                 # Cancel locks the job before touching items. Take compatible worker locks in that order too.
                 await db.execute(select(ProjectWorkJob.id).where(ProjectWorkJob.id.in_(job_ids))
                     .order_by(ProjectWorkJob.id).with_for_update(read=True,key_share=True))
+            if work['options'].get('inherit_boxes'):
+                from services.project_labels import guard_crop_mapping
+                await guard_crop_mapping(db,work['project_id'],shared=True)
             asset=await db.scalar(select(Asset).where(Asset.id==work['asset_id']).with_for_update())
             project=await db.get(Project,work['project_id'])
             if not project:return

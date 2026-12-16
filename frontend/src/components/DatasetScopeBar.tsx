@@ -66,6 +66,12 @@ export default function DatasetScopeBar({project,refresh=0}: {project:Project; r
           [vector?'描述 / 分类已通过':'已通过',stats.reviewed_count],['已驳回',stats.rejected_count],
         ].map(([title,value])=><Col xs={8} lg={4} key={title}><Statistic title={title} value={value??'—'} styles={{content:{fontSize:22}}}/></Col>)}
       </Row>}
+    {admin&&stats?.unmapped_count&&stats.unmapped_asset_id?
+      <Alert type="warning" showIcon style={{marginTop:12}}
+        title={`有 ${stats.unmapped_count.toLocaleString('zh-CN')} 张图片的 YOLO 类别未映射，冻结时将跳过`}
+        description={`含待审核且类别已映射 ${(stats.reviewed_count+stats.pending_count-stats.unmapped_count).toLocaleString('zh-CN')} 张，最终数量以划分预览为准。打开图片后点击「设置类别」处理对应批次，已冻结版本不变。`}
+        action={<Space wrap><Link to={`/annotate/${stats.unmapped_asset_id}?kind=detection&from=review&project_id=${project.id}&image_kind=${kind}${job?'&work_job_id='+job:''}`}>查看图片并设置类别</Link>
+          <Button size="small" onClick={()=>setRetry(n=>n+1)}>刷新统计</Button></Space>}/>:null}
     {crops&&!job&&kind!=='originals'&&project.total_assets>0&&stats?.total_assets===0&&
       <Alert type="info" showIcon title={`项目已有 ${project.total_assets.toLocaleString('zh-CN')} 张图片，当前仅标注裁剪图`}
         description={admin?<span>先在<Link to={`/projects/${project.id}/prepare`}>批量处理</Link>中切图，或把标注范围改为「原图与裁剪图」。</span>:'请联系管理员生成裁剪图或调整项目标注范围。'}/>}

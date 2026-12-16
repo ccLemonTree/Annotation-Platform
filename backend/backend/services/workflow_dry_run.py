@@ -80,6 +80,8 @@ async def run_dry_run(db, project, request: WorkflowDryRunRequest) -> dict:
     project_labels = list((project.label_schema or {}).get('labels') or [])
     project_attr_def = request.attribute_schema.model_dump() if request.attribute_schema else (project.label_schema or {}).get('object_attributes')
 
+    from services.project_labels import crop_source_boxes
+    inherits=any(step.inherit_boxes for step in request.steps)
     initial_items = []
     for asset in assets:
         content = await read_content(asset)
@@ -95,7 +97,7 @@ async def run_dry_run(db, project, request: WorkflowDryRunRequest) -> dict:
             'height': asset.height,
             'source_type': asset.source_type,
             'crop_label': crop_label(asset),
-            'boxes': list(data.get('boxes') or []),
+            'boxes': await crop_source_boxes(db,project,data) if inherits else list(data.get('boxes') or []),
             'manual_review': bool(ann and (ann.review_by_kind or {}).get('crop_manual_review')),
             'crop_target_box': crop_target_box(crop['box'], crop['region'], asset.width, asset.height)
                 if asset.source_type == 'model_crop' and 'boxes' not in data and crop.get('box') and crop.get('region') else None,

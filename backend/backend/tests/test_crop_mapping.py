@@ -14,6 +14,7 @@ async def test_unresolved_yolo_crop(client, auth_headers, work_env, monkeypatch)
     s = work_env
     s.project.task_type = 'detection'
     s.project.label_schema = {'labels':['helmet','head'], 'annotation_scope':'crops'}
+    parent_id = s.asset.id
     batch = str(uuid4())
     source = dict(label='待设置类别（YOLO 0）', yolo_class_id=0, x=3, y=2, width=2, height=2)
     assert work.map_crop_boxes([source], [], .8) == []
@@ -42,12 +43,35 @@ async def test_unresolved_yolo_crop(client, auth_headers, work_env, monkeypatch)
         child = await db.scalar(select(Annotation).where(Annotation.asset_id==crop_id))
         assert child.annotation_data['boxes']==[dict(source, x=1, y=1)]
         assert child.review_status=='pending'
+    stats_url=f'/api/projects/{pid}/stats?scope=annotation&image_kind=crops'
+    stats=client.get(stats_url,headers=auth_headers).json()
+    assert stats['unmapped_count']==1 and stats['unmapped_asset_id']==str(crop_id)
     endpoint = f'/api/projects/{pid}/yolo-class-mapping'
     response = client.post(endpoint, headers=auth_headers, json={'batch_id':batch, 'labels':['head','helmet']})
     assert response.json()['updated_boxes']==1
     async with s.sessions() as db:
         child = await db.scalar(select(Annotation).where(Annotation.asset_id==crop_id, Annotation.is_latest.is_(True)))
         assert child.annotation_data['boxes']==[dict(label='head', x=1, y=1, width=2, height=2)]
+
+    assert client.get(stats_url,headers=auth_headers).json()['unmapped_count']==0
+    # With crops-only scope, the original still carries the numeric ID.
+    async with s.sessions() as db:
+        from services.project_labels import crop_source_boxes
+        parent=await db.get(Asset,parent_id)
+        project=await db.get(work.Project,pid)
+        for other in (None,str(uuid4())):
+            data={'boxes':[source],'import_source':{'batch_id':other}}
+            assert await crop_source_boxes(db,project,data)==[source]
+        later=Asset(project_id=pid,blob_path='crop.png',content_hash='late-crop',original_name='crop.png',
+                    width=5,height=7,file_size=10,source_type='model_crop',device_info={'crop':{'region':[2,1,7,8]}})
+        db.add(later)
+        await db.flush()
+        result=await work.inherit_crop_boxes(db,parent,[later],dict(options={'min_box_retention':.8},user_id=uid))
+        assert 'YOLO 编号' not in result['reason']
+        await db.flush()
+        copied=await db.scalar(select(Annotation).where(Annotation.asset_id==later.id))
+        assert copied.annotation_data['boxes']==[dict(label='head',x=1,y=1,width=2,height=2)]
+        assert copied.review_status=='pending'
 
 
 def test_mapping_geometry():

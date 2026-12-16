@@ -25,7 +25,7 @@ async function verify(page,origin){
     else if(p.endsWith('/annotation-scopes'))json=[{name:'批量处理',id:job,operation:'img_filter',title:'图像基础规则过滤',step:0}];
     else if(p.endsWith('/stats')){
       if(q.work_job_id==='bad')return route.fulfill({status:404,json:{detail:'无效任务'}});
-      const stats=q.work_job_id?{total_assets:6130,annotated_count:6130,reviewed_count:2361,pending_count:3769}:
+      const stats=q.work_job_id?{total_assets:6130,annotated_count:6130,reviewed_count:2361,pending_count:3769,unmapped_count:4,unmapped_asset_id:'crop-one'}:
         {total_assets:13331,annotated_count:10077,reviewed_count:3102,pending_count:6975};
       json={...stats,work_job_id:q.work_job_id,image_kind:q.image_kind,rejected_count:0};
     }
@@ -63,6 +63,12 @@ async function verify(page,origin){
     const expected={work_job_id:job,image_kind:'crops'};
     assert.deepEqual(Object.fromEntries(new URL(page.url()).searchParams),expected);
     await scope.getByText('2,361',{exact:true}).waitFor();
+    await scope.getByText(/4 张图片的 YOLO 类别未映射/).waitFor();
+    await scope.getByText(/含待审核且类别已映射 6,126 张/).waitFor();
+    const fix=new URL(await scope.getByRole('link',{name:'查看图片并设置类别'}).getAttribute('href'),origin);
+    assert.equal(fix.pathname,'/annotate/crop-one');
+    assert.equal(fix.searchParams.get('work_job_id'),job);
+    assert.equal(fix.searchParams.get('image_kind'),'crops');
     await button('导出 / 冻结数据集').click();
     await page.getByText(/按审核条件可用 2,361 张/).waitFor();
     assert.deepEqual(reads.find(r=>r.p.endsWith('/summary')).q,expected);
@@ -82,6 +88,7 @@ async function verify(page,origin){
     await scope.getByText('2,361',{exact:true}).waitFor();
     await button('切换到全部项目图片').click();
     await scope.getByText('13,331',{exact:true}).waitFor();
+    assert.equal(await scope.getByText(/类别未映射/).count(),0);
     assert.equal(new URL(page.url()).searchParams.has('work_job_id'),false);
     await page.getByRole('combobox',{name:'图片范围',exact:true}).click();
     await page.locator('.ant-select-dropdown:visible .ant-select-item-option-content').filter({hasText:'图像基础规则过滤'}).click();

@@ -6,7 +6,7 @@ import logging
 import shutil
 from fastapi import APIRouter, Depends, HTTPException, status, Query
 from sqlalchemy.ext.asyncio import AsyncSession
-from sqlalchemy import inspect, select, update, delete, func, or_
+from sqlalchemy import String, cast, inspect, select, update, delete, func, or_
 from starlette.concurrency import run_in_threadpool
 from typing import List, Optional
 from uuid import UUID
@@ -521,14 +521,26 @@ async def get_project_stats(
         kind='detection' if project.task_type=='detection' else 'image'
         state=Annotation.status_for_query(kind)
         # Count the latest version for this task, even when the asset summary is stale.
-        total,annotated,reviewed,pending,rejected=(await db.execute(
+        extra=[]
+        if kind=='detection' and current_user.role=='admin':
+            if db.get_bind().dialect.name=='postgresql':
+                from sqlalchemy.dialects.postgresql import JSONPATH
+                unresolved=func.jsonb_path_exists(Annotation.annotation_data,cast('$.boxes[*].yolo_class_id',JSONPATH))
+            else:
+                boxes=func.json_each(Annotation.annotation_data,'$.boxes').table_valued('value')
+                unresolved=select(1).select_from(boxes).where(
+                    func.json_type(boxes.c.value,'$.yolo_class_id').is_not(None)).correlate(Annotation).exists()
+            unmapped=state.in_(('pending','approved')) & unresolved
+            extra=[func.count().filter(unmapped),func.min(cast(Asset.id,String)).filter(unmapped)]
+        total,annotated,reviewed,pending,rejected,*mapping=(await db.execute(
             select(func.count(Asset.id),func.count(Annotation.id),
                    func.count().filter(state=='approved'),func.count().filter(state=='pending'),
-                   func.count().filter(state=='rejected'))
+                   func.count().filter(state=='rejected'),*extra)
             .select_from(Asset).outerjoin(Annotation,(Annotation.asset_id==Asset.id)
                 & Annotation.is_latest.is_(True) & Annotation.has_project_format(project.task_type))
             .where(Asset.project_id==project.id,eligible_assets(project),*conditions))).one()
         return ProjectStats(project_id=project.id,total_assets=total,annotated_count=annotated,reviewed_count=reviewed,
+            **(dict(unmapped_count=mapping[0],unmapped_asset_id=mapping[1]) if mapping else {}),
             pending_count=pending,rejected_count=rejected,work_job_id=work_job_id,image_kind=image_kind,
             annotation_progress=100*annotated/total if total else 0,review_progress=100*reviewed/total if total else 0)
     # 计算进度

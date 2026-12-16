@@ -105,7 +105,37 @@ async def yolo_mapping_batches(db, project):
     return list(result.values())
 
 
+async def guard_crop_mapping(db, project_id, *, shared):
+    # Take before any asset locks. Concurrent crops share the lock, remapping needs a stable candidate set.
+    if db.get_bind().dialect.name=='postgresql':
+        lock=func.pg_advisory_xact_lock_shared if shared else func.pg_advisory_xact_lock
+        await db.execute(select(lock(func.hashtextextended(f'yolo-crop:{project_id}',0))))
+
+
+async def crop_source_boxes(db, project, data):
+    boxes=data.get('boxes') or []
+    batch=(data.get('import_source') or {}).get('batch_id')
+    if not batch or not any('yolo_class_id' in box for box in boxes):
+        return boxes
+    events=await db.scalars(select(AnnotationEvent.detail).where(
+        AnnotationEvent.project_id==project.id,AnnotationEvent.action=='yolo_batch_mapping',
+        AnnotationEvent.detail['batch_id'].as_string()==str(batch)).order_by(AnnotationEvent.created_at,AnnotationEvent.id))
+    mapping={}
+    for detail in events:
+        mapping.update(detail['class_labels'])
+    labels=(project.label_schema or {}).get('labels') or []
+    result=[]
+    for box in boxes:
+        label=mapping.get(str(box.get('yolo_class_id')))
+        if label and label in labels:
+            box={**box,'label':label}
+            del box['yolo_class_id']
+        result.append(box)
+    return result
+
+
 async def map_yolo_classes(db, project, request, user_id):
+    await guard_crop_mapping(db,project.id,shared=False)
     batch=Annotation.annotation_data['import_source']['batch_id'].as_string()
     scope=pending_yolo(project).where(batch==str(request.batch_id) if request.batch_id else batch.is_(None))
     candidates=scope.with_only_columns(Annotation.asset_id)
@@ -157,6 +187,9 @@ async def map_yolo_classes(db, project, request, user_id):
                 action='update',detail=dict(version=version,previous_version=annotation.version,source='yolo_class_mapping')))
         images+=len(pending)
         await db.flush()
+    if images and request.batch_id:
+        db.add(AnnotationEvent(project_id=project.id,user_id=user_id,action='yolo_batch_mapping',
+            detail={'batch_id':str(request.batch_id),'class_labels':{str(k):v for k,v in mapping.items()}}))
     return dict(updated_images=images,updated_boxes=boxes_count)
 
 

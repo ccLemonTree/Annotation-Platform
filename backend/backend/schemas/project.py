@@ -120,6 +120,8 @@ class ProjectStats(BaseModel):
     reviewed_count: int
     pending_count: int = 0
     rejected_count: int = 0
+    unmapped_count: int = 0
+    unmapped_asset_id: UUID | None = None
     work_job_id: UUID | None = None
     image_kind: Literal['all','originals','crops'] = 'all'
     annotation_progress: float = Field(..., description="标注进度百分比")
