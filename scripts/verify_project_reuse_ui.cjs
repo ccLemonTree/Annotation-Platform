@@ -9,6 +9,8 @@ async page=>{
   await page.route(pattern,async route=>{
     const request=route.request(),url=new URL(request.url()),path=url.pathname;reads.push(url.href);
     if(request.method()!=='GET'){
+      if(path==='/api/images/reuse-preview')return route.fulfill({json:{target_labels:['人'],conflicts:0,empty:0,missing:0,
+        labels:[{label:'人',images:1,count:1},{label:'person',images:1,count:2},{label:'车',images:1,count:1}]}});
       const body=request.postDataJSON();writes.push({path,body});
       if(path==='/api/image-uploads')return route.fulfill({json:upload});
       if(path==='/api/images/associate'&&body.image_ids.includes(uploadImage)){
@@ -34,21 +36,28 @@ async page=>{
     else data=[];
     await route.fulfill({headers:{'X-Annotation-Label-Filter':'1','X-Asset-Scene-Filter':'1'},json:data});
   });
-  const choose=async(name,text)=>{const field=page.getByRole('combobox',{name,exact:true});await field.click();await page.locator('.ant-select-dropdown:visible .ant-select-item-option-content').getByText(text,{exact:true}).click();};
+  const choose=async(name,text)=>{const field=page.getByRole('combobox',{name,exact:true});await field.click();await page.locator('.ant-select-dropdown:visible :is(.ant-select-item-option-content,.ant-select-tree-title)').getByText(text,{exact:true}).click();};
   try{
     await page.goto(`http://localhost:3000/projects/${target.id}/images`);
     await page.getByRole('button',{name:'复用已有数据',exact:true}).click();
     const drawer=page.getByRole('dialog',{name:`复用已有数据到 ${target.project_name}`});await drawer.waitFor();
     await choose('复用来源项目',source.project_name);
     await choose('来源标注标签','人');await choose('选择器场景','工厂');
-    await drawer.getByRole('checkbox',{name:'复制来源项目已审核标注'}).check();
+    await drawer.getByRole('checkbox',{name:'包含待审核标注'}).uncheck();
     if(await drawer.getByRole('checkbox',{name:'带入已有YOLO标注'}).isChecked())throw Error('复制模式未互斥');
     await drawer.getByRole('button',{name:'选择当前筛选全部图片'}).click();
-    await drawer.getByRole('button',{name:`添加到 ${target.project_name}`}).click();
-    const confirm=page.getByRole('dialog',{name:'确认复用已审核标注'});await confirm.getByRole('button',{name:'确认复用'}).click();
+    await drawer.getByRole('button',{name:'下一步 · 映射标签'}).click();
+    const confirm=page.getByRole('dialog',{name:'映射来源标签'});
+    if(!await confirm.getByRole('button',{name:'确认复用'}).isDisabled())throw Error('未确认标签应禁止复用');
+    await choose('映射 person','人');
+    await page.locator('.ant-select-dropdown:visible').first().waitFor({state:'hidden'});
+    await choose('映射 车','忽略此标签');
+    await confirm.getByRole('button',{name:'确认复用'}).click();
     await drawer.waitFor({state:'hidden'});
     const association=writes.find(write=>write.path==='/api/images/associate');
     if(association?.body.project_id!==target.id||association.body.source_project_id!==source.id||association.body.include_source_annotations!==true||association.body.include_imported_annotations)throw Error('复用目的地或复制模式错误');
+    const mapping=association.body.label_mapping;
+    if(mapping['人']!=='人'||mapping.person!=='人'||mapping['车']!==null)throw Error('标签映射提交错误');
     const selection=reads.find(value=>new URL(value).pathname==='/api/images/selection');const query=new URL(selection).searchParams;
     if(query.get('source_project_id')!==source.id||query.get('label')!=='人'||query.get('scene')!=='工厂'||query.get('review_status')!=='approved'||query.has('exclude_project_id'))throw Error('组合筛选/补标注选择范围不一致');
     await page.getByText(/已有标注保留 1/).waitFor();

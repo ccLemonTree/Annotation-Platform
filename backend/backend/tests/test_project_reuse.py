@@ -408,3 +408,38 @@ async def test_imported_yolo_annotations_filter_labels_without_overwriting_targe
     else:
         assert len(rows)==1 and rows[0]['annotation_data']['boxes']==([BOX] if kind=='partial' else [])
         assert rows[0]['review_status']==('pending' if kind=='partial' else 'approved')
+
+@pytest.mark.asyncio
+async def test_reuse_label_preview_and_mapping(client,auth_headers,reusable,test_project,test_db):
+    source,_,images,_,originals=reusable
+    body=dict(project_id=str(test_project.id),source_project_id=str(source.id),
+              image_ids=[str(image.id) for image in images],include_source_annotations=True,
+              include_pending_source_annotations=True)
+    def preview():
+        response=client.post('/api/images/reuse-preview',headers=auth_headers,json=body)
+        assert response.status_code==200,response.text
+        return response.json()
+    assert {row['label']:row['images'] for row in preview()['labels']}=={'人':2,'车':1}
+    assert not await test_db.scalar(select(Asset).where(Asset.project_id==test_project.id))
+    await test_db.commit()
+    for mapping,status in [({'人':'未知'},422),({'人':'车'},409)]:
+        assert client.post('/api/images/associate',headers=auth_headers,json={**body,'label_mapping':mapping}).status_code==status
+    result=client.post('/api/images/associate',headers=auth_headers,json={**body,'label_mapping':{'人':'车','车':None}})
+    assert result.status_code==200,result.text
+    assert result.json()['reused_annotations']==2 and result.json()['annotation_skipped']==1
+    copies=(await test_db.scalars(select(Annotation).join(Asset,Asset.id==Annotation.asset_id)
+        .where(Asset.project_id==test_project.id))).all()
+    assert len(copies)==2 and all(a.review_status=='pending' and a.annotation_data['boxes']==[{**BOX,'label':'车'}] for a in copies)
+    assert originals[0].annotation_data['boxes'][0]['label']=='人'
+    assert preview()['conflicts']==2
+
+
+def test_classification_merge_and_detection_keep_boxes():
+    from types import SimpleNamespace
+    from services.image_library import annotation_for_project
+    target=SimpleNamespace(task_type='classification',label_schema={'labels':['目标']})
+    mapping={'甲':'目标','乙':'目标'}
+    assert annotation_for_project(target,{'labels':['甲','乙']},mapping)==({'labels':['目标']},True)
+    target.task_type='detection'
+    data,changed=annotation_for_project(target,{'boxes':[{'label':'甲'},{'label':'乙'}]},mapping)
+    assert changed and data['boxes']==[{'label':'目标'}]*2

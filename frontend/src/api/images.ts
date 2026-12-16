@@ -29,8 +29,29 @@ export async function uploadImages(files: File[],collectionName?: string,minLong
   const response=await apiClient.post('/api/images/batch-upload',body,{headers:{'Content-Type':'multipart/form-data'}});
   return {images:response.data,skipped:Number(response.headers['x-images-skipped']||0)};
 }
-export async function associateImages(project_id: string,image_ids: string[],completed?: (ids:string[])=>void,includeImported=false,source?:{projectId:string;includeAnnotations:boolean;includePending?:boolean},uploadId?:string) {
-  const results=await imageBatches(image_ids,async ids=>(await apiClient.post<{added_count:number;skipped_count?:number;asset_ids:string[];annotated?:number;reused_annotations?:number;annotation_skipped?:number;conflicts?:number;without_annotations?:number;preannotation_queued?:number;preannotation_warning?:string}>('/api/images/associate',{project_id,image_ids:ids,upload_id:uploadId,...(includeImported?{include_imported_annotations:true}:{}),...(source?{source_project_id:source.projectId,include_source_annotations:source.includeAnnotations,include_pending_source_annotations:source.includePending}:{})},{timeout:120000,skipErrorToast:!!uploadId})).data,completed);
+export type LabelMapping=Record<string,string|null>;
+type LabelCount={label:string;images:number;count:number};
+export type ReusePreview={target_labels:string[];labels:LabelCount[];conflicts:number;empty:number;missing:number};
+export async function previewReuse(project_id:string,image_ids:string[],source_project_id:string,include_pending_source_annotations:boolean){
+  const batches=await imageBatches(image_ids,async ids=>(await apiClient.post<ReusePreview>('/api/images/reuse-preview',{
+    project_id,image_ids:ids,source_project_id,include_source_annotations:true,include_pending_source_annotations,
+  },{timeout:120000})).data);
+  const labels=new Map<string,LabelCount>();
+  const result={target_labels:batches[0].target_labels,conflicts:0,empty:0,missing:0};
+  for(const batch of batches){
+    result.conflicts+=batch.conflicts;
+    result.empty+=batch.empty;
+    result.missing+=batch.missing;
+    for(const row of batch.labels){
+      const prev=labels.get(row.label);
+      labels.set(row.label,{label:row.label,images:row.images+(prev?.images||0),count:row.count+(prev?.count||0)});
+    }
+  }
+  return {...result,labels:[...labels.values()]};
+}
+
+export async function associateImages(project_id: string,image_ids: string[],completed?: (ids:string[])=>void,includeImported=false,source?:{projectId:string;includeAnnotations:boolean;includePending?:boolean;labelMapping?:LabelMapping},uploadId?:string) {
+  const results=await imageBatches(image_ids,async ids=>(await apiClient.post<{added_count:number;skipped_count?:number;asset_ids:string[];annotated?:number;reused_annotations?:number;annotation_skipped?:number;conflicts?:number;without_annotations?:number;preannotation_queued?:number;preannotation_warning?:string}>('/api/images/associate',{project_id,image_ids:ids,upload_id:uploadId,...(includeImported?{include_imported_annotations:true}:{}),...(source?{source_project_id:source.projectId,include_source_annotations:source.includeAnnotations,include_pending_source_annotations:source.includePending,label_mapping:source.labelMapping}:{})},{timeout:120000,skipErrorToast:!!uploadId})).data,completed);
   return {added_count:results.reduce((n,result)=>n+result.added_count,0),skipped_count:results.reduce((n,result)=>n+(result.skipped_count||0),0),asset_ids:results.flatMap(result=>result.asset_ids),annotated:results.reduce((n,result)=>n+(result.annotated||0),0),reused_annotations:results.reduce((n,result)=>n+(result.reused_annotations||0),0),annotation_skipped:results.reduce((n,result)=>n+(result.annotation_skipped||0),0),conflicts:results.reduce((n,result)=>n+(result.conflicts||0),0),without_annotations:results.reduce((n,result)=>n+(result.without_annotations||0),0),
     preannotation_queued:results.reduce((n,result)=>n+(result.preannotation_queued||0),0),
     preannotation_warning:results.find(result=>result.preannotation_warning)?.preannotation_warning};

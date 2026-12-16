@@ -1,6 +1,7 @@
 import { useEffect, useState } from 'react';
 import { Alert, App, Button, Checkbox, Drawer, Pagination, Progress, Select, Space, Table, Tag } from 'antd';
-import { getImages, getImageCollections, associateImages } from '../api/images';
+import ReuseLabelMapping from './ReuseLabelMapping';
+import { previewReuse, type ReusePreview, type LabelMapping, getImages, getImageCollections, associateImages } from '../api/images';
 import type { LibraryImage, ImageCollection, ImageFilters as Filters } from '../api/images';
 import AssetImage from './AssetImage';
 import ImageFilters from './ImageFilters';
@@ -64,7 +65,10 @@ export default function ProjectImagePicker({ projectId, projectName, taskType='d
       .finally(() => { if (!controller.signal.aborted) setLoading(false); });
     return () => controller.abort();
   }, [filters, page, pageSize, projectId, canList]);
-  const add = async () => {
+  const [preview,setPreview]=useState<ReusePreview>();
+  const mapLabels=includeSource&&compatible&&(taskType==='detection'||taskType==='classification');
+  const add = async (labelMapping?:LabelMapping) => {
+    setPreview(undefined);
     setBusy(true); setError('');
     setReuseProgress({done:0,total:selected.length});
     try {
@@ -73,12 +77,19 @@ export default function ProjectImagePicker({ projectId, projectName, taskType='d
         setReuseProgress(previous => previous && {...previous,done:previous.done+ids.length});
         setSelected(keys => keys.filter(key => !done.has(String(key))));
         setUsed(previous => new Set([...previous, ...ids]));
-      },includeImported,filters.source_project_id?{projectId:filters.source_project_id,includeAnnotations:includeSource,includePending}:undefined);
+      },includeImported,filters.source_project_id?{projectId:filters.source_project_id,includeAnnotations:includeSource,includePending,labelMapping}:undefined);
       onAdded(result.added_count,includeSource?`新增引用 ${result.added_count} 张，已有图片 ${result.skipped_count} 张，复制来源标注 ${result.reused_annotations} 张，已有标注保留 ${result.conflicts} 张，无可复制标注 ${result.without_annotations+result.annotation_skipped} 张`:includeImported?`已添加 ${result.added_count} 张图片，带入标注 ${result.annotated}，标注跳过 ${result.annotation_skipped}，冲突保留 ${result.conflicts}`:undefined);
     } catch { setError('添加未全部完成；成功批次已生效，剩余选择已保留，请重试'); }
     finally { setBusy(false);setReuseProgress(null); }
   };
-  const confirmAdd=()=>{
+  const confirmAdd=async()=>{
+    if(mapLabels&&source){
+      setBusy(true);setError('');
+      try{setPreview(await previewReuse(projectId,selected.map(String),source.id,includePending));}
+      catch{setError('标签预览失败，未添加图片，请检查来源标注后重试');}
+      finally{setBusy(false);}
+      return;
+    }
     if(includeSource){if(!compatible||!filters.source_project_id){setError('请选择任务类型兼容的来源项目后复制标注');return;}modal.confirm({title:'确认复制来源项目标注',content:`从“${source?.project_name}”复制${includePending?'已通过和待审核':'已通过'}的最新标注到“${projectName}”。待审核标注复制后仍待审核，目标项目已有标注会保留。`,okText:'确认复用',cancelText:'取消',onOk:()=>{void add();}});}
     else void add();
   };
@@ -94,19 +105,21 @@ export default function ProjectImagePicker({ projectId, projectName, taskType='d
         <Space wrap>
           <Button aria-label="取消选图" onClick={onClose} disabled={busy}>取消</Button>
           <Button type="primary" loading={busy} disabled={!selected.length || loading || !canList}
-            onClick={confirmAdd}>添加到 {projectName}</Button>
+            onClick={confirmAdd}>{mapLabels?'下一步 · 映射标签':`添加到 ${projectName}`}</Button>
         </Space>
       </div>
     </>}>
+    {preview&&source&&<ReuseLabelMapping preview={preview} sourceName={source.project_name} projectId={projectId}
+      projectName={projectName} detection={taskType==='detection'} total={selected.length} onCancel={()=>setPreview(undefined)} onConfirm={add}/>}
     <div style={{ flexShrink: 0, maxHeight: '42%', overflowY: 'auto' }}>
-    <p>目标项目：{projectName}。重复图片共用原图，只创建项目引用；各项目标注独立，只带入本项目标签匹配的内容，目标已有标注不覆盖。</p>
+    <p>目标项目：{projectName}。重复图片共用原图，只创建项目引用；各项目标注独立，目标已有标注不覆盖。</p>
     <Space wrap style={{marginBottom:12}}>
       <Select aria-label="复用来源项目" placeholder="选择来源项目" allowClear showSearch optionFilterProp="label" style={{width:260,maxWidth:'100%'}} value={filters.source_project_id}
         loading={contextLoading} notFoundContent={contextLoading?'正在读取项目…':'暂无可选项目'} disabled={busy}
         options={projects.filter(project=>!includeSource||project.task_type===taskType).map(project=>({value:project.id,label:project.project_name}))}
         onChange={id=>changeFilters({...filters,source_project_id:id,source_type:undefined,label:undefined})}/>
       {projectError&&<Button size="small" onClick={()=>setReloadProjects(n=>n+1)}>{projectError}，重试</Button>}
-      <Select aria-label="来源标注标签" placeholder="全部目标标签" allowClear showSearch optionFilterProp="label" style={{width:180,maxWidth:'100%'}} value={filters.label} disabled={busy||!source} options={(Array.isArray(source?.label_schema?.labels)?source.label_schema.labels as string[]:[]).map(label=>({value:label,label}))} onChange={label=>changeFilters({...filters,label})}/>
+      <Select aria-label="来源标注标签" placeholder="全部来源标签" allowClear showSearch optionFilterProp="label" style={{width:180,maxWidth:'100%'}} value={filters.label} disabled={busy||!source} options={(Array.isArray(source?.label_schema?.labels)?source.label_schema.labels as string[]:[]).map(label=>({value:label,label}))} onChange={label=>changeFilters({...filters,label})}/>
     </Space>
     <Space wrap><Checkbox checked={includeSource} disabled={busy||taskType==='segmentation'} onChange={event=>{
       const checked=event.target.checked;

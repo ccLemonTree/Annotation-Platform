@@ -102,18 +102,79 @@ async def image_scene_condition(db,scene,tenant_id,collection_id=None):
     return scene_labels_condition(LibraryImage.scene_labels,scene_filter_values(scene,configs),db.bind.dialect.name)
 
 
-def annotation_for_project(project,data):
+def annotation_for_project(project,data,mapping=None):
     data=deepcopy(data)
     key='boxes' if project.task_type=='detection' else 'labels'
     original=data.get(key,[])
     allowed=(project.label_schema or {}).get('labels') or []
-    matching=[item for item in original if (item['label'] if key=='boxes' else item) in allowed]
+    matching=[]
+    changed=False
+    for item in original:
+        label=item['label'] if key=='boxes' else item
+        if mapping is not None and label not in mapping:
+            raise HTTPException(409,'来源标注已变化，请重新预览标签映射')
+        target=mapping[label] if mapping is not None else label
+        if target is None or target not in allowed:
+            changed=True
+            continue
+        changed |= target!=label
+        if key=='boxes':
+            item['label']=target
+            matching.append(item)
+        elif target not in matching:
+            matching.append(target)
     if original and not matching:return None,True
     if key in data:data[key]=matching
-    return data,len(original)!=len(matching)
+    return data,changed
 
 
-async def reuse_project_images(db,assets,user,source_project_id,include_annotations,*,include_pending=False):
+async def reuse_sources(db,source,hashes,include_pending):
+    statuses=('approved','pending') if include_pending else ('approved',)
+    kind='detection' if source.task_type=='detection' else 'image'
+    valid=Annotation.has_project_format(source.task_type)
+    if kind=='image':
+        valid=valid & Annotation.annotation_data['skipped'].as_boolean().is_not(True)
+    rows=(await db.execute(select(Asset.content_hash,Annotation).outerjoin(Annotation,
+        (Annotation.asset_id==Asset.id)&Annotation.is_latest.is_(True)&valid&Annotation.status_for_query(kind).in_(statuses))
+        .where(Asset.project_id==source.id,or_(reusable_asset(),workflow_crop()),
+               Asset.content_hash.in_(hashes)))).all()
+    sources={digest:annotation for digest,annotation in rows}
+    if set(hashes)!=sources.keys():raise HTTPException(404,'部分图片不属于所选来源项目')
+    return sources
+
+
+async def preview_reuse(db,source,target,hashes,include_pending):
+    from collections import Counter
+    if source.task_type!=target.task_type or target.task_type not in ('detection','classification'):
+        raise HTTPException(400,'标签映射仅支持同类型检测或分类项目')
+    sources=await reuse_sources(db,source,hashes,include_pending)
+    existing=set(await db.scalars(select(Asset.content_hash).join(Annotation,Annotation.asset_id==Asset.id)
+        .where(Asset.project_id==target.id,Asset.content_hash.in_(hashes)).distinct()))
+    images=Counter()
+    counts=Counter()
+    empty=missing=conflicts=0
+    for digest,annotation in sources.items():
+        if annotation is None:
+            missing+=1
+            continue
+        if digest in existing:
+            conflicts+=1
+            continue
+        data=annotation.annotation_data
+        if source.task_type=='detection':
+            if any('yolo_class_id' in box for box in data['boxes']):
+                raise HTTPException(409,'请先在来源项目设置 YOLO 标注类别后再复用')
+            labels=[box['label'] for box in data['boxes']]
+        else:
+            labels=data.get('labels',[])
+        if not labels:empty+=1
+        images.update(set(labels))
+        counts.update(labels)
+    return dict(target_labels=(target.label_schema or {}).get('labels') or [],conflicts=conflicts,
+        missing=missing,empty=empty,labels=[dict(label=name,images=images[name],count=count) for name,count in counts.items()])
+
+
+async def reuse_project_images(db,assets,user,source_project_id,include_annotations,*,include_pending=False,label_mapping=None):
     from services.annotations import IMAGE_FIELDS,save_annotation,record_event,sync_state,detection_boxes,validate_image_annotation
     source=await db.scalar(select(Project).where(Project.id==source_project_id,Project.tenant_id==user.tenant_id))
     if source is None:raise HTTPException(404,'来源项目不存在')
@@ -121,29 +182,26 @@ async def reuse_project_images(db,assets,user,source_project_id,include_annotati
     if source.id==target.id:raise HTTPException(400,'来源项目和目标项目必须不同')
     if include_annotations and (source.task_type!=target.task_type or target.task_type not in ('detection','classification','caption','vector')):
         raise HTTPException(400,'复制标注要求相同任务类型，当前仅支持检测、分类、描述和向量项目')
-    statuses=('approved','pending') if include_pending else ('approved',)
+    if label_mapping is not None:
+        allowed=(target.label_schema or {}).get('labels') or []
+        if target.task_type not in ('detection','classification') or any(
+                value is not None and value not in allowed for value in label_mapping.values()):
+            raise HTTPException(422,'目标标签无效，请重新预览标签映射')
     kind='detection' if source.task_type=='detection' else 'image'
-    valid=Annotation.has_project_format(source.task_type)
-    if kind=='image':
-        valid=valid & Annotation.annotation_data['skipped'].as_boolean().is_not(True)
-    rows=(await db.execute(select(Asset,Annotation).outerjoin(Annotation,
-        (Annotation.asset_id==Asset.id)&Annotation.is_latest.is_(True)&valid&Annotation.status_for_query(kind).in_(statuses))
-        .where(Asset.project_id==source.id,or_(reusable_asset(),workflow_crop()),
-               Asset.content_hash.in_([asset.content_hash for asset in assets])))).all()
-    sources={asset.content_hash:annotation for asset,annotation in rows}
-    if any(asset.content_hash not in sources for asset in assets):raise HTTPException(404,'部分图片不属于所选来源项目')
+    sources=await reuse_sources(db,source,[asset.content_hash for asset in assets],include_pending)
     result=dict(annotated=0,reused_annotations=0,annotation_skipped=0,conflicts=0,without_annotations=0)
     if not include_annotations:return result
     existing=set((await db.scalars(select(Annotation.asset_id).where(
         Annotation.asset_id.in_([asset.id for asset in assets])))).all())
     copies=[]
+    remapped=any(key!=value for key,value in (label_mapping or {}).items())
     for asset in assets:
         original=sources[asset.content_hash]
         if original is None:
             result['without_annotations']+=1;continue
         if asset.id in existing:
             result['conflicts']+=1;continue
-        data,filtered=annotation_for_project(target,original.annotation_data)
+        data,filtered=annotation_for_project(target,original.annotation_data,label_mapping)
         if data is None:
             result['annotation_skipped']+=1;continue
         if 'boxes' in data:
@@ -151,7 +209,7 @@ async def reuse_project_images(db,assets,user,source_project_id,include_annotati
             detection_boxes(data,asset.width,asset.height,labels)
         else:validate_image_annotation(target,{key:value for key,value in data.items() if key in IMAGE_FIELDS})
         same_scope=set((source.label_schema or {}).get('labels') or [])==set((target.label_schema or {}).get('labels') or [])
-        copies.append((asset,original,data,filtered,original.status_for(kind)=='approved' and not filtered and same_scope))
+        copies.append((asset,original,data,filtered,original.status_for(kind)=='approved' and not filtered and same_scope and not remapped))
     for asset,original,data,filtered,approval_reused in copies:
         annotation=await save_annotation(db,asset,data,0,user.id,source='reuse',
             workflow_attribute_schema=data.get('attribute_schema'))
@@ -169,7 +227,7 @@ async def reuse_project_images(db,assets,user,source_project_id,include_annotati
             source_version=original.version,source_review_status=original.status_for(kind),source_reviewer_id=original.reviewer_id,
             source_reviewed_at=original.reviewed_at.isoformat() if original.reviewed_at else None,
             source_review_comment=original.review_comment,source_annotation_source=original.annotation_source,
-            source_annotator_id=original.annotator_id,filtered=filtered,approval_reused=approval_reused,
+            source_annotator_id=original.annotator_id,label_mapping=label_mapping,filtered=filtered,approval_reused=approval_reused,
             source_labels=(source.label_schema or {}).get('labels',[]),target_labels=(target.label_schema or {}).get('labels',[])))
         await sync_state(db,asset)
         result['annotated']+=1;result['reused_annotations']+=1
