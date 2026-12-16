@@ -31,7 +31,7 @@ async page=>{
     const entry=row(detection.project_name).getByRole('button',{name:'从已有图片集添加',exact:true});
     if(!await entry.count())throw Error('Project list has no existing collection entry');
     await entry.click();
-    const picker=page.getByRole('dialog',{name:`复用已有数据到 ${detection.project_name}`});await picker.waitFor();
+    const picker=page.getByRole('dialog',{name:`复用已有数据到 ${detection.project_name}`});await picker.waitFor();await picker.getByRole('radio',{name:'仅复用图片'}).check();
     await picker.getByRole('combobox',{name:'选择器图片集',exact:true}).click();
     await page.locator('.ant-select-dropdown:visible').getByText('历史图片集（3）',{exact:true}).click();
     await page.waitForFunction(()=>!document.querySelector('.ant-drawer .ant-spin-spinning'));
@@ -44,8 +44,8 @@ async page=>{
     const first=writes[0];if(first?.path!=='/api/images/associate'||first.body.project_id!==detection.id||JSON.stringify(first.body.image_ids)!==JSON.stringify(['image-1','image-2'])||first.body.include_source_annotations||first.body.include_imported_annotations)throw Error('Association target or default annotation behavior incorrect');
     if(page.url()!==base+'/projects')throw Error('Left project management during reuse');
     await row(caption.project_name).getByRole('button',{name:'从已有图片集添加',exact:true}).click();
-    const other=page.getByRole('dialog',{name:`复用已有数据到 ${caption.project_name}`});await other.waitFor();
-    if(!await other.getByRole('checkbox',{name:'带入已有YOLO标注',exact:true}).isDisabled())throw Error('Caption picker inherited detection task type');
+    const other=page.getByRole('dialog',{name:`复用已有数据到 ${caption.project_name}`});await other.waitFor();await other.getByRole('radio',{name:'仅复用图片'}).check();
+    if(!await other.getByRole('radio',{name:'原始导入标注（YOLO TXT）',exact:true}).isDisabled())throw Error('Caption picker inherited detection task type');
     await other.getByRole('button',{name:'选择当前筛选全部图片',exact:true}).click();await other.getByText('已选 2 张',{exact:true}).waitFor();
     fail=true;await other.locator('button').filter({hasText:`添加到 ${caption.project_name}`}).click();
     await other.getByText('添加未全部完成；成功批次已生效，剩余选择已保留，请重试',{exact:true}).waitFor();

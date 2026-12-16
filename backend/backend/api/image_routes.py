@@ -130,9 +130,10 @@ async def preview_labels(request:ImageAssociation,tenant_id:int=Depends(get_tena
 async def associate_or_preview(request,tenant_id,db,user,*,preview):
     from api.asset_routes import scoped_project
     target=await scoped_project(db,request.project_id,tenant_id)
-    if preview and not request.include_source_annotations:
+    if preview and not (request.include_source_annotations or request.include_imported_annotations):
         raise HTTPException(422,'预览需要选择来源项目标注')
     crops=[]
+    source=None
     follow_job=None
     if request.upload_id is not None:
         from api.image_upload_routes import scoped
@@ -162,12 +163,17 @@ async def associate_or_preview(request,tenant_id,db,user,*,preview):
             cond,image_condition(db))) or 0 for cond in iter_id_conditions(db, LibraryImage.id, ids)])
         if count!=len(ids):
             raise HTTPException(404,'部分图片不存在')
-    if preview:
-        from services.image_library import preview_reuse
-        hashes=[crop.content_hash for crop in crops]
-        for cond in iter_id_conditions(db,LibraryImage.id,ids):
-            hashes.extend(await db.scalars(select(LibraryImage.content_hash).where(LibraryImage.tenant_id==tenant_id,cond)))
-        return await preview_reuse(db,source,target,hashes,request.include_pending_source_annotations)
+    skipped=0
+    if preview or request.label_mapping is not None:
+        from services.image_library import preview_reuse,mapped_image_ids
+        summary=await preview_reuse(db,source,target,ids,crops,request)
+        if preview:return summary
+        selected=mapped_image_ids(summary,request.label_mapping,request.include_empty_annotations)
+        skipped=len(ids)+len(crops)-len(selected)
+        if not selected:
+            return dict(added_count=0,skipped_count=0,asset_ids=[],annotation_skipped=skipped)
+        ids.intersection_update(selected)
+        crops=[crop for crop in crops if crop.id in selected]
     image_ids=ids if request.upload_id is None else request.image_ids
     assets,created=await attach_images(db,request.project_id,tenant_id,image_ids,
         image_kind=upload.image_kind if request.upload_id is not None else 'originals',
@@ -184,10 +190,16 @@ async def associate_or_preview(request,tenant_id,db,user,*,preview):
     annotations={}
     if request.source_project_id is not None:
         annotations=await reuse_project_images(db,assets,user,request.source_project_id,request.include_source_annotations,
-            include_pending=request.include_pending_source_annotations,label_mapping=request.label_mapping)
+            include_pending=request.include_pending_source_annotations,include_empty=request.include_empty_annotations,
+            label_mapping=request.label_mapping if request.include_source_annotations else None)
     if request.include_imported_annotations:
         from services.yolo_import import copy_to_project
-        annotations=await copy_to_project(db,assets,user)
+        annotations=await copy_to_project(db,assets,user,label_mapping=request.label_mapping,
+            include_empty=request.include_empty_annotations)
+    if request.label_mapping is not None:
+        if annotations['annotated']!=len(selected):
+            raise HTTPException(409,'标注已变化，请重新预览标签映射')
+        annotations['annotation_skipped']+=skipped
     queued=0
     warning=None
     if follow_job is not None:

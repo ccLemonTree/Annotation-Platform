@@ -5,7 +5,8 @@ import { DeleteOutlined, UploadOutlined } from '@ant-design/icons';
 import type { TableColumnsType } from 'antd';
 import { readAssetImageKind, getAssets, deleteAsset,deleteAssets,getAllAssetIds,getProjectAssetCollections } from '../api/assets';
 import type { Asset, AssetSelectionParams } from '../api/assets';
-import { getImages, associateImages, deleteImage, getImageCollections, assignImageCollection, classifyImages, createImageCollection } from '../api/images';
+import ReuseLabelMapping from '../components/ReuseLabelMapping';
+import { previewReuse, type ReusePreview, type LabelMapping, getImages, associateImages, deleteImage, getImageCollections, assignImageCollection, classifyImages, createImageCollection } from '../api/images';
 import type { LibraryImage, ImageFilters, ImageCollection } from '../api/images';
 import ImageUploadDialog from '../components/ImageUploadDialog';
 import AnnotationLabelFilter from '../components/AnnotationLabelFilter';
@@ -172,15 +173,22 @@ function AssetsView({projectId}:{projectId?:string}) {
     try{const group=await createImageCollection(newName.trim());setNewOpen(false);setSelected([]);filter({collection_id:group.id});setReload(n=>n+1);notice.success('图片集已创建，请点击图片集设置配置规则');}
     catch{setError('创建图片集失败，请重试');}finally{setBusy(false);}
   };
-  const associate=async()=>{
+  const [reusePreview,setReusePreview]=useState<ReusePreview>();
+  const associate=async(labelMapping?:LabelMapping,ids=selected.map(String),includeEmpty=false)=>{
     if(!target){setError('请选择标注项目');return;}
     setBusy(true);setError('');
     try{
-      const result=await associateImages(target,selected.map(String),batchCompleted,includeImported);
+      if(includeImported&&!labelMapping){
+        setReusePreview(await previewReuse(target,ids,undefined,false,true));
+        return;
+      }
+      setReusePreview(undefined);
+      if(labelMapping)setSelected(ids);
+      const result=await associateImages(target,ids,batchCompleted,includeImported,includeImported?{labelMapping,includeEmpty}:undefined);
       notice.success(`已添加 ${result.added_count} 张图片`+(includeImported?`，带入标注 ${result.annotated}，标注跳过 ${result.annotation_skipped}，冲突保留 ${result.conflicts}`:'；项目中已有的图片不会重复添加'));
       setAddedProject(projects.find(project=>project.id===target));
       setAssociateOpen(false);setSelected([]);setReload(n=>n+1);
-    }catch{setError('添加未全部完成；成功批次已生效，剩余选择已保留，请重试');}finally{setBusy(false);}
+    }catch{setError(includeImported&&!labelMapping?'原始标注预览失败，未添加图片':'添加未全部完成；成功批次已生效，剩余选择已保留，请重试');}finally{setBusy(false);}
   };
   const group=async()=>{
     if(!groupName.trim()){setError('请输入图片集名称');return;}
@@ -328,14 +336,17 @@ function AssetsView({projectId}:{projectId?:string}) {
         <Input aria-label="归类图片集名称" maxLength={200} placeholder="输入新名称或选择已有图片集" disabled={busy}/>
       </AutoComplete>
     </Modal>
-    <Modal title="添加到标注项目" open={associateOpen} onCancel={()=>{if(!busy)setAssociateOpen(false);}} onOk={associate}
-      confirmLoading={busy} okText="添加图片" cancelText="取消">
+    {reusePreview&&target&&<ReuseLabelMapping preview={reusePreview} sourceName="原始 YOLO 标注" projectId={target}
+      projectName={projects.find(p=>p.id===target)?.project_name||''} detection total={selected.length}
+      onCancel={()=>setReusePreview(undefined)} onConfirm={associate}/>}
+    <Modal title="添加到标注项目" open={associateOpen&&!reusePreview} onCancel={()=>{if(!busy)setAssociateOpen(false);}} onOk={()=>associate()}
+      confirmLoading={busy} okText={includeImported?'下一步 · 映射标签':'添加图片'} cancelText="取消">
       <p>在项目中引用所选 {selected.length} 张原图。</p>
       {error&&<Alert type="error" showIcon title={error}/>}
       <Select aria-label="图片添加到的项目" placeholder="选择标注项目" value={target} onChange={value=>{setTarget(value);setIncludeImported(false);}} disabled={busy} showSearch optionFilterProp="label"
         style={{width:'100%'}} options={projects.map(project=>({label:project.project_name,value:project.id}))}/>
       <Checkbox style={{marginTop:12}} checked={includeImported} disabled={busy||projects.find(project=>project.id===target)?.task_type!=='detection'} onChange={event=>setIncludeImported(event.target.checked)}>带入已有YOLO标注</Checkbox>
-      {includeImported&&<p className="workspace-help">标注独立复制，保留原信任状态与已有项目标注。空项目采用导入类别，已有类别须包含导入类别。</p>}
+      {includeImported&&<p className="workspace-help">下一步预览原始 YOLO 标签并选择目标类别，已有项目标注保留。</p>}
     </Modal>
   </Card></>;
 }

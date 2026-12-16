@@ -426,6 +426,7 @@ async def test_reuse_label_preview_and_mapping(client,auth_headers,reusable,test
         assert client.post('/api/images/associate',headers=auth_headers,json={**body,'label_mapping':mapping}).status_code==status
     result=client.post('/api/images/associate',headers=auth_headers,json={**body,'label_mapping':{'人':'车','车':None}})
     assert result.status_code==200,result.text
+    assert result.json()['added_count']==2
     assert result.json()['reused_annotations']==2 and result.json()['annotation_skipped']==1
     copies=(await test_db.scalars(select(Annotation).join(Asset,Asset.id==Annotation.asset_id)
         .where(Asset.project_id==test_project.id))).all()
@@ -443,3 +444,76 @@ def test_classification_merge_and_detection_keep_boxes():
     target.task_type='detection'
     data,changed=annotation_for_project(target,{'boxes':[{'label':'甲'},{'label':'乙'}]},mapping)
     assert changed and data['boxes']==[{'label':'目标'}]*2
+
+@pytest.mark.asyncio
+async def test_yolo_reuse_preview_and_manual_mapping(client,auth_headers,reusable,test_project,test_db):
+    source,_,images,_,_=reusable
+    for index,image in enumerate(images):
+        box={**BOX,'label':'helmet'} if index==0 else {**BOX,'label':'待设置类别（YOLO 0）','yolo_class_id':0}
+        image.imported_annotation=dict(boxes=[box],names=['helmet'] if index==0 else None,batch_id=str(index),
+            trusted=index==0,trusted_by=1,imported_by=1,imported_at='2026-11-01T00:00:00+00:00')
+    await test_db.commit()
+    body=dict(project_id=str(test_project.id),source_project_id=str(source.id),
+              image_ids=[str(i.id) for i in images],include_imported_annotations=True)
+    def post(path,**kwargs):
+        return client.post('/api/images/'+path,headers=auth_headers,json={**body,**kwargs})
+    preview=post('reuse-preview')
+    assert preview.status_code==200,preview.text
+    rows=preview.json()['labels']
+    assert len(rows)==3 and all(row['count']==row['images']==1 for row in rows)
+    mapping={'name:helmet':'人','id:1:0':'车','id:2:0':None}
+    assert {row['key'] for row in rows}==mapping.keys()
+    assert post('associate',label_mapping={}).status_code==409
+    assert post('associate',label_mapping={**mapping,'name:helmet':'不存在'}).status_code==422
+    result=post('associate',label_mapping=mapping)
+    assert result.status_code==200,result.text
+    assert result.json()['annotated']==2 and result.json()['annotation_skipped']==1
+    assert post('reuse-preview').json()['conflicts']==2
+    assert post('associate',label_mapping=mapping).json()['added_count']==0
+    copies=(await test_db.scalars(select(Annotation).join(Asset,Asset.id==Annotation.asset_id)
+        .where(Asset.project_id==test_project.id))).all()
+    assert len(copies)==2 and all(a.review_status=='pending' for a in copies)
+    assert sorted([a.annotation_data['boxes'][0]['label'] for a in copies])==['人','车']
+    assert all('yolo_class_id' not in a.annotation_data['boxes'][0] for a in copies)
+    await test_db.refresh(images[1])
+    assert images[1].imported_annotation['boxes'][0]['yolo_class_id']==0
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('imported',[True,False])
+async def test_mapped_reuse_empty_is_opt_in(client,auth_headers,reusable,test_project,test_db,imported):
+    source,_,images,_,annotations=reusable
+    annotations[0].annotation_data={'boxes':[]}
+    images[0].imported_annotation=dict(boxes=[],names=['人'],trusted=False,imported_by=1,imported_at='2026-11-01')
+    await test_db.commit()
+    body=dict(project_id=str(test_project.id),image_ids=[str(images[0].id)])
+    if imported:body.update(include_imported_annotations=True)
+    else:body.update(source_project_id=str(source.id),include_source_annotations=True)
+    preview=client.post('/api/images/reuse-preview',headers=auth_headers,json=body).json()
+    assert preview['empty_ids']==body['image_ids']
+    body['label_mapping']={}
+    assert client.post('/api/images/associate',headers=auth_headers,json=body).json()['added_count']==0
+    body['include_empty_annotations']=True
+    result=client.post('/api/images/associate',headers=auth_headers,json=body)
+    assert result.json()['added_count']==result.json()['annotated']==1
+
+@pytest.mark.asyncio
+async def test_reuse_mapped_workflow_crop_has_no_original_yolo(client,auth_headers,reusable,test_project,test_db):
+    source,_,images,_,_=reusable
+    crop=Asset(project_id=source.id,blob_path='project-crops/a.jpg',content_hash='workflow-a',
+        original_name='a.jpg',file_size=100,width=64,height=48,format='JPEG',source_type='model_crop',
+        device_info={'parent_image_id':str(images[0].id),'crop':{'box':{'label':'person'}}})
+    test_db.add(crop)
+    await test_db.flush()
+    test_db.add(Annotation(asset_id=crop.id,version=1,is_latest=True,review_status='approved',
+        annotation_data={'boxes':[{**BOX,'label':'人'},{**BOX,'label':'车'}]}))
+    await test_db.commit()
+    body=dict(project_id=str(test_project.id),source_project_id=str(source.id),image_ids=[str(crop.id)])
+    def preview(**mode):
+        return client.post('/api/images/reuse-preview',headers=auth_headers,json={**body,**mode}).json()
+    assert preview(include_imported_annotations=True)['missing']==1
+    rows=preview(include_source_annotations=True)['labels']
+    assert len(rows)==2 and all(row['image_ids']==body['image_ids'] for row in rows)
+    result=client.post('/api/images/associate',headers=auth_headers,json={**body,'include_source_annotations':True,
+        'label_mapping':{'人':'人','车':'人'}})
+    assert result.status_code==200,result.text
+    assert result.json()['added_count']==result.json()['annotated']==1

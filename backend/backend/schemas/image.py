@@ -58,14 +58,19 @@ class ImageAssociation(BaseModel):
     include_imported_annotations: bool = False
     source_project_id: UUID | None = None
     include_source_annotations: bool = False
+    include_empty_annotations: bool = False
     label_mapping: dict[str,str | None] | None = None
     include_pending_source_annotations: bool = False
     upload_id: UUID | None = None
 
     @model_validator(mode='after')
     def explicit_annotation_source(self):
-        if self.label_mapping is not None and not self.include_source_annotations:
-            raise ValueError('标签映射需要启用复制来源项目标注')
+        if self.include_empty_annotations and self.label_mapping is None:
+            raise ValueError('复用空标注需先预览标签')
+        if self.upload_id is not None and self.label_mapping is not None:
+            raise ValueError('上传关联不支持复用映射')
+        if self.label_mapping is not None and not (self.include_source_annotations or self.include_imported_annotations):
+            raise ValueError('标签映射需要选择标注来源')
         if self.include_source_annotations and self.include_imported_annotations:
             raise ValueError('来源项目标注与导入标注不能同时复制')
         if self.include_source_annotations and self.source_project_id is None:

@@ -9,6 +9,8 @@ async page => {
   await page.route(/^http:\/\/localhost:3000\/api\//,route=>{
     const req=route.request(),path=new URL(req.url()).pathname,method=req.method();
     const json=(value,status=200)=>route.fulfill({json:value,status});
+    if(path==='/api/images/reuse-preview')return json({target_labels:['smoke'],conflicts:0,missing:0,empty:0,empty_ids:[],
+      labels:[{key:'name:smoke',label:'smoke',images:1,count:1,image_ids:req.postDataJSON().image_ids}]});
     if(method!=='GET')writes.push({path,method});
     if(path==='/api/auth/me')return json({role:'admin',username:'隔离验收'});
     if(path==='/api/projects')return json({items:[{id:projectId,project_name:'火烟项目',task_type:'detection',label_schema:{labels:['fire','smoke']}}],total:1});
@@ -65,15 +67,15 @@ async page => {
   const association=page.getByRole('dialog',{name:'添加到标注项目',exact:true});
   await association.getByRole('combobox',{name:'图片添加到的项目',exact:true}).click();await page.locator('.ant-select-dropdown:visible').getByText('火烟项目',{exact:true}).click();
   const include=association.getByRole('checkbox',{name:'带入已有YOLO标注',exact:true});if(await include.isChecked())throw Error('Copy must be explicit');await include.check();
-  await association.getByRole('button',{name:'添加图片',exact:true}).click();await association.waitFor({state:'hidden'});
+  await association.getByRole('button',{name:'下一步 · 映射标签',exact:true}).click();await page.getByRole('button',{name:'确认复用'}).click();await association.waitFor({state:'hidden'});
   if(!writes.find(item=>item.path==='/api/images/associate')?.input.include_imported_annotations)throw Error('Association did not request annotation copy');
   checks.push('Add-to-project explicitly copies library annotations; normal image-only association remains default');
-  await page.goto('http://localhost:3000/projects/'+projectId+'/images');await page.getByRole('button',{name:'从图片库添加',exact:true}).click();
-  const picker=page.getByRole('dialog',{name:'从图片库添加到 火烟项目',exact:true});
-  await picker.getByRole('checkbox',{name:'带入已有YOLO标注',exact:true}).check();
+  await page.goto('http://localhost:3000/projects/'+projectId+'/images');await page.getByRole('button',{name:'复用已有数据',exact:true}).click();
+  const picker=page.getByRole('dialog',{name:'复用已有数据到 火烟项目',exact:true});
+  await picker.getByRole('radio',{name:'原始导入标注（YOLO TXT）',exact:true}).check();
   await picker.getByRole('row').filter({hasText:'imported.jpg'}).getByRole('checkbox').check();
   await page.screenshot({path:'output/playwright/yolo-project-picker-desktop.png'});
-  await picker.getByRole('button',{name:'添加到 火烟项目',exact:true}).click();await picker.waitFor({state:'hidden'});
+  await picker.getByRole('button',{name:'下一步 · 映射标签',exact:true}).click();await page.getByRole('button',{name:'确认复用'}).click();await picker.waitFor({state:'hidden'});
   if(writes.filter(item=>item.path==='/api/images/associate').length!==2)throw Error('Project picker did not copy annotations');
   checks.push('Project image picker also offers explicit independent annotation copy and shows trusted-source status');
   await page.setViewportSize({width:1440,height:1000});await page.goto('http://localhost:3000/training');

@@ -280,16 +280,26 @@ async def save(db,job,image,data,result):
         result['annotated']=result.get('annotated',0)+1
 
 
-async def copy_to_project(db,assets,user):
+def yolo_key(source,box):
+    if 'yolo_class_id' in box:
+        return f"id:{source['batch_id']}:{box['yolo_class_id']}"
+    return 'name:'+box['label']
+
+
+async def copy_to_project(db,assets,user,*,label_mapping=None,include_empty=False):
     from services.annotations import save_annotation,record_event,sync_state
     from services.image_library import annotation_for_project
     project=await project_scope(db,assets[0].project_id,user.tenant_id)
-    rows=[(asset,await db.get(LibraryImage,asset.image_id)) for asset in assets]
-    sources=[(asset,image) for asset,image in rows if image.imported_annotation is not None]
-    result=dict(annotated=0,annotation_skipped=0,conflicts=0,without_annotations=len(rows)-len(sources))
+    ids={asset.image_id for asset in assets if asset.image_id}
+    images={image.id:image for image in (await db.scalars(select(LibraryImage).where(
+        LibraryImage.tenant_id==user.tenant_id,LibraryImage.id.in_(list(ids))))).all() if image.imported_annotation is not None}
+    sources=[(asset,images[asset.image_id]) for asset in assets if asset.image_id in images]
+    result=dict(annotated=0,annotation_skipped=0,conflicts=0,without_annotations=len(assets)-len(sources))
     labels=(project.label_schema or {}).get('labels',[])
     required=list(dict.fromkeys(name for _,image in sources for name in (image.imported_annotation['names'] or [])))
-    if required and not labels:
+    if label_mapping is not None and any(value is not None and value not in labels for value in label_mapping.values()):
+        raise HTTPException(422,'目标标签无效，请重新预览标签映射')
+    if label_mapping is None and required and not labels:
         if project.annotated_count:raise HTTPException(400,'目标项目已有标注，请先配置匹配的类别表')
         project.label_schema={**(project.label_schema or {}),'labels':required}
         await db.flush()  # save_annotation reloads the project with populate_existing.
@@ -303,7 +313,22 @@ async def copy_to_project(db,assets,user):
         source_names=source['names']
         data={'boxes':source['boxes']}
         filtered=False
-        if source_names is not None:data,filtered=annotation_for_project(project,data)
+        if label_mapping is not None:
+            if not source['boxes'] and not include_empty:
+                raise HTTPException(409,'原始标注已变为空标注，请重新预览')
+            boxes=[]
+            for original in source['boxes']:
+                key=yolo_key(source,original)
+                if key not in label_mapping:
+                    raise HTTPException(409,'导入标注已变化，请重新预览标签映射')
+                label=label_mapping[key]
+                filtered |= label!=original['label'] or 'yolo_class_id' in original
+                if label is not None:
+                    box={**original,'label':label}
+                    box.pop('yolo_class_id',None)
+                    boxes.append(box)
+            data={'boxes':boxes} if boxes or not source['boxes'] else None
+        elif source_names is not None:data,filtered=annotation_for_project(project,data)
         if data is None:
             result['annotation_skipped']+=1;continue
         approval_reused=source_names is not None and bool(source.get('trusted')) and not filtered and set(labels).issubset(source_names)
@@ -311,12 +336,16 @@ async def copy_to_project(db,assets,user):
             trusted_by=source.get('trusted_by'),filtered=filtered,approval_reused=approval_reused,
             source_labels=source_names,target_labels=labels)
         if source_names is None:provenance['batch_id']=source['batch_id']
+        if label_mapping is not None:
+            provenance['label_mapping']={key:label_mapping[key] for key in (yolo_key(source,b) for b in source['boxes'])}
         annotation=await save_annotation(db,asset,{**data,'import_source':provenance},0,user.id,source='import_yolo')
         if approval_reused:
             annotation.review_status='approved';annotation.reviewer_id=source['trusted_by'];annotation.reviewed_at=datetime.utcnow()
             annotation.review_comment='沿用管理员在YOLO导入时的信任确认，无需逐图复核'
             record_event(db,asset,user.id,'approve',dict(source='import_yolo',annotation_id=str(annotation.id),version=annotation.version,import_source=provenance))
             await sync_state(db,asset)
+        elif label_mapping is not None and (source_names is None or filtered):
+            annotation.review_comment='按目标项目映射 YOLO 标签，需重新审核'
         elif source_names is None:
             annotation.review_comment='来源包未提供类别表，保留原始YOLO编号，需设置类别后审核'
         elif filtered or set(labels)-set(source_names):

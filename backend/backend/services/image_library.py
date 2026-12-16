@@ -143,38 +143,74 @@ async def reuse_sources(db,source,hashes,include_pending):
     return sources
 
 
-async def preview_reuse(db,source,target,hashes,include_pending):
-    from collections import Counter
-    if source.task_type!=target.task_type or target.task_type not in ('detection','classification'):
+async def preview_reuse(db,source,target,ids,crops,request):
+    from collections import Counter,defaultdict
+    from services.yolo_import import yolo_key
+    imported=request.include_imported_annotations
+    if imported and target.task_type!='detection':
+        raise HTTPException(400,'YOLO导入只支持目标检测项目')
+    if not imported and (source.task_type!=target.task_type or target.task_type not in ('detection','classification')):
         raise HTTPException(400,'标签映射仅支持同类型检测或分类项目')
-    sources=await reuse_sources(db,source,hashes,include_pending)
+    image_ids={crop.content_hash:crop.id for crop in crops}
+    sources=dict.fromkeys(image_ids)
+    columns=[LibraryImage.content_hash,LibraryImage.id]
+    if imported:columns.append(LibraryImage.imported_annotation)
+    for cond in iter_id_conditions(db,LibraryImage.id,ids):
+        for row in await db.execute(select(*columns).where(LibraryImage.tenant_id==target.tenant_id,cond)):
+            image_ids[row.content_hash]=row.id
+            if imported:sources[row.content_hash]=row.imported_annotation
+    if source is not None:
+        originals=await reuse_sources(db,source,list(image_ids),request.include_pending_source_annotations)
+        if not imported:
+            sources={key:a.annotation_data if a else None for key,a in originals.items()}
     existing=set(await db.scalars(select(Asset.content_hash).join(Annotation,Annotation.asset_id==Asset.id)
-        .where(Asset.project_id==target.id,Asset.content_hash.in_(hashes)).distinct()))
-    images=Counter()
+        .where(Asset.project_id==target.id,Asset.content_hash.in_(list(sources))).distinct()))
+    images=defaultdict(list)
     counts=Counter()
-    empty=missing=conflicts=0
-    for digest,annotation in sources.items():
-        if annotation is None:
+    empty=[]
+    missing=conflicts=0
+    details={}
+    for digest,data in sources.items():
+        if data is None:
             missing+=1
             continue
         if digest in existing:
             conflicts+=1
             continue
-        data=annotation.annotation_data
-        if source.task_type=='detection':
+        if imported:
+            labels=[]
+            for box in data['boxes']:
+                key=yolo_key(data,box)
+                labels.append(key)
+                details[key]=dict(key=key,label=box['label'],batch=data.get('batch_id') if 'yolo_class_id' in box else None)
+        elif target.task_type=='detection':
             if any('yolo_class_id' in box for box in data['boxes']):
                 raise HTTPException(409,'请先在来源项目设置 YOLO 标注类别后再复用')
             labels=[box['label'] for box in data['boxes']]
         else:
             labels=data.get('labels',[])
-        if not labels:empty+=1
-        images.update(set(labels))
+        if not labels:empty.append(image_ids[digest])
+        for name in set(labels):images[name].append(image_ids[digest])
         counts.update(labels)
     return dict(target_labels=(target.label_schema or {}).get('labels') or [],conflicts=conflicts,
-        missing=missing,empty=empty,labels=[dict(label=name,images=images[name],count=count) for name,count in counts.items()])
+        missing=missing,empty=len(empty),empty_ids=empty,labels=[
+            dict(images=len(images[name]),image_ids=images[name],count=count,**details.get(name,dict(key=name,label=name)))
+            for name,count in counts.items()])
 
 
-async def reuse_project_images(db,assets,user,source_project_id,include_annotations,*,include_pending=False,label_mapping=None):
+def mapped_image_ids(preview,mapping,include_empty):
+    if any(value is not None and value not in preview['target_labels'] for value in mapping.values()):
+        raise HTTPException(422,'目标标签无效，请重新预览标签映射')
+    selected=set(preview['empty_ids']) if include_empty else set()
+    for row in preview['labels']:
+        if row['key'] not in mapping:
+            raise HTTPException(409,'来源标注已变化，请重新预览标签映射')
+        if mapping[row['key']] is not None:
+            selected.update(row['image_ids'])
+    return selected
+
+
+async def reuse_project_images(db,assets,user,source_project_id,include_annotations,*,include_pending=False,label_mapping=None,include_empty=False):
     from services.annotations import IMAGE_FIELDS,save_annotation,record_event,sync_state,detection_boxes,validate_image_annotation
     source=await db.scalar(select(Project).where(Project.id==source_project_id,Project.tenant_id==user.tenant_id))
     if source is None:raise HTTPException(404,'来源项目不存在')
@@ -201,6 +237,8 @@ async def reuse_project_images(db,assets,user,source_project_id,include_annotati
             result['without_annotations']+=1;continue
         if asset.id in existing:
             result['conflicts']+=1;continue
+        if label_mapping is not None and not include_empty and not original.annotation_data.get('boxes' if kind=='detection' else 'labels'):
+            raise HTTPException(409,'来源标注已变为空标注，请重新预览')
         data,filtered=annotation_for_project(target,original.annotation_data,label_mapping)
         if data is None:
             result['annotation_skipped']+=1;continue

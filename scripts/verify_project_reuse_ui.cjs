@@ -9,8 +9,13 @@ async page=>{
   await page.route(pattern,async route=>{
     const request=route.request(),url=new URL(request.url()),path=url.pathname;reads.push(url.href);
     if(request.method()!=='GET'){
-      if(path==='/api/images/reuse-preview')return route.fulfill({json:{target_labels:['人'],conflicts:0,empty:0,missing:0,
-        labels:[{label:'人',images:1,count:1},{label:'person',images:1,count:2},{label:'车',images:1,count:1}]}});
+      if(path==='/api/images/reuse-preview'){
+        const yolo=request.postDataJSON().include_imported_annotations;
+        const labels=yolo?[{label:'person',key:'name:person'},{label:'YOLO 0',key:'id:foo:0',batch:'foo'}]:
+          ['人','person','车'].map(label=>({key:label,label}));
+        return route.fulfill({json:{target_labels:['人'],conflicts:0,empty:yolo?1:0,empty_ids:yolo?['empty']:[],missing:0,
+          labels:labels.map(row=>({...row,images:1,image_ids:[image.id],count:1}))}});
+      }
       const body=request.postDataJSON();writes.push({path,body});
       if(path==='/api/image-uploads')return route.fulfill({json:upload});
       if(path==='/api/images/associate'&&body.image_ids.includes(uploadImage)){
@@ -26,7 +31,7 @@ async page=>{
     else if(path===`/api/projects/${target.id}`)data=target;
     else if(path==='/api/images/collections')data=[{id:'collection-fixture',name:'历史集',image_count:1,ingest_config:{scenes:['工厂','河边']}}];
     else if(path==='/api/images')data={items:[image],total:1};
-    else if(path==='/api/images/selection')data={image_ids:[image.id],total:1};
+    else if(path==='/api/images/selection')data=url.searchParams.has('review_status')?{image_ids:[image.id],total:1}:{image_ids:[image.id,'empty'],total:2};
     else if(path==='/api/image-uploads/config')data={chunk_size:1024,max_file_size:100000,max_image_size:100000,max_expanded_size:100000,max_entries:100,retention_days:1};
     else if(path==='/api/image-uploads/upload-fixture/images')data={image_ids:[uploadImage],total:1,page:1,page_size:1000};
     else if(path==='/api/image-uploads')data=[];
@@ -44,7 +49,7 @@ async page=>{
     await choose('复用来源项目',source.project_name);
     await choose('来源标注标签','人');await choose('选择器场景','工厂');
     await drawer.getByRole('checkbox',{name:'包含待审核标注'}).uncheck();
-    if(await drawer.getByRole('checkbox',{name:'带入已有YOLO标注'}).isChecked())throw Error('复制模式未互斥');
+    if(await drawer.getByRole('radio',{name:'原始导入标注（YOLO TXT）'}).isChecked())throw Error('复制模式未互斥');
     await drawer.getByRole('button',{name:'选择当前筛选全部图片'}).click();
     await drawer.getByRole('button',{name:'下一步 · 映射标签'}).click();
     const confirm=page.getByRole('dialog',{name:'映射来源标签'});
@@ -61,6 +66,23 @@ async page=>{
     const selection=reads.find(value=>new URL(value).pathname==='/api/images/selection');const query=new URL(selection).searchParams;
     if(query.get('source_project_id')!==source.id||query.get('label')!=='人'||query.get('scene')!=='工厂'||query.get('review_status')!=='approved'||query.has('exclude_project_id'))throw Error('组合筛选/补标注选择范围不一致');
     await page.getByText(/已有标注保留 1/).waitFor();
+    await page.getByRole('button',{name:'复用已有数据',exact:true}).click();
+    await drawer.getByRole('radio',{name:'原始导入标注（YOLO TXT）'}).check();
+    await drawer.getByRole('button',{name:'选择当前筛选全部图片'}).click();
+    await drawer.getByRole('button',{name:'下一步 · 映射标签'}).click();
+    await choose('映射 person','人');
+    await page.locator('.ant-select-dropdown:visible').first().waitFor({state:'hidden'});
+    await choose('映射 YOLO 0 批次 foo','人');
+    await confirm.getByText('确认复用 1 张（已去重），跳过 1 张').waitFor();
+    const empty=confirm.getByRole('checkbox',{name:/同时复用原有空标注/});
+    await empty.check();
+    await confirm.getByText('确认复用 2 张（已去重），跳过 0 张').waitFor();
+    await empty.uncheck();
+    await confirm.getByRole('button',{name:'确认复用'}).click();
+    await drawer.waitFor({state:'hidden'});
+    const yolo=writes.at(-1).body;
+    if(yolo.image_ids.length!==1||yolo.image_ids[0]!==image.id||!yolo.include_imported_annotations||yolo.include_empty_annotations||
+      yolo.label_mapping['name:person']!=='人'||yolo.label_mapping['id:foo:0']!=='人')throw Error('YOLO 映射或图片范围错误');
     await choose('项目标注标签','人');await page.getByRole('combobox',{name:'项目图片场景'}).fill('工厂');await page.getByRole('combobox',{name:'项目图片场景'}).press('Enter');
     if(!reads.some(value=>{const url=new URL(value);return url.pathname==='/api/assets'&&url.searchParams.get('label')==='人'&&url.searchParams.get('scene')==='工厂';}))throw Error('项目标签与场景未共同筛选');
     const link=page.getByRole('link',{name:'项目数据拉取'});if(!(await link.getAttribute('href')).includes(target.id))throw Error('拉取入口丢项目');
