@@ -38,6 +38,12 @@ async def test_filtered_queue_and_workflow(client, auth_headers, work_env):
     assert matches('unannotated') == {first}
     assert matches('annotated') == set(ids)
     assert matches('negative') == set(ids[:4])
+    negatives = {'project_id':pid, 'annotation_filter':'negative', 'image_kind':'originals'}
+    selection = client.get('/api/assets/selection',headers=auth_headers,params=negatives)
+    assert selection.headers['X-Annotation-Input-Filter']=='1'
+    assert set(selection.json()['asset_ids'])==set(ids[:4])
+    assert client.get('/api/assets/selection',headers=auth_headers,params={**negatives,'image_kind':'crops'}).json()['total']==0
+    assert client.get('/api/assets/'+ids[0]+'/neighbors',headers=auth_headers,params=negatives).json()['total']==4
     assert matches('ai_empty') == {ids[0]}
     assert matches('unannotated_or_ai_empty') == {first, ids[0]}
     assert matches('approved', label='person', keypoint_status='missing_keypoints') == {ids[4]}
@@ -56,6 +62,18 @@ async def test_filtered_queue_and_workflow(client, auth_headers, work_env):
     job = r.json()['id']
     assert client.get(path+'/'+job,headers=auth_headers).json()['input_filter']['status']=='unannotated'
     assert (await env.db.scalars(select(ProjectWorkItem.asset_id).where(ProjectWorkItem.job_id==UUID(job)))).all()==[env.asset.id]
+
+    await env.db.commit()
+    delete_path = '/api/batch/assets/delete'
+    def delete_negatives(targets):
+        return client.post(delete_path, headers=auth_headers, params={'negative_project_id':pid}, json=targets)
+    for other in (first, ids[4]):
+        assert delete_negatives([ids[0], other]).status_code == 409
+    assert matches('negative') == set(ids[:4])
+    assert delete_negatives([ids[0]]).json()['affected_count'] == 1
+    assert delete_negatives(selection.json()['asset_ids']).status_code == 409
+    assert delete_negatives(sorted(matches('negative'))).json()['affected_count'] == 3
+    assert matches('all') == {first, *ids[4:]}
 
 
 @pytest.mark.asyncio

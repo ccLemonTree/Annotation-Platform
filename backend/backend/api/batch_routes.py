@@ -21,6 +21,7 @@ from pydantic import BaseModel
 from services.annotations import locked_annotation, review, remove
 from services.image_library import iter_id_conditions
 from services.project_access import project_condition
+from services.annotation_inputs import annotation_conditions
 
 
 router = APIRouter()
@@ -119,6 +120,7 @@ async def batch_update_asset_status(
 @router.post("/assets/delete", response_model=BatchOperationResponse)
 async def batch_delete_assets(
     asset_ids: List[UUID],
+    negative_project_id: UUID | None = None,
     tenant_id: int = Depends(get_tenant_id),
     db: AsyncSession = Depends(get_db),
     current_user: User = Depends(get_current_user)
@@ -141,17 +143,32 @@ async def batch_delete_assets(
     else:
         conditions = (Asset.id.in_(batch) for batch in batched(ids, 500))
 
+    negative_scope = []
+    if negative_project_id is not None:
+        project = await db.scalar(select(Project).where(
+            Project.id == negative_project_id, Project.tenant_id == tenant_id, project_condition(db)))
+        if project is None:
+            raise HTTPException(404, '项目不存在')
+        negative_scope = [Asset.project_id == project.id, *annotation_conditions(db, project, 'negative')]
+
     counts = defaultdict(Counter)
     for condition in conditions:
         targets = (select(Asset.id).join(Project)
             .where(condition, Project.tenant_id == tenant_id, project_condition(db))
-            .order_by(Asset.project_id, Asset.id).with_for_update(of=Asset).cte('locked_assets'))
+            .order_by(Asset.project_id, Asset.id).with_for_update(of=Asset))
+        if negative_scope:
+            # Take a fresh annotation snapshot after any concurrent editor releases the asset.
+            await db.execute(targets.where(Asset.project_id == negative_project_id))
+        targets = targets.where(*negative_scope).cte('locked_assets')
         # Database foreign keys preserve the same cascades as deleting each asset.
         result = await db.execute(delete(Asset).where(Asset.id.in_(select(targets.c.id)))
             .returning(Asset.project_id, Asset.annotation_status).execution_options(synchronize_session=False))
         for project_id, annotation_status in result:
             counts[project_id][annotation_status] += 1
 
+    if negative_scope and sum(group.total() for group in counts.values()) != len(ids):
+        await db.rollback()
+        raise HTTPException(409, '部分图片已移除或不再是负样本，本次未删除任何图片，请刷新后重新筛选')
     if not counts:
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,

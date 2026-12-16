@@ -4,15 +4,15 @@ import apiClient from '../api/client';
 import { resolveAssetContentUrl } from './AssetImage';
 import { preloadImageBlob } from '../utils/imageBlobCache';
 import useAnnotationImage from './useAnnotationImage';
-import type { PaginatedResponse } from '../api/assets';
+import {getAssets, type AssetSelectionParams, type PaginatedResponse} from '../api/assets';
 import type { ImageFilters } from '../api/images';
 
 type PreviewRow = { id: string; original_name: string };
-export default function PagedAssetPreview({ rows, index, page, pageSize, total, projectId, workJobId, imageKind, filters, onClose }: {
+export default function PagedAssetPreview({ rows, index, page, pageSize, total, projectQuery, filters, onClose }: {
   rows: PreviewRow[]; index: number; page: number; pageSize: number; total: number;
-  projectId?: string; workJobId?:string; filters: ImageFilters; onClose: () => void;
-  imageKind?: 'all'|'originals'|'crops';
+  projectQuery?: AssetSelectionParams; filters: ImageFilters; onClose: () => void;
 }) {
+  const projectId=projectQuery?.project_id;
   const [current, setCurrent] = useState({ rows, index: (page - 1) * pageSize + index, page, total });
   const [pending, setPending] = useState(false);
   const [error, setError] = useState('');
@@ -22,21 +22,15 @@ export default function PagedAssetPreview({ rows, index, page, pageSize, total, 
   useEffect(() => () => { request.current?.abort(); }, []);
   const content = useAnnotationImage(resolveAssetContentUrl(projectId?{assetId:row.id,fullSize:true}:{imageId:row.id,fullSize:true}));
   const prefetched = useRef<{page:number;data:Promise<PaginatedResponse<PreviewRow>>} | undefined>(undefined);
-  const loadPage=useCallback(async (nextPage:number,signal?:AbortSignal) => {
-    const { data,headers } = await apiClient.get<PaginatedResponse<PreviewRow>>(projectId ? '/api/assets' : '/api/images', {
-      params: { ...(projectId ? { project_id: projectId, work_job_id:workJobId, image_kind:imageKind,q:filters.q,collection_id:filters.collection_id,label:filters.label,scene:filters.scene } : filters), page: nextPage, page_size: pageSize },
-      signal,skipErrorToast:true,
-    });
-    if(workJobId&&headers['x-asset-work-filter']!=='1')throw Error('后台尚未启用处理结果筛选');
-    if(projectId&&filters.q&&headers['x-asset-filename-filter']!=='1')throw Error('后台尚未启用文件名搜索');
-    if(projectId&&filters.collection_id&&headers['x-asset-collection-filter']!=='1')throw Error('后台尚未启用图片集筛选');
-    if(projectId&&filters.label&&headers['x-annotation-label-filter']!=='1')throw Error('后台尚未启用标签筛选');
-    if(projectId&&filters.scene&&headers['x-asset-scene-filter']!=='1')throw Error('后台尚未启用场景筛选');
-    return data;
-  },[filters,imageKind,pageSize,projectId,workJobId]);
+  const loadPage=useCallback(async (nextPage:number,signal:AbortSignal) => {
+    if(projectQuery)return getAssets({...projectQuery,page:nextPage,page_size:pageSize},signal);
+    return (await apiClient.get<PaginatedResponse<PreviewRow>>('/api/images', {
+      params:{...filters,page:nextPage,page_size:pageSize},signal,skipErrorToast:true,
+    })).data;
+  },[filters,pageSize,projectQuery]);
   useEffect(()=>{
     prefetched.current=undefined;
-    let active=true;
+    const controller=new AbortController();
     const warm=(neighbor:PreviewRow)=>preloadImageBlob(resolveAssetContentUrl(projectId?{assetId:neighbor.id}:{imageId:neighbor.id}));
     for(const offset of [-1,1]){
       const next=current.index+offset;
@@ -46,16 +40,16 @@ export default function PagedAssetPreview({ rows, index, page, pageSize, total, 
         const neighbor=current.rows[next%pageSize];
         if(neighbor)warm(neighbor);
       }else{
-        const data=loadPage(nextPage);
+        const data=loadPage(nextPage,controller.signal);
         const entry={page:nextPage,data};
         prefetched.current=entry;
         void data.then(page=>{
           const neighbor=page.items[next%pageSize];
-          if(active&&neighbor)warm(neighbor);
+          if(!controller.signal.aborted&&neighbor)warm(neighbor);
         }).catch(()=>{if(prefetched.current===entry)prefetched.current=undefined;});
       }
     }
-    return()=>{active=false;};
+    return()=>controller.abort();
   },[current,loadPage,projectId,pageSize]);
 
   const move = useCallback(async (offset: number) => {

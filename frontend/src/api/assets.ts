@@ -200,11 +200,18 @@ export const deleteAsset = async (assetId: string): Promise<void> => {
   await apiClient.delete(`/api/assets/${assetId}`);
 };
 
-export const deleteAssets = async (assetIds:string[]):Promise<{affected_count:number}> =>
-  (await apiClient.post('/api/batch/assets/delete',assetIds,{timeout:120000})).data;
+export const deleteAssets = async (assetIds:string[],negativeProjectId?:string):Promise<{affected_count:number}> =>
+  (await apiClient.post('/api/batch/assets/delete',assetIds,{params:{negative_project_id:negativeProjectId},timeout:120000})).data;
 
-export const getAllAssetIds = async (params:{project_id:string;scope?:'all'|'annotation';image_kind?:'all'|'originals'|'crops';crop_depth?:number;crop_job_id?:string;work_job_id?:string;platform_name?:string;device_name?:string;label?:string;scene?:string;q?:string;collection_id?:string;review_status?:'pending'|'approved'|'rejected'}&AssetAttributeFilters):Promise<string[]> => {
+export type AssetSelectionParams = AssetAttributeFilters & {
+  project_id:string; scope?:'all'|'annotation'; image_kind?:AssetImageKind;
+  crop_depth?:number; crop_job_id?:string; work_job_id?:string; platform_name?:string; device_name?:string;
+  label?:string; scene?:string; q?:string; collection_id?:string; review_status?:'pending'|'approved'|'rejected';
+  annotation_filter?:AnnotationFilter;
+};
+export const getAllAssetIds = async (params:AssetSelectionParams):Promise<string[]> => {
   const response=await apiClient.get('/api/assets/selection',{params});
+  if(params.annotation_filter && params.annotation_filter!=='all' && response.headers['x-annotation-input-filter']!=='1')throw Error('后台尚未启用标注筛选');
   if(params.q&&response.headers['x-asset-filename-filter']!=='1')throw Error('后台尚未启用文件名搜索');
   if(params.collection_id&&response.headers['x-asset-collection-filter']!=='1')throw Error('后台尚未启用图片集筛选');
   if(params.review_status&&response.headers['x-annotation-review-filter']!=='1')throw Error('后台尚未启用审核状态筛选');

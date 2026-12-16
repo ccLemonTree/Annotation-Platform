@@ -1,10 +1,10 @@
-import { useEffect, useRef, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import { Link, useParams, useSearchParams } from 'react-router-dom';
 import { Alert, App, AutoComplete, Button, Card, Checkbox, Collapse, Input, Modal, Select, Space, Table, Tag } from 'antd';
 import { DeleteOutlined, UploadOutlined } from '@ant-design/icons';
 import type { TableColumnsType } from 'antd';
-import { readAssetImageKind, getAssets, deleteAsset,getAllAssetIds,getProjectAssetCollections } from '../api/assets';
-import type { Asset } from '../api/assets';
+import { readAssetImageKind, getAssets, deleteAsset,deleteAssets,getAllAssetIds,getProjectAssetCollections } from '../api/assets';
+import type { Asset, AssetSelectionParams } from '../api/assets';
 import { getImages, associateImages, deleteImage, getImageCollections, assignImageCollection, classifyImages, createImageCollection } from '../api/images';
 import type { LibraryImage, ImageFilters, ImageCollection } from '../api/images';
 import ImageUploadDialog from '../components/ImageUploadDialog';
@@ -58,7 +58,8 @@ function AssetsView({projectId}:{projectId?:string}) {
   const [groupOpen,setGroupOpen] = useState(false), [groupName,setGroupName] = useState('');
   const [projects,setProjects] = useState<Project[]>([]);
   const [rows,setRows] = useState<Row[]>([]);
-  const [filters,setFilters] = useState<ImageFilters>({});
+  const [filters,setFilters] = useState<ImageFilters & {annotation_filter?:'negative'}>({});
+  if(filters.annotation_filter)annotationSearch.set('annotation_filter',filters.annotation_filter);
   if(filters.label)annotationSearch.set('label',filters.label);
   const [nameQuery,setNameQuery]=useState('');
   const [page,setPage] = useState(1), [pageSize,setPageSize] = useState(20), [total,setTotal] = useState(0);
@@ -78,6 +79,11 @@ function AssetsView({projectId}:{projectId?:string}) {
     if(kind==='all')next.delete('image_kind');else next.set('image_kind',kind);
     setParams(next);
   };
+  const projectQuery=useMemo<AssetSelectionParams|undefined>(()=>projectId?{
+    project_id:projectId,work_job_id:workJobId,image_kind:imageKind,annotation_filter:filters.annotation_filter,
+    q:filters.q,collection_id:filters.collection_id,label:filters.label,scene:filters.scene,
+    platform_name:filters.platform_name,device_name:filters.device_name,
+  }:undefined,[projectId,workJobId,imageKind,filters]);
   const scopeKey=JSON.stringify([workJobId,imageKind]);
   const [previousScope,setPreviousScope]=useState(scopeKey);
   if(previousScope!==scopeKey){
@@ -138,15 +144,18 @@ function AssetsView({projectId}:{projectId?:string}) {
       if(signal.aborted)return;
       setLoading(true);setListFailed(false);
       try{
-        const result=projectId ? await getAssets({project_id:projectId,work_job_id:workJobId,page,page_size:pageSize,image_kind:imageKind,q:filters.q,collection_id:filters.collection_id,label:filters.label,scene:filters.scene,platform_name:filters.platform_name,device_name:filters.device_name},signal) : await getImages({...filters,page,page_size:pageSize},signal);
+        const result=projectQuery ? await getAssets({...projectQuery,page,page_size:pageSize},signal) : await getImages({...filters,page,page_size:pageSize},signal);
         if(!signal.aborted){setRows(result.items);setTotal(result.total);}
       }catch{if(!signal.aborted)setListFailed(true);}
       finally{if(!signal.aborted)setLoading(false);}
     };
     queueMicrotask(load);
     return ()=>controller.abort();
-  },[projectId,workJobId,filters,page,pageSize,reload,listRevision,imageKind]);
-  const filter=(next:ImageFilters)=>{setFilters(next);setPage(1);setSelected([]);};
+  },[projectQuery,filters,page,pageSize,reload,listRevision]);
+  const filter=(next:typeof filters)=>{
+    if(next.annotation_filter!==filters.annotation_filter){setRows([]);setTotal(0);}
+    setFilters(next);setPage(1);setSelected([]);
+  };
   const batchCompleted=(ids:string[])=>{
     const done=new Set(ids);setSelected(keys=>keys.filter(key=>!done.has(String(key))));setReload(n=>n+1);
   };
@@ -189,14 +198,15 @@ function AssetsView({projectId}:{projectId?:string}) {
     catch{setError('分类未全部排队；成功批次已生效，剩余选择已保留，请检查图片集分类设置后重试');}
     finally{setBusy(false);}
   };
+  const negativeProjectId=filters.annotation_filter?projectId:undefined;
   const remove=(row:Row)=>{
     modal.confirm({
-      title:projectId?'从项目移除此图片？':'删除图片库记录？',
+      title:negativeProjectId?'从项目移除此负样本？':projectId?'从项目移除此图片？':'删除图片库记录？',
       content:projectId?'此项目中的标注与审核记录会删除，图片库和其他项目保持不变。':'被项目使用的图片不能删除。原图文件与冻结包继续保留。',
       okText:'确认',cancelText:'取消',okButtonProps:{danger:true},
       onOk:async()=>{
-        try{if(projectId)await deleteAsset(row.id);else await deleteImage(row.id);setReload(n=>n+1);setSelected(keys=>keys.filter(key=>key!==row.id));}
-        catch{setError('删除失败：请先移除项目引用，或检查网络');}
+        try{if(negativeProjectId)await deleteAssets([row.id],negativeProjectId);else if(projectId)await deleteAsset(row.id);else await deleteImage(row.id);if(negativeProjectId&&rows.length===1&&page>1)setPage(page-1);setReload(n=>n+1);setSelected(keys=>keys.filter(key=>key!==row.id));}
+        catch{setError(negativeProjectId?'删除失败，请刷新并检查负样本状态':'删除失败：请先移除项目引用，或检查网络');}
       },
     });
   };
@@ -230,7 +240,7 @@ function AssetsView({projectId}:{projectId?:string}) {
     {title:projectId?'加入项目时间':'入库时间',dataIndex:'created_at',width:180,render:(value:string)=>new Date(value).toLocaleString()},
     {title:'操作',width:projectId?240:160,fixed:'right',render:(_,row)=><Space size="small" wrap>
       {projectId&&(project?.task_type==='segmentation'?<span>分割标注暂不支持</span>:project?.label_schema?.annotation_scope!=='crops'||row.source_type==='model_crop'?<Link to={`/annotate/${row.id}${annotationSearch.size?`?${annotationSearch}`:''}`}>标注 / 审核</Link>:<span>切图来源</span>)}
-      {projectId&&row.source_type==='model_crop'?<DeleteCropButton assetId={row.id} name={row.original_name} disabled={busy} onDeleted={()=>{setSelected(keys=>keys.filter(key=>key!==row.id));if(rows.length===1&&page>1)setPage(page-1);setReload(n=>n+1);}}/>:<Button type="link" size="small" danger icon={<DeleteOutlined/>} onClick={()=>remove(row)}>{projectId?'移除':'删除'}</Button>}
+      {projectId&&!negativeProjectId&&row.source_type==='model_crop'?<DeleteCropButton assetId={row.id} name={row.original_name} disabled={busy} onDeleted={()=>{setSelected(keys=>keys.filter(key=>key!==row.id));if(rows.length===1&&page>1)setPage(page-1);setReload(n=>n+1);}}/>:<Button type="link" size="small" danger icon={<DeleteOutlined/>} onClick={()=>remove(row)}>{negativeProjectId?'删除负样本':projectId?'移除':'删除'}</Button>}
     </Space>},
   ];
   let emptyImages: React.ReactNode;
@@ -242,7 +252,7 @@ function AssetsView({projectId}:{projectId?:string}) {
     {project&&projectId&&<ProjectWorkflow project={project} active="images"/>}
     <Card role="region" aria-label={projectId?'项目图片':'共享数据源'}>
     {preview&&preview.scope===previewScope&&rows[preview.index]&&<PagedAssetPreview rows={rows} index={preview.index} page={page} pageSize={pageSize} total={total}
-      projectId={projectId} workJobId={workJobId} imageKind={imageKind} filters={filters} onClose={()=>setPreview(undefined)}/>}
+      projectQuery={projectQuery} filters={filters} onClose={()=>setPreview(undefined)}/>}
     {!projectId&&addedProject&&<Alert type="success" showIcon title={`已添加到 ${addedProject.project_name}`}
       style={{marginBottom:12}}
       action={<Space wrap><Link to={`/projects/${addedProject.id}/images`}>查看项目图片</Link><Link to={`/projects/${addedProject.id}/prepare`}>检测切图 / 标注准备 →</Link></Space>}/>}
@@ -266,15 +276,19 @@ function AssetsView({projectId}:{projectId?:string}) {
         }}/>} 
       </div>
     </div>
-    {projectId&&project&&<Collapse style={{marginBottom:20}} onChange={keys=>setFiltersOpen(keys.includes('filters'))} items={[{key:'filters',label:'筛选与批量管理',children:<Space wrap><Select aria-label="项目图片来源" style={{width:180,maxWidth:'100%'}} value={imageKind} onChange={setImageKind} options={[{value:'all',label:'全部项目图片'},{value:'originals',label:'仅原图'},{value:'crops',label:'仅裁剪图'}]}/>
-      <AnnotationLabelFilter schema={project.label_schema} value={filters.label} onChange={label=>filter({...filters,label})}/>
+    {projectQuery&&project&&<Collapse style={{marginBottom:20}} onChange={keys=>setFiltersOpen(keys.includes('filters'))} items={[{key:'filters',label:<Space>筛选与批量管理{filters.annotation_filter&&!filtersOpen&&<Tag color="blue">仅负样本</Tag>}</Space>,children:<Space wrap><Select aria-label="项目图片来源" style={{width:180,maxWidth:'100%'}} value={imageKind} onChange={setImageKind} options={[{value:'all',label:'全部项目图片'},{value:'originals',label:'仅原图'},{value:'crops',label:'仅裁剪图'}]}/>
+      <AnnotationLabelFilter schema={project.label_schema} value={filters.label} disabled={!!filters.annotation_filter} onChange={label=>filter({...filters,label})}/>
+      {project.task_type==='detection'&&<Checkbox checked={filters.annotation_filter==='negative'} disabled={busy}
+        onChange={e=>filter({...filters,label:undefined,annotation_filter:e.target.checked?'negative':undefined})}>
+        仅负样本
+      </Checkbox>}
       <SceneFilter label="项目图片场景" value={filters.scene} onChange={scene=>filter({...filters,scene})} groups={sceneGroups} scenes={rows.flatMap(row=>row.scene_labels||[])}/>
       <ImageSourceFilters value={filters} projectId={projectId} disabled={busy} onChange={filter}/>
       <Select aria-label="项目图片集" style={{width:180,maxWidth:'100%'}} placeholder="全部图片集" allowClear showSearch optionFilterProp="label" value={filters.collection_id} onChange={collection_id=>filter({...filters,collection_id})} options={projectCollections.map(group=>({value:group.id,label:group.name}))}/>
       <Input.Search aria-label="项目图片文件名" placeholder="按图片文件名搜索" allowClear maxLength={255} style={{width:320,maxWidth:'100%'}} value={nameQuery} disabled={busy}
         onChange={event=>{setNameQuery(event.target.value);if(!event.target.value)filter({...filters,q:undefined});}}
         onSearch={value=>filter({...filters,q:value.trim()||undefined})} enterButton="搜索"/>
-      <DeleteSelectedImages ids={selected.map(String)} disabled={busy||loading} onDeleted={()=>{setSelected([]);setPage(1);setReload(n=>n+1);}}/><DeleteSelectedImages disabled={busy||loading||!total} allLabel={workJobId||filters.q||filters.collection_id||filters.label||filters.scene||filters.platform_name||filters.device_name?'删除筛选结果图片':imageKind==='crops'?'删除全部裁剪图':imageKind==='originals'?'删除全部原图':'删除全部项目图片'} rangeLabel={`${project.project_name} · ${workJobId?'处理结果 · ':''}${{all:'全部项目图片',originals:'全部原图关联',crops:'全部裁剪图'}[imageKind]}${filters.collection_id?` · 图片集“${projectCollections.find(group=>group.id===filters.collection_id)?.name||filters.collection_id}”`:''}${filters.q?` · 文件名包含“${filters.q}”`:''}${filters.label?` · 标签“${filters.label}”`:''}${filters.scene?` · 场景“${filters.scene}”`:''}${filters.platform_name?` · 平台“${filters.platform_name==='@upload'?'本地上传':filters.platform_name}”`:''}${filters.device_name?` · 设备“${filters.device_name}”`:''}`} loadAll={()=>getAllAssetIds({project_id:projectId,work_job_id:workJobId,image_kind:imageKind,q:filters.q,collection_id:filters.collection_id,label:filters.label,scene:filters.scene,platform_name:filters.platform_name,device_name:filters.device_name})} onDeleted={()=>{setSelected([]);setPage(1);setReload(n=>n+1);}}/></Space>}]}/>}
+      <DeleteSelectedImages negativeProjectId={negativeProjectId} ids={selected.map(String)} disabled={busy||loading} onDeleted={()=>{setSelected([]);setPage(1);setReload(n=>n+1);}}/><DeleteSelectedImages negativeProjectId={negativeProjectId} disabled={busy||loading||!total} allLabel={workJobId||filters.q||filters.collection_id||filters.label||filters.scene||filters.platform_name||filters.device_name?'删除筛选结果图片':imageKind==='crops'?'删除全部裁剪图':imageKind==='originals'?'删除全部原图':'删除全部项目图片'} rangeLabel={`${project.project_name} · ${workJobId?'处理结果 · ':''}${{all:'全部项目图片',originals:'全部原图关联',crops:'全部裁剪图'}[imageKind]}${filters.annotation_filter?' · 仅负样本':''}${filters.collection_id?` · 图片集“${projectCollections.find(group=>group.id===filters.collection_id)?.name||filters.collection_id}”`:''}${filters.q?` · 文件名包含“${filters.q}”`:''}${filters.label?` · 标签“${filters.label}”`:''}${filters.scene?` · 场景“${filters.scene}”`:''}${filters.platform_name?` · 平台“${filters.platform_name==='@upload'?'本地上传':filters.platform_name}”`:''}${filters.device_name?` · 设备“${filters.device_name}”`:''}`} loadAll={()=>getAllAssetIds(projectQuery)} onDeleted={()=>{setSelected([]);setPage(1);setReload(n=>n+1);}}/></Space>}]}/>}
     {!projectId&&<>
       <ImageFiltersBar value={filters} collections={collections} groups={sceneGroups} scenes={rows.flatMap(row=>row.scene_labels||[])}
         disabled={busy} onChange={filter}/>
