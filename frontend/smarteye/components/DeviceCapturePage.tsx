@@ -12,6 +12,15 @@ import ImagePreview from './ImagePreview';
 import {openProjectAutomation,withCreatedProjects} from '../projectActions';
 import {allProjects,deviceKey,managementApi,sceneStatuses,taskKinds,taskStatuses,type CaptureSchedule,type Device,type ManagedPlatform,type ManagementTask} from '../managementApi';
 
+const isRefresh=(task:ManagementTask)=>task.kind==='device-scenes'&&!!task.request?.capture;
+const running=(task:ManagementTask)=>['pending','running','processing'].includes(task.status);
+function refreshCount(task:ManagementTask){
+  const total=task.request?.device_count||0;
+  const done=(task.processed_count||0)+(task.skipped_count||0);
+  return {text:`已处理 ${done} / ${total} 台，失败 ${task.failed_count||0} 台，跳过 ${task.skipped_count||0} 台`,
+    percent:total?Math.floor(done*100/total):0};
+}
+
 export default function DeviceCapturePage(){
   const params=new URLSearchParams(location.search);
   const initialProject=params.get('project_id')||undefined;
@@ -21,6 +30,8 @@ export default function DeviceCapturePage(){
   const [filters,setFilters]=useState({platform_id:'',q:'',scene:[] as string[],camera_position:[] as string[],scene_match:'any',scene_status:'',has_image:'',page:1,page_size:20});
   const [scenes,setScenes]=useState<string[]>([]),[classificationEnabled,setClassificationEnabled]=useState(false);
   const [sceneGroups,setSceneGroups]=useState<SceneGroup[]>([]);
+  const [lastCapture,setLastCapture]=useState('');
+  const [submitting,setSubmitting]=useState('');
   const [progressOpen,setProgressOpen]=useState(false);
   const cameraScenes=sceneGroups.find(group=>group.name==='摄像机位')?.scenes||[];
   const businessGroups=sceneGroups.filter(group=>group.name!=='摄像机位');
@@ -73,15 +84,22 @@ export default function DeviceCapturePage(){
     void refresh();const timer=setInterval(()=>{void refresh();},4000);
     return()=>{active=false;clearInterval(timer);};
   },[filters]);
-  const execute=async(path:string,method='POST',body?:unknown)=>{
+  const execute=async(path:string,method='POST',body?:unknown,captureLabel?:string)=>{
+    setSubmitting(captureLabel||'');
     setBusy(true);setError('');
-    try{await managementApi(path,method,body);await Promise.all([loadTasks(),loadDevices(),loadPlatforms()]);appMessage.success('操作已提交');return true;}catch(error){report(error);return false;}finally{setBusy(false);}
+    try{
+      const result=await managementApi<{task_id:string}>(path,method,body);
+      if(captureLabel)setLastCapture(result.task_id);
+      await Promise.all([loadTasks(),loadDevices(),loadPlatforms()]);
+      if(!captureLabel)appMessage.success('操作已提交');
+      return true;
+    }catch(error){report(error);return false;}finally{setBusy(false);setSubmitting('');}
   };
   const references=selected.map(({plat_id,device_id})=>({plat_id,device_id}));
   const captureButtons=(row?:Device)=>{
     const devices=row?[{plat_id:row.plat_id,device_id:row.device_id}]:references;
     const disabled=busy||selectingAll||!devices.length;
-    const submit=(capture:'only'|'classify')=>execute('/devices/classify','POST',{devices,capture});
+    const submit=(capture:'only'|'classify')=>execute('/devices/classify','POST',{devices,capture},capture==='only'?'立即抓图':'重新抓图并分类');
     const size=row?'small':'middle';
     return <>
       <Button size={size} disabled={disabled} onClick={()=>submit('only')}>立即抓图</Button>
@@ -139,6 +157,18 @@ export default function DeviceCapturePage(){
   const emptyPlatformScope=onlineOnly&&!onlinePlatforms.length;
   const activeSync=tasks.filter(task=>task.kind==='device-sync'&&['pending','running','processing'].includes(task.status));
   const activeClassification=tasks.filter(task=>task.kind==='device-scenes'&&['pending','running','processing'].includes(task.status));
+  const captureProgress=tasks.filter(task=>isRefresh(task)&&(running(task)||task.task_id===lastCapture)).map(task=>{
+    const {text,percent}=refreshCount(task);
+    const failed=task.status==='failed';
+    const reason=task.platform_results?.find(p=>p.device_results?.length)?.device_results?.[0]?.error;
+    return <Alert key={task.task_id} style={{marginBottom:10}} showIcon
+      type={failed?'error':task.status==='completed'?'success':'info'}
+      closable={!running(task)} onClose={()=>setLastCapture('')}
+      title={`${task.name} · ${taskStatuses[task.status]||task.status} · ${text}`}
+      description={<><Progress aria-label="抓图进度" percent={percent} size="small"
+        status={failed?'exception':running(task)?'active':'normal'}/>
+        {failed&&(reason||task.message)}</>}/>;
+  });
   const activeCaptureBatches=tasks.filter(task=>task.check_task_id&&['pending','running','processing'].includes(task.status));
   const progressPlatforms=visiblePlatforms.filter(platform=>!filters.platform_id||platform.plat_id===filters.platform_id);
   const classificationStatsReady=progressPlatforms.length>0&&progressPlatforms.every(platform=>(['device_count','classified_count','scene_unmatched_count','scene_failed_count','scene_pending_count'] as const).every(key=>typeof platform[key]==='number'));
@@ -146,6 +176,7 @@ export default function DeviceCapturePage(){
   const classified=classificationTotals.success+classificationTotals.unmatched+classificationTotals.failed;
   const classificationPercent=classificationTotals.total?Math.floor(classified*100/classificationTotals.total):0;
   const taskSummary=(task:ManagementTask)=>{
+    if(isRefresh(task))return refreshCount(task).text;
     if(task.check_task_id&&task.message)return task.message;
     if(task.kind==='device-scenes')return task.processed_count===undefined?'等待分类结果':`已处理 ${task.processed_count} 台：${task.unmatched_count===undefined?'旧记录未区分是否匹配场景':`成功 ${task.processed_count-(task.failed_count||0)-task.unmatched_count} 台，未匹配 ${task.unmatched_count} 台`}，失败 ${task.failed_count||0} 台；跳过 ${task.skipped_count||0} 台`;
     const results=task.kind==='device-sync'?task.platform_results:task.device_results;
@@ -196,9 +227,12 @@ export default function DeviceCapturePage(){
       {!vectorTest&&!classificationEnabled&&<span>自动场景分类未启用，请先配置分类模型与候选场景。</span>}
     </Space>
     {!vectorTest&&<p className="smarteye-destination-note">同步与整平台分类范围：{platformScope}。设备筛选仅影响列表。</p>}
+    {submitting&&<Alert type="info" showIcon title={submitting+' · 正在提交…'}/>}
+    {captureProgress}
     <Drawer title="同步与分类进度" open={progressOpen} size={560} onClose={()=>setProgressOpen(false)}>
     <section aria-label="同步与分类进度" style={{minWidth:0,overflowWrap:'anywhere'}}>
 
+      {captureProgress}
       {!activeSync.length&&<p>当前没有进行中的设备同步任务</p>}
       {activeSync.map(task=><div key={task.task_id} style={{marginBottom:16}}>
         <strong>设备同步 · 平台处理进度</strong>
@@ -215,10 +249,10 @@ export default function DeviceCapturePage(){
       <strong>场景分类 · 当前平台范围</strong>
       {classificationStatsReady?<>
         <div>{classificationTotals.total?`已处理分类 ${classified} / ${classificationTotals.total} 台（含未匹配和失败）`:'当前范围暂无已同步设备'}</div>
-        <Progress aria-label="场景分类总进度" percent={classificationPercent} status={activeClassification.length?'active':'normal'}/>
+        <Progress aria-label="场景分类总进度" percent={classificationPercent} status={activeClassification.some(task=>task.request?.capture!=='only')?'active':'normal'}/>
         <Space wrap size={4}><Tag color="success">分类成功 {classificationTotals.success}</Tag><Tag>未匹配 {classificationTotals.unmatched}</Tag><Tag color={classificationTotals.failed?'error':undefined}>失败 {classificationTotals.failed}</Tag><Tag>排队 / 分类中 {classificationTotals.pending}</Tag><Tag>未分类 {Math.max(0,classificationTotals.total-classified-classificationTotals.pending)}</Tag></Space>
       </>:<div>等待平台分类统计</div>}
-      {activeClassification.map(task=><div key={task.task_id}><small>当前任务已处理 {task.processed_count||0} 台，跳过 {task.skipped_count||0} 台</small></div>)}
+      {activeClassification.filter(task=>!isRefresh(task)).map(task=><div key={task.task_id}><small>当前任务已处理 {task.processed_count||0} 台，跳过 {task.skipped_count||0} 台</small></div>)}
       <div><small>分类总进度按当前平台范围内已同步设备统计，不受设备搜索和场景筛选影响；同步新增设备时，总数会随之更新。</small></div>
     </section>
     </Drawer>
@@ -274,10 +308,10 @@ export default function DeviceCapturePage(){
         ]}/>:<p>此记录没有逐平台或设备明细，处理数量见摘要。</p>}
       </div>}} columns={[
       {title:'开始时间',width:180,render:(_,row)=>row.created_at?new Date(row.created_at).toLocaleString('zh-CN'):'旧记录未记录时间'},
-      {title:'执行内容',render:(_,row)=><div>{taskKinds[row.kind]}{row.name&&<small style={{display:'block'}}>{row.name}</small>}</div>},
+      {title:'执行内容',render:(_,row)=>isRefresh(row)?row.name:<div>{taskKinds[row.kind]}{row.name&&<small style={{display:'block'}}>{row.name}</small>}</div>},
       {title:'状态',render:(_,row)=><Tag color={row.status==='failed'?'error':row.status==='completed'?'success':['running','processing'].includes(row.status)?'processing':'default'}>{taskStatuses[row.status]||row.status}</Tag>},
       {title:'作用范围',render:(_,row)=>row.check_task_id?'跨项目':row.kind==='device-capture'?projectName(row.project_id):'共享设备（跨项目）'},
-      {title:'处理摘要',width:360,render:(_,row)=><div style={{whiteSpace:'normal'}}>{taskSummary(row)}{row.progress!==undefined&&['device-sync','device-scenes'].includes(row.kind)&&<Progress aria-label="执行记录进度" percent={row.progress} size="small" status={row.status==='failed'?'exception':['pending','running','processing'].includes(row.status)?'active':'normal'}/>} {['pending','running','processing'].includes(row.status)&&<small style={{display:'block'}}>{row.kind==='device-scenes'?'分类进行中':`进度 ${row.progress||0}%`}</small>}</div>},
+      {title:'处理摘要',width:360,render:(_,row)=><div style={{whiteSpace:'normal'}}>{taskSummary(row)}{row.progress!==undefined&&['device-sync','device-scenes'].includes(row.kind)&&<Progress aria-label="执行记录进度" percent={isRefresh(row)?refreshCount(row).percent:row.progress} size="small" status={row.status==='failed'?'exception':['pending','running','processing'].includes(row.status)?'active':'normal'}/>} {['pending','running','processing'].includes(row.status)&&<small style={{display:'block'}}>{isRefresh(row)?'抓图任务进行中':row.kind==='device-scenes'?'分类进行中':`进度 ${row.progress||0}%`}</small>}</div>},
       {title:'操作',render:(_,row)=>['pending','running','processing'].includes(row.status)?<Button disabled={busy} size="small" onClick={event=>{event.stopPropagation();void execute(`/tasks/${encodeURIComponent(row.task_id)}/cancel`);}}>停止执行</Button>:'—'},
     ]}/>
     {previewUrl&&<ImagePreview url={previewUrl} onClose={()=>setPreviewUrl(null)}/>}

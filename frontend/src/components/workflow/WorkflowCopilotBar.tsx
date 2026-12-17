@@ -7,7 +7,6 @@ import { getWorkflowModel, isModelOffline, type ModelService } from '../../api/m
 import {
   aiChatWorkflow,
   type WorkflowAiChatMessage,
-  type WorkflowAiChatMode,
   type WorkflowAiPlan,
   type WorkflowConfig,
 } from '../../api/projectWork';
@@ -50,7 +49,6 @@ export default function WorkflowCopilotBar({
   );
   const [selectedModelId, setSelectedModelId] = useState<string>();
   const [prompt, setPrompt] = useState('');
-  const [mode, setMode] = useState<WorkflowAiChatMode>('auto');
   const [expanded, setExpanded] = useState(true);
   const [messages, setMessages] = useState<(WorkflowAiChatMessage & { workflow?: WorkflowAiPlan })[]>([]);
   const [busy, setBusy] = useState(false);
@@ -106,7 +104,7 @@ export default function WorkflowCopilotBar({
         messages: [...messages.slice(-18).map(({ role, content }) => ({ role, content: content.slice(0, 4000) })), userMessage],
         model_id: selectedModelId || null,
         current_workflow: currentWorkflow,
-        mode,
+        mode: 'auto',
       }, controller.signal);
       if (controller.signal.aborted) return;
       const workflow = res.action === 'apply_workflow' ? res.workflow : undefined;
@@ -150,19 +148,6 @@ export default function WorkflowCopilotBar({
               未配置可用编排模型，<Link to={projectId ? `/models?project_id=${projectId}` : '/models'}>前往模型管理添加 →</Link>
             </Typography.Text>
           )}
-          <Select
-            size="small"
-            aria-label="AI 编排模式"
-            style={{ width: 230 }}
-            value={mode}
-            disabled={disabled || busy}
-            onChange={setMode}
-            options={[
-              { value: 'auto', label: '智能对话（自动判断聊天或生成）' },
-              { value: 'generate', label: '全新生成整图' },
-              { value: 'refine', label: '在当前图上修改' },
-            ]}
-          />
           {canUndo && onUndo && (
             <Button size="small" icon={<UndoOutlined />} disabled={disabled || busy} onClick={onUndo}>
               撤回 AI 修改
@@ -228,7 +213,7 @@ export default function WorkflowCopilotBar({
                 void send();
               }
             }}
-            placeholder="询问节点参数、讨论数据清洗，或描述要生成和调整的流程（Ctrl + Enter 发送）"
+            placeholder="可以直接提问，也可以描述需求，生成新流程图或修改当前流程图（Ctrl + Enter 发送）"
             autoSize={{ minRows: 2, maxRows: 4 }}
             style={{ borderTopRightRadius: 0, borderBottomRightRadius: 0 }}
           />

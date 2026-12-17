@@ -17,6 +17,7 @@ export interface CaptureSchedule {
   running: boolean; last_task_id?: string; last_run?: number; next_run?: number; last_error?: string;
 }
 export interface ManagementTask {
+  request?:{capture?:'only'|'classify';device_count?:number};
   task_id:string;kind:string;status:string;progress?:number;message?:string;project_id?:string;
   platform_results?:TaskResult[];device_results?:TaskResult[];
   vector_test?:boolean;

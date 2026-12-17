@@ -1,6 +1,7 @@
 async page=>{
  const base='http://127.0.0.1:3000',api=base+'/api/**',reads=[],writes=[];
  const devices=Array.from({length:1101},(_,i)=>({plat_id:i%2?'a':'b',platform_name:i%2?'平台A':'平台B',device_id:String(Math.floor(i/2)),device_name:`摄像头${i}`,scene_labels:[i<205?'工厂':'道路'],scene_status:'completed',scene_source:'auto'}));
+ let currentTask;
  let mode='normal',releasePage2;
  await page.addInitScript(()=>{if(location.protocol.startsWith('http'))localStorage.setItem('token','isolated-device-select-all');});
  await page.route(api,async route=>{
@@ -21,7 +22,12 @@ async page=>{
     if(mode==='delay')await new Promise(resolve=>{releasePage2=resolve;});
    }
    data={items:matched.slice((current-1)*size,current*size),total:matched.length+(mode==='drift'&&size===200&&current===2?1:0)};
-  }else if(path.endsWith('/devices/classify'))data={task_id:'fixture'};
+  }else if(path.endsWith('/devices/classify')){
+   const {devices:selected,capture}=req.postDataJSON();
+   data={task_id:'fixture'+writes.length};
+   currentTask=capture?{...data,kind:'device-scenes',request:{capture,device_count:selected.length},
+    name:capture==='only'?'立即抓图':'重新抓图并分类',status:'running',processed_count:selected.length>1?500:0}:undefined;
+  }else if(path.endsWith('/tasks')&&currentTask)data=[currentTask];
   else if(!path.endsWith('/tasks')&&!path.endsWith('/device-capture/schedules'))throw Error('Unmocked API '+path);
   return route.fulfill({json:{code:0,data}});
  });
@@ -39,9 +45,14 @@ async page=>{
    if(await page.getByRole('button',{name,exact:true}).first().isDisabled())throw Error('Large selection disabled '+name);
   }
   await Promise.all([page.waitForResponse(r=>r.url().endsWith('/devices/classify')), page.getByRole('button',{name:'重新抓图并分类',exact:true}).first().click()]);
+  await page.getByText(/重新抓图并分类 · 运行中 · 已处理 500 \/ 1101/).waitFor();
   if(writes.at(-1)?.body.capture!=='classify'||writes.at(-1).body.devices.length!==1101)throw Error('Batch refresh lost devices');
   await Promise.all([page.waitForResponse(r=>r.url().endsWith('/devices/classify')), page.locator('#device-list').getByRole('button',{name:'立即抓图',exact:true}).first().click()]);
   if(writes.at(-1)?.body.capture!=='only'||writes.at(-1).body.devices.length!==1)throw Error('Single refresh used full selection');
+  await page.getByText(/立即抓图 · 运行中 · 已处理 0 \/ 1/).waitFor();
+  Object.assign(currentTask,{status:'failed',processed_count:1,failed_count:1,platform_results:[{device_results:[{error:'平台暂无成功抓图'}]}]});
+  await page.getByText(/立即抓图 · 失败 · 已处理 1 \/ 1/).waitFor();
+  await page.getByText('平台暂无成功抓图',{exact:true}).waitFor();
   await firstCheckbox().uncheck();await count(1100);
   await page.getByTitle('2',{exact:true}).click();await count(1100);await firstCheckbox().uncheck();await count(1099);
   await page.getByRole('combobox',{name:'设备场景',exact:true}).click();await page.locator('.ant-select-dropdown:visible .ant-select-tree-title').getByText('工厂',{exact:true}).click();await page.keyboard.press('Escape');await count(0);
