@@ -176,8 +176,8 @@ def register_routes(app):
         split_devices = body.get('split_devices', False)
         if type(split_devices) is not bool:
             raise ValueError('是否拆分计划须为布尔值')
-        if not isinstance(devices, list) or not devices or (not split_devices and len(devices) > _DEVICES_PER_SCHEDULE):
-            raise ValueError('请选择1至1000台设备')
+        if not isinstance(devices, list) or not devices:
+            raise ValueError('请选择设备')
         selected = {}
         for device in devices:
             if not isinstance(device, dict) or not isinstance(device.get('plat_id'), str) or not isinstance(device.get('device_id'), str):
@@ -193,7 +193,7 @@ def register_routes(app):
         items = []
         now = time.time()
         with get_runtime().engine.connect() as conn:
-            for index, batch in enumerate(batches, 1):
+            for batch in batches:
                 registered = {(plat_id, device_id): payload for plat_id, device_id, payload in conn.execute(
                     select(device_registry.c.plat_id, device_registry.c.device_id, device_registry.c.payload).where(
                         device_registry.c.tenant_id == owner['tenant_id'],
@@ -206,15 +206,18 @@ def register_routes(app):
                         raise ValueError('名称分组没有真实设备ID，不能创建定时抓图')
                     if str(platform.get('state')) != '1':
                         raise ValueError('平台未启用')
-                suffix = f' ({index}/{len(batches)})' if len(batches) > 1 else ''
-                item = dict(sched_id=str(uuid.uuid4()), tenant_id=owner['tenant_id'], name=name.strip()[:160-len(suffix)] + suffix,
-                            devices=[selected[key] for key in batch], interval_seconds=interval, owner=destination,
-                            project_id=destination.get('project_id'), collection_id=destination.get('collection_id'),
-                            min_long_edge=destination.get('min_long_edge'), enabled=body.get('enabled', False),
-                            running=False, last_task_id=None, last_run=None, created_at=now, next_run=now, last_error='', cursors={}, device_results=[])
-                if destination.get('vector_test'):
-                    item['vector_test'] = True
-                items.append(item)
+        # Existing clients may explicitly request separate plans.
+        plans = batches if split_devices else [keys]
+        for index, batch in enumerate(plans, 1):
+            suffix = f' ({index}/{len(plans)})' if len(plans) > 1 else ''
+            item = dict(sched_id=str(uuid.uuid4()), tenant_id=owner['tenant_id'], name=name.strip()[:160-len(suffix)] + suffix,
+                        devices=[selected[key] for key in batch], interval_seconds=interval, owner=destination,
+                        project_id=destination.get('project_id'), collection_id=destination.get('collection_id'),
+                        min_long_edge=destination.get('min_long_edge'), enabled=body.get('enabled', False),
+                        running=False, last_task_id=None, last_run=None, created_at=now, next_run=now, last_error='', cursors={}, device_results=[])
+            if destination.get('vector_test'):
+                item['vector_test'] = True
+            items.append(item)
         with get_runtime().engine.begin() as conn:
             conn.execute(insert(capture_schedules), [
                 dict(sched_id=item['sched_id'], tenant_id=owner['tenant_id'], payload=item) for item in items])
@@ -355,6 +358,7 @@ def _run_schedule(sched_id):
         cursors = item.get('cursors', {}).copy()
         default_start = item['created_at'] - _interval_seconds(item)
         results = item['device_results']
+        last_flush = 0.0
         devices = iter(item['devices'])
         with ContextExecutor(max_workers=_DEVICES_IN_FLIGHT_PER_SCHEDULE, thread_name_prefix='capture-device') as pool:
             pending = {pool.submit(fetch, device) for device in islice(devices, _DEVICES_IN_FLIGHT_PER_SCHEDULE)}
@@ -375,6 +379,9 @@ def _run_schedule(sched_id):
                         results.append(result)
                         if (device := next(devices, None)) is not None:
                             pending.add(pool.submit(fetch, device))
+                    if pending and time.monotonic() - last_flush < 1:
+                        continue
+                    last_flush = time.monotonic()
                     current = _get(sched_id)
                     if current:
                         current.update(cursors=item.get('cursors', {}), device_results=results)

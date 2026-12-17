@@ -6,6 +6,7 @@ async page=>{
  await page.route(api,async route=>{
   const req=route.request(),url=new URL(req.url()),path=url.pathname,p=url.searchParams;
   if(req.method()!=='GET')writes.push({path,body:req.postDataJSON()});
+  if(path==='/api/auth/me')return route.fulfill({json:{id:1,username:'fixture',role:'admin',tenant_id:1,is_active:true}});
   if(path==='/api/projects')return route.fulfill({json:{items:[],total:0}});
   if(path==='/api/images/collections')return route.fulfill({json:[]});
   let data=[];
@@ -34,13 +35,19 @@ async page=>{
   if(!await page.getByRole('button',{name:'全选筛选结果',exact:true}).count())throw Error('Missing select all filtered devices button');
   await all();await count(1101);
   const selectedReads=reads.filter(q=>q.size===200);if(selectedReads.length!==6||selectedReads.at(-1).page!==6)throw Error('Selection did not cover all pages');
-  if(!await page.getByRole('button',{name:'分类所选设备',exact:true}).isDisabled()||!await page.getByRole('button',{name:'创建定时拉图',exact:true}).isDisabled())throw Error('Selected-task1000 limit silently bypassed');
+  for(const name of ['分类所选设备','创建定时拉图','立即抓图','重新抓图并分类']){
+   if(await page.getByRole('button',{name,exact:true}).first().isDisabled())throw Error('Large selection disabled '+name);
+  }
+  await Promise.all([page.waitForResponse(r=>r.url().endsWith('/devices/classify')), page.getByRole('button',{name:'重新抓图并分类',exact:true}).first().click()]);
+  if(writes.at(-1)?.body.capture!=='classify'||writes.at(-1).body.devices.length!==1101)throw Error('Batch refresh lost devices');
+  await Promise.all([page.waitForResponse(r=>r.url().endsWith('/devices/classify')), page.locator('#device-list').getByRole('button',{name:'立即抓图',exact:true}).first().click()]);
+  if(writes.at(-1)?.body.capture!=='only'||writes.at(-1).body.devices.length!==1)throw Error('Single refresh used full selection');
   await firstCheckbox().uncheck();await count(1100);
   await page.getByTitle('2',{exact:true}).click();await count(1100);await firstCheckbox().uncheck();await count(1099);
   await page.getByRole('combobox',{name:'设备场景',exact:true}).click();await page.locator('.ant-select-dropdown:visible .ant-select-tree-title').getByText('工厂',{exact:true}).click();await page.keyboard.press('Escape');await count(0);
   await all();await count(205);
-  await page.getByRole('button',{name:'分类所选设备',exact:true}).click();
-  const classified=writes.find(x=>x.path.endsWith('/devices/classify'))?.body.devices;
+  await Promise.all([page.waitForResponse(r=>r.url().endsWith('/devices/classify')), page.getByRole('button',{name:'分类所选设备',exact:true}).click()]);
+  const classified=writes.find(x=>x.path.endsWith('/devices/classify')&&!x.body.capture)?.body.devices;
   if(classified?.length!==205||new Set(classified.map(d=>JSON.stringify([d.plat_id,d.device_id]))).size!==205)throw Error('Selected references lost unseen pages or platform identity');
   await search('摄像头20');await count(0);await all();await count(6);
   if(!reads.some(q=>q.size===200&&q.q==='摄像头20'&&q.scene.includes('工厂')))throw Error('Combined filters not sent to selection');
@@ -54,7 +61,7 @@ async page=>{
   mode='normal';await all();await count(6);
   await page.setViewportSize({width:390,height:844});await page.waitForTimeout(300);
   if(await page.locator('html').evaluate(el=>el.scrollWidth>el.clientWidth+1))throw Error('Mobile selection overflow');
-  return {checks:['1101 devices across6 pages','platform and device composite identity','deselect unseen-page records safely','paging preserves selection','filters clear and constrain selection','1000 applies to existing task actions only','no partial application on page failure or changing totals','clear/filter change cancels late selection','390px layout'],scope:'all APIs mocked; no real classification or sync'};
+  return {checks:['1101 devices across6 pages','platform and device composite identity','deselect unseen-page records safely','paging preserves selection','filters clear and constrain selection','single and batch refresh plus large selection','no partial application on page failure or changing totals','clear/filter change cancels late selection','390px layout'],scope:'all APIs mocked; no real classification or sync'};
  }catch(error){await page.screenshot({path:'output/playwright/device-select-all-failure.png',fullPage:true});throw error;}
  finally{if(releasePage2)releasePage2();await page.goto('about:blank');await page.unroute(api);}
 }

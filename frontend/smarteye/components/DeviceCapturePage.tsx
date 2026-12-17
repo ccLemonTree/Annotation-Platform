@@ -78,7 +78,18 @@ export default function DeviceCapturePage(){
     try{await managementApi(path,method,body);await Promise.all([loadTasks(),loadDevices(),loadPlatforms()]);appMessage.success('操作已提交');return true;}catch(error){report(error);return false;}finally{setBusy(false);}
   };
   const references=selected.map(({plat_id,device_id})=>({plat_id,device_id}));
-  const scheduleCount=Math.ceil(references.length/1000);
+  const captureButtons=(row?:Device)=>{
+    const devices=row?[{plat_id:row.plat_id,device_id:row.device_id}]:references;
+    const disabled=busy||selectingAll||!devices.length;
+    const submit=(capture:'only'|'classify')=>execute('/devices/classify','POST',{devices,capture});
+    const size=row?'small':'middle';
+    return <>
+      <Button size={size} disabled={disabled} onClick={()=>submit('only')}>立即抓图</Button>
+      <Button size={size} disabled={disabled||!classificationEnabled||row?.scene_source==='manual'}
+        title={row?.scene_source==='manual'?'已人工修正，可单独抓图':!classificationEnabled?'请先开启场景分类':undefined}
+        onClick={()=>submit('classify')}>重新抓图并分类</Button>
+    </>;
+  };
   const clearSelection=()=>{selectionVersion.current++;setSelectingAll(false);setSelected([]);};
   const selectAllFiltered=async()=>{
     const version=++selectionVersion.current,query=deviceQuery(),matches=new Map<string,Device>();
@@ -109,18 +120,18 @@ export default function DeviceCapturePage(){
     setBusy(true);setCreateError('');
     try{
       const destination=vectorTest?{project_id:initialProject,vector_test:true}:{};
-      const result=await managementApi<CaptureSchedule|CaptureSchedule[]>('/device-capture/schedules','POST',{...values,...destination,devices:references,split_devices:scheduleCount>1});
+      const result=await managementApi<CaptureSchedule|CaptureSchedule[]>('/device-capture/schedules','POST',{...values,...destination,devices:references});
       const items=Array.isArray(result)?result:[result];
       const createdIds=new Set(items.map(item=>item.sched_id));
       setSchedules(previous=>[...items,...previous.filter(schedule=>!createdIds.has(schedule.sched_id))]);
       setOpen(false);
-      appMessage.success(`已创建 ${items.length} 个定时拉图计划`);
+      appMessage.success(`已创建定时拉图计划`);
     }catch(error){setCreateError(error instanceof Error?error.message:String(error));}
     finally{setBusy(false);}
   };
   const updateFilter=(key:keyof typeof filters,value:string)=>{setFilters(previous=>({...previous,[key]:value,page:1}));};
   const projectName=(id?:string)=>id?projects.find(project=>project.id===id)?.project_name||id:'仅入图片库';
-  const representativeUrl=(device:Device)=>`/api/smarteye/devices/${encodeURIComponent(device.plat_id)}/${encodeURIComponent(device.device_id)}/preview`;
+  const representativeUrl=(device:Device)=>`/api/smarteye/devices/${encodeURIComponent(device.plat_id)}/${encodeURIComponent(device.device_id)}/preview${device.representative_checked_at?`?v=${encodeURIComponent(device.representative_checked_at)}`:''}`;
   const onlinePlatforms=platforms.filter(platform=>platform.state==='1'&&platform.connection_status==='online');
   const visiblePlatforms=onlineOnly?onlinePlatforms:platforms;
   const syncPlatformIds=filters.platform_id?[filters.platform_id]:onlineOnly?onlinePlatforms.map(platform=>platform.plat_id):[];
@@ -176,13 +187,12 @@ export default function DeviceCapturePage(){
     <Space wrap style={{marginBottom:16}}>
       <span>已选 {selected.length} 台设备</span><Button loading={selectingAll} disabled={!total||loading||busy} onClick={()=>void selectAllFiltered()}>全选筛选结果</Button><Button disabled={!selected.length&&!selectingAll} onClick={clearSelection}>清空选择</Button>
       {selectingAll&&<span>正在选择 {selectionProgress.loaded} / {selectionProgress.total} 台</span>}
-      {!vectorTest&&<><Button onClick={()=>setSceneSettingsOpen(true)}>场景分类设置</Button>
-      <Button disabled={!selected.length||selected.length>1000||!classificationEnabled||busy||selectingAll} onClick={()=>execute('/devices/classify','POST',{devices:references})}>分类所选设备</Button>
+      {!vectorTest&&<>{captureButtons()}<Button onClick={()=>setSceneSettingsOpen(true)}>场景分类设置</Button>
+      <Button disabled={!selected.length||!classificationEnabled||busy||selectingAll} onClick={()=>execute('/devices/classify','POST',{devices:references})}>分类所选设备</Button>
       <Popconfirm title={`重新分类：${platformScope}？`} description="处理此范围所有分页的设备，包含已成功设备；保留人工修正。" onConfirm={()=>execute('/devices/classify','POST',{platform_ids:syncPlatformIds})}><Button disabled={!classificationEnabled||busy||emptyPlatformScope}>全部设备分类</Button></Popconfirm>
       <Popconfirm title={`重跑失败分类：${platformScope}？`} description="仅重跑此范围所有分页中当前分类失败的设备，保留成功、未匹配及人工结果。" onConfirm={()=>execute('/devices/classify','POST',{platform_ids:syncPlatformIds,only_failed:true})}><Button disabled={!classificationEnabled||busy||emptyPlatformScope}>重跑失败分类</Button></Popconfirm>
       <Button onClick={()=>setProgressOpen(true)}>同步与分类进度{activeSync.length+activeClassification.length?`（${activeSync.length+activeClassification.length} 项进行中）`:''}</Button></>}
       <Button type="primary" disabled={!selected.length||busy||selectingAll} onClick={()=>{form.resetFields();form.setFieldsValue({project_id:projectFilter,interval_seconds:3600,enabled:true});setCreateError('');setOpen(true);}}>创建定时拉图</Button>
-      {scheduleCount>1&&<span>定时拉图将自动拆成 {scheduleCount} 条计划，每条最多 1,000 台。{!vectorTest&&'所选设备分类每次仍最多 1,000 台。'}</span>}
       {!vectorTest&&!classificationEnabled&&<span>自动场景分类未启用，请先配置分类模型与候选场景。</span>}
     </Space>
     {!vectorTest&&<p className="smarteye-destination-note">同步与整平台分类范围：{platformScope}。设备筛选仅影响列表。</p>}
@@ -208,18 +218,19 @@ export default function DeviceCapturePage(){
         <Progress aria-label="场景分类总进度" percent={classificationPercent} status={activeClassification.length?'active':'normal'}/>
         <Space wrap size={4}><Tag color="success">分类成功 {classificationTotals.success}</Tag><Tag>未匹配 {classificationTotals.unmatched}</Tag><Tag color={classificationTotals.failed?'error':undefined}>失败 {classificationTotals.failed}</Tag><Tag>排队 / 分类中 {classificationTotals.pending}</Tag><Tag>未分类 {Math.max(0,classificationTotals.total-classified-classificationTotals.pending)}</Tag></Space>
       </>:<div>等待平台分类统计</div>}
-      {activeClassification.map(task=><div key={task.task_id}><small>当前分类批次已处理 {task.processed_count||0} 台，跳过 {task.skipped_count||0} 台</small></div>)}
+      {activeClassification.map(task=><div key={task.task_id}><small>当前任务已处理 {task.processed_count||0} 台，跳过 {task.skipped_count||0} 台</small></div>)}
       <div><small>分类总进度按当前平台范围内已同步设备统计，不受设备搜索和场景筛选影响；同步新增设备时，总数会随之更新。</small></div>
     </section>
     </Drawer>
     {sceneSettingsOpen&&<DeviceSceneSettings onClose={()=>setSceneSettingsOpen(false)} onSaved={config=>{setScenes(config.scenes);setSceneGroups(configSceneGroups(config));setClassificationEnabled(config.classification_enabled);setSceneSettingsOpen(false);appMessage.success('分类设置已保存；已有设备可点击全部设备分类重新处理');}}/>}
+    {!vectorTest&&<div style={{marginBottom:10}}>立即抓图和重新抓图并分类均取平台最新成功记录，可能与原图相同。仅更新设备代表图，不加入项目。抓图失败保留旧图，人工修正的场景不覆盖。</div>}
     <Table<Device> id="device-list" rowKey={deviceKey} loading={loading} dataSource={rows} scroll={{x:1050}} rowSelection={{selectedRowKeys:selected.map(deviceKey),preserveSelectedRowKeys:true,getCheckboxProps:()=>({disabled:selectingAll}),onChange:keys=>{const records=new Map([...selected,...rows].map(device=>[deviceKey(device),device]));setSelected(keys.map(key=>records.get(String(key))).filter((device):device is Device=>!!device));}}}
       pagination={{current:filters.page,pageSize:filters.page_size,total,showSizeChanger:true,onChange:(page,page_size)=>setFilters({...filters,page,page_size}),showTotal:total=>`共 ${total} 台设备`}} columns={[
         {title:'平台',dataIndex:'platform_name'}, {title:'设备',render:(_,row)=><div>{row.device_name}<div style={{fontSize:12}}>{row.device_id}</div></div>},
         {title:'代表图',render:(_,row)=><Space direction="vertical" size={0}>{row.representative_url?<Button type="text" aria-label={`放大查看${row.device_name}代表图`} title="点击放大代表图" style={{padding:0,height:'auto',cursor:'zoom-in'}} onClick={()=>setPreviewUrl(representativeUrl(row))}><AuthImage src={representativeUrl(row)} alt={`${row.device_name}代表图`} style={{width:96,height:64,objectFit:'contain'}}/></Button>:row.representative_status==='fetching'?'正在获取代表图':'暂无抓图'}{row.representative_error&&<small style={{color:row.representative_status==='failed'?'var(--ant-color-error)':undefined}}>{row.representative_error}</small>}</Space>},
         {title:'场景',render:(_,row)=>row.scene_labels?.length?<Space wrap>{row.scene_labels.map(scene=><Tag key={scene}>{sceneLabel(scene,sceneGroups)}</Tag>)}</Space>:<span>{sceneResultStatus(row.scene_status,row.scene_labels)==='unmatched'?'暂无匹配场景':'—'}</span>},
         {title:'分类状态',render:(_,row)=>{const status=sceneResultStatus(row.scene_status,row.scene_labels);return <Space direction="vertical" size={0}><Tag color={status==='failed'?'error':status==='completed'?'success':status==='unmatched'?'warning':'default'}>{sceneStatuses[status]||status}</Tag>{row.scene_source==='manual'?'人工修正':row.scene_source==='auto'?(row.scene_basis==='image'?'按抓图':'按设备名'):'—'}{status==='unmatched'&&<small>已处理，但未命中候选场景；可重新分类或人工修正。</small>}{row.scene_error&&<span>{row.scene_error}</span>}</Space>;}},
-        ...(!vectorTest?[{title:'操作',render:(_:unknown,row:Device)=><Space wrap><Button size="small" onClick={()=>{setEditingScene(row);setManualScenes(row.scene_labels||[]);}}>修正场景</Button>{row.scene_status==='failed'&&row.scene_source!=='manual'&&<Button size="small" disabled={!classificationEnabled||busy} onClick={()=>execute('/devices/classify','POST',{devices:[{plat_id:row.plat_id,device_id:row.device_id}],only_failed:true})}>重跑分类</Button>}</Space>}]:[]),
+        ...(!vectorTest?[{title:'操作',width:240,render:(_:unknown,row:Device)=><Space wrap>{captureButtons(row)}<Button size="small" onClick={()=>{setEditingScene(row);setManualScenes(row.scene_labels||[]);}}>修正场景</Button>{row.scene_status==='failed'&&row.scene_source!=='manual'&&<Button size="small" disabled={!classificationEnabled||busy} onClick={()=>execute('/devices/classify','POST',{devices:[{plat_id:row.plat_id,device_id:row.device_id}],only_failed:true})}>重跑分类</Button>}</Space>}]:[]),
       ]}/>
     <Space wrap style={{margin:'24px 0 12px'}}><h2>定时拉图任务</h2>{!vectorTest&&<><Select aria-label="按项目筛选拉图任务" placeholder="全部项目" allowClear showSearch optionFilterProp="label" style={{width:240}} value={projectFilter} onChange={setProjectFilter} options={projects.map(project=>({value:project.id,label:project.project_name}))}/>
       <Button onClick={()=>setCreatingProject(true)}>新建项目</Button>
@@ -270,7 +281,7 @@ export default function DeviceCapturePage(){
       {title:'操作',render:(_,row)=>['pending','running','processing'].includes(row.status)?<Button disabled={busy} size="small" onClick={event=>{event.stopPropagation();void execute(`/tasks/${encodeURIComponent(row.task_id)}/cancel`);}}>停止执行</Button>:'—'},
     ]}/>
     {previewUrl&&<ImagePreview url={previewUrl} onClose={()=>setPreviewUrl(null)}/>}
-    <Modal title="创建定时拉图" open={open} okText={scheduleCount>1?`创建 ${scheduleCount} 条计划`:'创建任务'} cancelText="取消" onOk={create} onCancel={()=>{if(!busy)setOpen(false);}} confirmLoading={busy}>
+    <Modal title="创建定时拉图" open={open} okText="创建任务" cancelText="取消" onOk={create} onCancel={()=>{if(!busy)setOpen(false);}} confirmLoading={busy}>
       {createError&&<Alert type="error" showIcon title={createError} />}
       <p>每轮仅拉取已选 {selected.length} 台设备各自最新成功的一张抓图，不补拉历史；相同图片复用已有记录。不会主动触发摄像头拍摄。</p>
       <Form form={form} layout="vertical">

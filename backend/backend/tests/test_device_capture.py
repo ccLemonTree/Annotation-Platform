@@ -74,7 +74,6 @@ def test_schedule_splits_large_selection_atomically(capture_client):
     with runtime.get_runtime().engine.begin() as conn:
         conn.execute(devices.insert(), [dict(device, tenant_id=1, payload={}) for device in selection])
 
-    assert schedule(capture_client, devices=selection).status_code == 400
     invalid_selection = selection[:-1] + [{'plat_id': 'p', 'device_id': 'missing'}]
     assert schedule(capture_client, devices=invalid_selection, split_devices=True).status_code == 400
     assert capture_client.get('/device-capture/schedules').json['data'] == []
@@ -87,6 +86,9 @@ def test_schedule_splits_large_selection_atomically(capture_client):
     assert [item['name'] for item in items] == [f'定时拉图 ({index}/3)' for index in range(1, 4)]
     assert all(item['enabled'] and item['interval_seconds'] == 60 for item in items)
     assert len(capture_client.get('/device-capture/schedules').json['data']) == 3
+    single = schedule(capture_client, devices=selection)
+    assert single.status_code == 201
+    assert single.json['data']['devices'] == selection
 
 
 @pytest.mark.parametrize('state', ['0', 'deleted', None])

@@ -448,7 +448,7 @@ def register_routes(app):
         items=[]
         for row in rows:
             payload=row['payload']
-            item={key:payload.get(key) for key in ('device_name','platform_name','scene_error','scene_source','scene_basis','representative_url','representative_status','representative_error','updated_at')}
+            item={key:payload.get(key) for key in ('device_name','platform_name','scene_error','scene_source','scene_basis','representative_url','representative_status','representative_error','representative_checked_at','updated_at')}
             item['has_image']=bool(payload.get('representative_blob'))
             items.append({**item,'plat_id':row['plat_id'],'device_id':row['device_id'],
                 'scene_labels':payload.get('scene_labels',[]),'scene_status':scene_result_status(payload.get('scene_status','unclassified'),payload.get('scene_labels'))})

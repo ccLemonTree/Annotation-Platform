@@ -9,10 +9,10 @@ from integrations.smarteye.management import _cancelled, _PlatformLoginError, _S
 from integrations.smarteye.runtime import execution, get_runtime, response_bytes
 
 
-def ensure_representative(platform, token, device):
+def ensure_representative(platform, token, device, *, refresh=False):
     runtime = get_runtime()
     old_key = device.get('representative_blob')
-    if old_key:
+    if old_key and not refresh:
         path = (runtime.root / old_key).resolve()
         if path.is_relative_to(runtime.root.resolve()) and path.is_file():
             return {'representative_status': 'ready', 'representative_error': None}, True
@@ -55,6 +55,8 @@ def ensure_representative(platform, token, device):
         identity = hashlib.sha256(json.dumps([device['tenant_id'], device['plat_id'], device['device_id']]).encode()).hexdigest()
         key = runtime.save_image(task_id, runtime.root / 'smarteye' / 'device-previews' / (identity + '.jpg'),
             content, attempt, associate=False, device_info=device)
+        if not key:
+            raise ValueError('未保存代表图')
         return {**changes, 'representative_blob': key, 'representative_status': 'ready',
                 'representative_error': None, 'representative_url': '/api/smarteye/devices/' +
                 quote(device['plat_id'], safe='') + '/' + quote(device['device_id'], safe='') + '/preview'}, False

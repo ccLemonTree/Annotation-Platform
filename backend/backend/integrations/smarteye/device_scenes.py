@@ -8,7 +8,7 @@ from urllib.parse import quote
 
 import httpx
 from flask import jsonify, request, send_file
-from sqlalchemy import or_, select, update
+from sqlalchemy import or_, select, tuple_, update
 
 from integrations.smarteye.management import get_device, get_platform, update_device, list_platforms_internal
 from integrations.smarteye.management_schema import devices
@@ -96,7 +96,35 @@ async def infer_device_labels(device_name, config, client):
     return list(dict.fromkeys(labels))
 
 
-def run_classification(task_id, selected=None, platform_ids=None, force=False, only_failed=False):
+def _refresh_preview(device, tokens):
+    from integrations.smarteye.device_representatives import ensure_representative
+    from integrations.smarteye.management import _PlatformLoginError, _sync_login
+    plat_id = device['plat_id']
+    platform = get_platform(plat_id)
+    if not platform or platform.get('state') != '1':
+        return None, '平台不存在或未启用'
+    if device.get('identity_kind') == 'name':
+        return None, '名称分组没有真实设备ID'
+    try:
+        if plat_id not in tokens:
+            try:
+                tokens[plat_id] = _sync_login(platform)
+            except _PlatformLoginError as exc:
+                tokens[plat_id] = str(exc)
+        if isinstance(tokens[plat_id], str):
+            return None, tokens[plat_id]
+        image, _ = ensure_representative(platform, tokens[plat_id], device, refresh=True)
+    except _PlatformLoginError as exc:
+        tokens[plat_id] = str(exc)
+        return None, str(exc)
+    except Exception:
+        return None, '重新抓图失败，请检查平台连接'
+    if not image.get('representative_blob'):
+        return None, (image.get('representative_error') or '未取得抓图').split('，将按设备名称分类')[0]
+    return image, None
+
+
+def run_classification(task_id, selected=None, platform_ids=None, force=False, only_failed=False, capture=None):
     owner, attempt = actor.get(), execution.get()[1]
     tenant_id = owner['tenant_id']
     config = config_for(tenant_id)
@@ -104,14 +132,44 @@ def run_classification(task_id, selected=None, platform_ids=None, force=False, o
         config_revision = sync_config(conn, tenant_id)[1]
     failed = done = skipped = unmatched = 0
     results = {}
+    tokens = {}
+    title = {'only': '立即抓图', 'classify': '重新抓图并分类'}.get(capture, '设备场景分类')
     for device in _targets(tenant_id, selected, platform_ids, only_failed):
         job = get_runtime().get(task_id)
         if job['status'] in ('cancelled', 'interrupted') or job['attempt'] != attempt:break
         plat_id, device_id = device['plat_id'], device['device_id']
+        if capture:
+            from integrations.smarteye.management import _cancelled
+            previous = get_device(tenant_id, plat_id, device_id)
+            image, error = _refresh_preview(previous, tokens) if previous else (None, '设备不存在')
         with get_runtime().lock:
             old = get_device(tenant_id, plat_id, device_id)
             result=results.setdefault(plat_id,{'plat_id':plat_id,'platform_name':(old or {}).get('platform_name') or plat_id,
                 'status':'completed','processed_count':0,'success_count':0,'failed_count':0,'unmatched_count':0,'skipped_count':0,'device_results':[]})
+            if capture:
+                if _cancelled():
+                    return
+                if not old or not previous or any(old.get(k) != previous.get(k) for k in ('representative_blob', 'representative_checked_at')):
+                    skipped += 1
+                    result['skipped_count'] += 1
+                    continue
+                if error:
+                    update_device(tenant_id, plat_id, device_id, {'representative_error': error})
+                    failed += 1
+                    result['failed_count'] += 1
+                    result['status'] = 'failed'
+                    if len(result['device_results']) < 100:
+                        result['device_results'].append({**device, 'device_name': old.get('device_name',''), 'status':'failed', 'error':error})
+                else:
+                    old = update_device(tenant_id, plat_id, device_id, image, defer_classification=True)
+                if error or capture == 'only' or old.get('scene_source') == 'manual':
+                    done += 1
+                    result['processed_count'] += 1
+                    if not error:
+                        result['success_count'] += 1
+                    get_runtime().patch(task_id, {'processed_count':done, 'failed_count':failed,
+                        'message':f'{title}：已处理 {done} 台，失败 {failed} 台', 'platform_results':list(results.values())}, attempt)
+                    continue
             fingerprint = device_scene_input(old or {}, config_revision)
             if not old or old.get('scene_source') == 'manual' or (only_failed and old.get('scene_status') != 'failed') or (not force and old.get('scene_input') == fingerprint
                     and old.get('scene_status') in ('completed', 'failed')):
@@ -176,7 +234,7 @@ def run_classification(task_id, selected=None, platform_ids=None, force=False, o
                               'processed_count': done, 'failed_count': failed,'unmatched_count':unmatched, 'skipped_count': skipped,'platform_results':list(results.values())}, attempt)
     get_runtime().patch(task_id, {'status': 'failed' if failed else 'completed', 'progress': 100,
                           'processed_count': done, 'failed_count': failed,'unmatched_count':unmatched, 'skipped_count': skipped,'platform_results':list(results.values()),
-                          'message': f'设备场景分类结束：处理 {done} 台，未匹配 {unmatched} 台，失败 {failed} 台，跳过 {skipped} 台'}, attempt)
+                          'message': f'{title}结束：处理 {done} 台，未匹配 {unmatched} 台，失败 {failed} 台，跳过 {skipped} 台'}, attempt)
 
 
 def recover():
@@ -316,29 +374,47 @@ def register_routes(app):
             return jsonify(code=400, message='请求须为JSON对象'), 400
         selected, platform_ids = body.get('devices'), body.get('platform_ids')
         only_failed = body.get('only_failed', False)
+        capture = body.get('capture')
+        if 'capture' in body and (capture not in ('only', 'classify') or selected is None or platform_ids is not None or only_failed):
+            return jsonify(code=400, message='重新抓图须明确选择设备，且不能指定平台范围或仅重跑失败'), 400
         if not isinstance(only_failed, bool):
             return jsonify(code=400, message='仅重跑失败参数须为布尔值'), 400
         if platform_ids is not None and (not isinstance(platform_ids, list) or any(not isinstance(value, str) for value in platform_ids)):
             return jsonify(code=400, message='平台ID列表无效'), 400
         if selected is not None:
-            if not isinstance(selected, list) or not 1 <= len(selected) <= 1000:
-                return jsonify(code=400, message='请选择1至1000台设备'), 400
+            if not isinstance(selected, list) or not selected:
+                return jsonify(code=400, message='请选择设备'), 400
+            unique = {}
             for device in selected:
-                if not isinstance(device, dict) or not isinstance(device.get('plat_id'), str) or not isinstance(device.get('device_id'), str):
+                if not isinstance(device, dict) or not all(isinstance(device.get(k), str) and device[k].strip() for k in ('plat_id','device_id')):
                     return jsonify(code=400, message='设备参数无效'), 400
-                if get_device(owner['tenant_id'], device['plat_id'], device['device_id']) is None:
-                    return jsonify(code=404, message='设备不存在'), 404
-                platform = get_platform(device['plat_id'])
+                key = (device['plat_id'], device['device_id'])
+                unique[key] = {'plat_id':key[0], 'device_id':key[1]}
+            keys = list(unique)
+            with get_runtime().engine.connect() as conn:
+                for start in range(0, len(keys), 500):
+                    batch = keys[start:start+500]
+                    found = conn.execute(select(devices.c.device_id).where(
+                        devices.c.tenant_id == owner['tenant_id'],
+                        tuple_(devices.c.plat_id, devices.c.device_id).in_(batch))).all()
+                    if len(found) != len(batch):
+                        return jsonify(code=404, message='设备不存在'), 404
+            for plat_id in {key[0] for key in keys}:
+                platform = get_platform(plat_id)
                 if not platform or platform.get('state') != '1':
                     return jsonify(code=400, message='设备所属平台不存在或未启用'), 400
-        if not config_for(owner['tenant_id']).classification_enabled:
+            selected = list(unique.values())
+            # Keep polling and cancellation independent of selection size.
+            body = {'device_count': len(selected), 'capture': capture, 'only_failed': only_failed}
+        if capture != 'only' and not config_for(owner['tenant_id']).classification_enabled:
             return jsonify(code=400, message='场景分类已关闭，请先在图片入库默认模板开启'), 400
         if not _slots.acquire(blocking=False):
             return jsonify(code=409, message='已有两个设备分类任务，请等待或取消后重试'), 409
         task_id = 'device_scenes_' + uuid.uuid4().hex
         try:
-            get_runtime().create(task_id, 'device-scenes', {'status': 'pending', 'request': body}, owner)
-            future = _executor.submit(tracked_run, run_classification, task_id, selected, platform_ids, True, only_failed)
+            get_runtime().create(task_id, 'device-scenes', {'status': 'pending', 'request': body,
+                'name': {'only':'立即抓图', 'classify':'重新抓图并分类'}.get(capture, '设备场景分类')}, owner)
+            future = _executor.submit(tracked_run, run_classification, task_id, selected, platform_ids, True, only_failed, capture)
             future.add_done_callback(lambda result: _slots.release())
         except Exception:
             _slots.release()

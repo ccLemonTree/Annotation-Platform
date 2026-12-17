@@ -489,3 +489,72 @@ async def test_main_image_retry_queues_shared_device_and_visual_worker_excludes_
     row=(await test_db.execute(select(LibraryImage.scene_status,LibraryImage.scene_metadata))).one()
     assert row.scene_status==('completed' if manual else 'unclassified')
     assert row.scene_metadata['basis']=='device_name'
+
+
+@pytest.mark.parametrize('mode', ['only', 'classify'])
+def test_refresh_preview_uses_latest_and_keeps_missing_and_manual(scenes, monkeypatch, mode):
+    from integrations.smarteye import management, device_representatives as previews
+    module, client, _, calls = scenes
+    root = runtime.get_runtime().root
+    (root/'old.jpg').write_bytes(b'old')
+    refs = [{'plat_id':'a', 'device_id':i} for i in ('one','missing','manual')]
+    for ref in refs:
+        update_device(1, 'a', ref['device_id'], {'device_name':'工厂','representative_blob':'old.jpg',
+            'scene_source':'manual' if ref['device_id']=='manual' else 'auto',
+            'scene_status':'completed','scene_labels':['河边']})
+    monkeypatch.setattr(module,'get_platform',lambda p: {'state':'1','base_url':'https://example.invalid'})
+    monkeypatch.setattr(management,'_sync_login',lambda p: {})
+    queries = []
+    def query(platform, token, path, payload):
+        queries.append(payload['model']['deviceId'])
+        return {'code':0,'data':{'records':[] if queries[-1]=='missing' else [{'backPath':'/new'}]}}
+    monkeypatch.setattr(previews,'sync_query',query)
+    content = BytesIO()
+    Image.new('RGB',(32,24),'green').save(content,format='JPEG')
+    from contextlib import nullcontext
+    monkeypatch.setattr(previews.requests.Session,'get',lambda *a,**kw:nullcontext(
+        httpx.Response(200,request=httpx.Request('GET','https://example.invalid'))))
+    monkeypatch.setattr(previews,'response_bytes',lambda response:content.getvalue())
+    async def infer(data,*args):
+        calls.append(data)
+        return ['工厂']
+    monkeypatch.setattr('services.image_scenes.infer_scene_labels',infer)
+    def submit(fn,*args):
+        fn(*args)
+        future=Future()
+        future.set_result(None)
+        return future
+    monkeypatch.setattr(module._executor,'submit',submit)
+    response=client.post('/devices/classify',json={'devices':refs+refs,'capture':mode})
+    assert response.status_code==200
+    task=runtime.get_runtime().get(response.json['data']['task_id'])
+    assert queries==['one','missing','manual']
+    assert task['processed_count']==3 and task['failed_count']==1
+    assert calls==([content.getvalue()] if mode=='classify' else [])
+    one=get_device(1,'a','one')
+    assert (root/one['representative_blob']).read_bytes()==content.getvalue()
+    if mode=='classify':
+        assert one['scene_labels']==['工厂'] and one['scene_basis']=='image'
+    assert get_device(1,'a','manual')['scene_labels']==['河边']
+    missing=get_device(1,'a','missing')
+    assert missing['representative_blob']=='old.jpg' and missing['scene_labels']==['河边']
+
+
+def test_large_selected_capture_and_classify(scenes, monkeypatch):
+    module, client, _, _=scenes
+    refs=[{'plat_id':'a','device_id':str(i)} for i in range(1101)]
+    with runtime.get_runtime().engine.begin() as conn:
+        conn.execute(insert(devices),[dict(ref, tenant_id=1,payload={}) for ref in refs])
+    submitted=[]
+    def submit(fn,worker,task_id,selected,*args):
+        submitted.append(selected)
+        future=Future()
+        future.set_result(None)
+        return future
+    monkeypatch.setattr(module._executor,'submit',submit)
+    for extra in ({},{'capture':'classify'},{'capture':'only'}):
+        assert client.post('/devices/classify',json={'devices':refs,**extra}).status_code==200
+        assert submitted[-1]==refs
+    for body in ({'capture':'classify'},{'devices':refs,'capture':'bad'},{'capture':'only','devices':[]}):
+        assert client.post('/devices/classify',json=body).status_code==400
+    assert len(submitted)==3

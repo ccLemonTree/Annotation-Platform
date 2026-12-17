@@ -9,7 +9,7 @@ export interface ManagedPlatform {
 export interface Device {
   plat_id: string; device_id: string; device_name: string; platform_name: string;
   scene_labels: string[]; scene_status: string; scene_error?: string; scene_source?: string;scene_basis?:'image'|'device_name';has_image?:boolean;
-  representative_url?: string; representative_status?:string;representative_error?:string;updated_at?: string;
+  representative_url?: string; representative_checked_at?:string; representative_status?:string;representative_error?:string;updated_at?: string;
 }
 export interface CaptureSchedule {
   sched_id: string; name: string; devices: {plat_id:string;device_id:string}[];
