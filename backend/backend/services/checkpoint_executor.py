@@ -13,8 +13,12 @@ from uuid import UUID
 import zipfile
 
 
+def _run(args,timeout):
+    return subprocess.run(args,stdout=subprocess.PIPE,stderr=subprocess.PIPE,universal_newlines=True,timeout=timeout)
+
+
 def docker(args,timeout=30,check=True):
-    result=subprocess.run(['docker',*args],capture_output=True,text=True,timeout=timeout)
+    result=_run(['docker',*args],timeout)
     if check and result.returncode:raise ValueError((result.stderr or result.stdout)[-1500:])
     return result
 
@@ -133,8 +137,9 @@ def execute(payload):
             for temporary in (root/'input',root/'weights'):
                 if temporary.is_symlink():raise ValueError('验证临时目录包含符号链接，拒绝清理')
                 if temporary.exists():shutil.rmtree(temporary)
-            (root/'input.zip').unlink(missing_ok=True)
-            (root/'checkpoint.part').unlink(missing_ok=True)
+            for temporary in (root/'input.zip',root/'checkpoint.part'):
+                try:temporary.unlink()
+                except FileNotFoundError:pass
         return dict(stopped=True)
     if action=='start':
         import fcntl
@@ -163,8 +168,8 @@ def execute(payload):
                 destination=root/'input';destination.mkdir(exist_ok=False)
                 archive.extractall(destination)
             if config['device']!='cpu':
-                query=subprocess.run(['nvidia-smi','--query-compute-apps=gpu_uuid','--format=csv,noheader'],capture_output=True,text=True,timeout=10)
-                physical=subprocess.run(['nvidia-smi','--query-gpu=uuid,mig.mode.current','--format=csv,noheader'],capture_output=True,text=True,timeout=10)
+                query=_run(['nvidia-smi','--query-compute-apps=gpu_uuid','--format=csv,noheader'],timeout=10)
+                physical=_run(['nvidia-smi','--query-gpu=uuid,mig.mode.current','--format=csv,noheader'],timeout=10)
                 if query.returncode or physical.returncode or config['device'] in query.stdout:raise ValueError('GPU占用或状态未知，禁止抢占')
                 rows=[line.split(',') for line in physical.stdout.splitlines()]
                 if not any(row[0].strip()==config['device'] and row[1].strip() in ('Disabled','N/A','[N/A]','Not Supported','[Not Supported]') for row in rows):raise ValueError('GPU不存在或MIG状态不支持')

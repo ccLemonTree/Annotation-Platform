@@ -450,3 +450,16 @@ def test_executor_stop_cleans_only_owned_temporary_inputs(tmp_path,monkeypatch):
     assert executor.execute(payload)==dict(stopped=True)
     assert not (root/'input').exists() and not (root/'input.zip').exists()
     assert (root/'results'/'sample.json').read_text()=='{}' and (root/'owner.json').exists() and (root/'.canceled').exists()
+
+def test_preview_probe_legacy_python(tmp_path,monkeypatch):
+    from services import checkpoint_executor as executor
+    from types import SimpleNamespace
+    weight=tmp_path/'best.pt'
+    weight.write_bytes(b'checkpoint')
+    def legacy_run(args,*,stdout,stderr,universal_newlines,timeout):
+        assert args==['docker','image','inspect','test-image']
+        assert stdout==stderr==executor.subprocess.PIPE and universal_newlines and timeout==30
+        return SimpleNamespace(returncode=0,stdout='[{"Id":"sha256:test"}]',stderr='')
+    monkeypatch.setattr(executor.subprocess,'run',legacy_run)
+    result=executor.execute(dict(action='probe',config=dict(weight_path=str(weight.resolve()),image='test-image',kind='yolo',device='cpu')))
+    assert result['image_digest']=='sha256:test'
