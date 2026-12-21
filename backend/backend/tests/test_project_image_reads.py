@@ -136,3 +136,30 @@ async def test_project_platform_options_scan_assets_once(client, auth_headers, t
     assert result.status_code == 200, result.text
     assert result.json() == ['direct-fallback', 'legacy', 'primary', '@upload']
     assert sum(asset_reads) == 1
+
+
+@pytest.mark.asyncio
+async def test_display_counts_merge_concurrent_reads_and_expire(monkeypatch):
+    import asyncio
+    from types import SimpleNamespace
+    from services import project_read_counts as reads
+
+    project = SimpleNamespace(id=uuid4(), tenant_id=1, updated_at=None, total_assets=2,
+                              annotated_count=1, reviewed_count=0, task_type='detection', label_schema={})
+    clock = 100
+    monkeypatch.setattr(reads, 'monotonic', lambda: clock)
+    calls = []
+    async def execute(stmt):
+        calls.append(stmt)
+        await asyncio.sleep(0)
+        return SimpleNamespace(one=lambda: (len(calls),))
+    db = SimpleNamespace(get_bind=lambda: 'test', execute=execute)
+    def query(role='admin'):
+        return reads.project_counts(db,project,('stats',role,None,'all'),'count')
+    assert await asyncio.gather(*(query() for _ in range(10))) == [(1,)] * 10
+    assert await query('annotator') == (2,)
+    assert await query() == (1,)
+    project.reviewed_count += 1
+    assert await query() == (3,)
+    clock += 6
+    assert await query() == (4,)

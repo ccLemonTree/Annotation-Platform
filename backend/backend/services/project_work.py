@@ -1,5 +1,6 @@
 """Bounded, durable project inference; immutable inputs and fenced results."""
 import asyncio
+from weakref import WeakValueDictionary
 import hashlib
 import json
 import logging
@@ -39,6 +40,7 @@ from services.preannotation_examples import manual_example,validate_example,read
 from config.settings import settings
 
 _worker=None
+_crop_writers = WeakValueDictionary()
 _review_until = 0.0
 
 
@@ -882,6 +884,14 @@ async def _save_auto_boxes_if_editable(db, project, asset, boxes, work):
 
 
 async def finish(sessions,work,result,error):
+    # Queue same-project crop writes before checkout. Keep DB locks for imports and other writers.
+    if not error and result and (result.get('crops') or result.get('derived')):
+        async with _crop_writers.setdefault(work['project_id'], asyncio.Lock()):
+            return await _finish(sessions,work,result,error)
+    return await _finish(sessions,work,result,error)
+
+
+async def _finish(sessions,work,result,error):
     async with sessions() as db:
         try:
             if work['options'].get('workflow_id'):
@@ -1555,7 +1565,9 @@ async def recover_running(sessions):
 
 async def run_worker(sessions):
     # NodePort balances TCP connections; fresh requests avoid pinning batches to a replica.
-    limits = httpx.Limits(max_connections=settings.PROJECT_WORK_CONCURRENCY, max_keepalive_connections=0)
+    # Keep connections available for startup, interactive reads and reviews even with legacy high settings.
+    concurrency = min(settings.PROJECT_WORK_CONCURRENCY, 6)
+    limits = httpx.Limits(max_connections=concurrency, max_keepalive_connections=0)
     async with httpx.AsyncClient(follow_redirects=False, limits=limits) as client:
         in_flight = 0
         needs_recovery = False
@@ -1603,7 +1615,7 @@ async def run_worker(sessions):
                 if not busy:
                     await asyncio.sleep(1)
 
-        await asyncio.gather(*(consume() for _ in range(settings.PROJECT_WORK_CONCURRENCY)))
+        await asyncio.gather(*(consume() for _ in range(concurrency)))
 
 
 async def start_worker():

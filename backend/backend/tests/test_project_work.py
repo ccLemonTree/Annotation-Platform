@@ -38,7 +38,7 @@ async def test_worker_bounded_parallelism_and_cancellation(monkeypatch,limit):
     async def process(sessions,client):
         nonlocal active
         active+=1;clients.add(id(client))
-        if active==limit:reached.set()
+        if active==min(limit,6):reached.set()
         try:await blocked.wait()
         finally:active-=1
         return True
@@ -46,7 +46,8 @@ async def test_worker_bounded_parallelism_and_cancellation(monkeypatch,limit):
     task=asyncio.create_task(service.run_worker(None))
     try:
         await asyncio.wait_for(reached.wait(),3)
-        assert active==limit and len(clients)==1
+        await asyncio.sleep(.02)
+        assert active==min(limit,6) and len(clients)==1
     finally:
         task.cancel()
         with pytest.raises(asyncio.CancelledError):await task
@@ -56,7 +57,7 @@ async def test_worker_bounded_parallelism_and_cancellation(monkeypatch,limit):
 @pytest.mark.asyncio
 async def test_high_concurrency_has_enough_http_connections(monkeypatch):
     from services import project_work as service
-    limit=128;reached=asyncio.Event();release=asyncio.Event();handlers=set();active=0
+    limit=6;reached=asyncio.Event();release=asyncio.Event();handlers=set();active=0
     async def respond(reader,writer):
         nonlocal active
         handlers.add(asyncio.current_task())
@@ -580,3 +581,23 @@ def test_filter_hash_distance_matches_original_threshold():
         cached=execute_img_filter(data.getvalue(),config,[candidate])
         assert cached==execute_img_filter(data.getvalue(),config,[f'{candidate:016x}'])
         assert cached['passed']==(changed>4)
+
+
+@pytest.mark.asyncio
+async def test_crop_writers_wait_before_opening_session(monkeypatch):
+    from services import project_work as worker
+    started=[]
+    release=asyncio.Event()
+    async def write(sessions,work,result,error):
+        started.append(work['project_id'])
+        await release.wait()
+    monkeypatch.setattr(worker,'_finish',write)
+    tasks=[asyncio.create_task(worker.finish(None,dict(project_id=i,operation='crop'),{'crops':[{}]},None))
+           for i in (1,1,2)]
+    try:
+        await asyncio.sleep(0)
+        assert started==[1,2]
+    finally:
+        release.set()
+        await asyncio.gather(*tasks)
+    assert started==[1,2,1]

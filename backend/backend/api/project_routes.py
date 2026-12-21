@@ -26,6 +26,7 @@ from models import (
     ValidationSet,
 )
 from services.annotation_scope import eligible_assets
+from services.project_read_counts import project_counts
 from services.project_workflow import dataset_scope
 
 from database import get_db_session as get_db
@@ -532,13 +533,14 @@ async def get_project_stats(
                     func.json_type(boxes.c.value,'$.yolo_class_id').is_not(None)).correlate(Annotation).exists()
             unmapped=state.in_(('pending','approved')) & unresolved
             extra=[func.count().filter(unmapped),func.min(cast(Asset.id,String)).filter(unmapped)]
-        total,annotated,reviewed,pending,rejected,*mapping=(await db.execute(
+        total,annotated,reviewed,pending,rejected,*mapping=await project_counts(
+            db, project, ('stats', current_user.role, work_job_id, image_kind),
             select(func.count(Asset.id),func.count(Annotation.id),
                    func.count().filter(state=='approved'),func.count().filter(state=='pending'),
                    func.count().filter(state=='rejected'),*extra)
             .select_from(Asset).outerjoin(Annotation,(Annotation.asset_id==Asset.id)
                 & Annotation.is_latest.is_(True) & Annotation.has_project_format(project.task_type))
-            .where(Asset.project_id==project.id,eligible_assets(project),*conditions))).one()
+            .where(Asset.project_id==project.id,eligible_assets(project),*conditions))
         return ProjectStats(project_id=project.id,total_assets=total,annotated_count=annotated,reviewed_count=reviewed,
             **(dict(unmapped_count=mapping[0],unmapped_asset_id=mapping[1]) if mapping else {}),
             pending_count=pending,rejected_count=rejected,work_job_id=work_job_id,image_kind=image_kind,

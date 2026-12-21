@@ -2,6 +2,8 @@
 import asyncio
 import hashlib
 from collections import OrderedDict
+from contextlib import nullcontext
+from services.project_read_counts import count_lock
 from io import BytesIO
 from pathlib import Path
 from urllib.parse import quote
@@ -254,20 +256,21 @@ async def list_assets(response:Response,project_id: UUID = Query(...), annotatio
     else:
         simple = scope == 'all' and len(conditions) == (1 if image_kind == 'all' else 2)
         # shortcut: project counters invalidate normal writes; out-of-band writes expire in 15 seconds.
-        key = (tenant_id, project_id, image_kind)
+        key = (db.get_bind(), tenant_id, project_id, image_kind)
         version = (project.total_assets, project.updated_at)
-        now = monotonic()
-        cached = _asset_totals.get(key) if simple else None
-        if cached and cached[0] == version and now < cached[1] and (not assets or cached[2] >= end):
-            total = cached[2]
-            _asset_totals.move_to_end(key)
-        else:
-            total = await db.scalar(select(func.count()).select_from(Asset).where(*conditions))
-            if simple:
-                _asset_totals[key] = (version, monotonic() + ASSET_TOTAL_TTL, total)
+        async with count_lock(key) if simple else nullcontext():
+            now = monotonic()
+            cached = _asset_totals.get(key) if simple else None
+            if cached and cached[0] == version and now < cached[1] and (not assets or cached[2] >= end):
+                total = cached[2]
                 _asset_totals.move_to_end(key)
-                if len(_asset_totals) > ASSET_TOTAL_CACHE_SIZE:
-                    _asset_totals.popitem(last=False)
+            else:
+                total = await db.scalar(select(func.count()).select_from(Asset).where(*conditions))
+                if simple:
+                    _asset_totals[key] = (version, monotonic() + ASSET_TOTAL_TTL, total)
+                    _asset_totals.move_to_end(key)
+                    if len(_asset_totals) > ASSET_TOTAL_CACHE_SIZE:
+                        _asset_totals.popitem(last=False)
     return PaginatedResponse(items=await asset_responses(db,assets,tenant_id), total=total, page=pagination.page, page_size=pagination.page_size)
 
 @router.get('/selection')

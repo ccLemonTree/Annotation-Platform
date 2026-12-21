@@ -16,6 +16,7 @@ from schemas.annotation import ReviewResult
 from services.project_work import prioritize_review
 from services.annotations import check_claim, locked_annotation, save_annotation, review, remove
 from services.annotation_scope import eligible_assets
+from services.project_read_counts import project_counts
 from services.project_access import project_condition
 from typing import Literal
 from copy import deepcopy
@@ -154,7 +155,6 @@ async def list_annotations(asset_id: UUID | None = None, project_id: UUID | None
     count_query = select(func.count(Annotation.id)).join(Project, Annotation.project_id == Project.id)
     if needs_asset_filter:
         count_query = count_query.outerjoin(Asset, Asset.id == Annotation.asset_id)
-    total = await db.scalar(count_query.where(*conditions)) or 0
     list_query = (
         select(Annotation, Asset.original_name, Asset.source_type)
         .join(Project, Annotation.project_id == Project.id)
@@ -165,6 +165,15 @@ async def list_annotations(asset_id: UUID | None = None, project_id: UUID | None
         .limit(pagination.limit)
     )
     rows = (await db.execute(list_query)).all()
+    end = pagination.skip + len(rows)
+    if len(rows) < pagination.limit and (rows or not pagination.skip):
+        total = end
+    elif project is not None and not asset_id and not (q or label or annotation_source):
+        key = ('annotations', current_user.role, scope, kind, review_status, latest_only, ai_pending, work_job_id, image_kind)
+        total, = await project_counts(db, project, key, count_query.where(*conditions))
+        total = max(total, end if rows else 0)
+    else:
+        total = await db.scalar(count_query.where(*conditions)) or 0
     items = [
         AnnotationResponse.model_validate(ann).model_copy(
             update={'asset_original_name': orig_name, 'asset_source_type': src_type}
