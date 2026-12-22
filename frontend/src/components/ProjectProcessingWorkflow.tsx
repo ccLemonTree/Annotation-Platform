@@ -113,7 +113,7 @@ function HistoryConfig({ config }: { config: WorkflowHistoryConfig }) {
           { key: 'time', label: '创建时间', children: workflowTime(config.created_at) },
           { key: 'source', label: '输入图片', children: <>{source}{inputDescription(config.input_filter) && ' · '+inputDescription(config.input_filter)}{config.source_job_id === undefined && config.image_kind && '（旧记录未保存来源任务 ID）'}</> },
           { key: 'follow', label: '创建时自动接收新图', children: config.follow_uploads == null ? '未记录' : config.follow_uploads ? '开启' : '关闭' },
-          ...(cropEntry < 0 ? [] : [{ key: 'entry', label: '上传裁剪图入口', children: `第 ${cropEntry + 1} 步 · ${operations[config.steps[cropEntry].operation]}` }]),
+          ...(cropEntry < 0 ? [] : [{ key: 'entry', label: '新上传裁剪图的起始步骤', children: `第 ${cropEntry + 1} 步 · ${operations[config.steps[cropEntry].operation]}` }]),
         ]}
       />
       <WorkflowCanvas steps={normalized.steps} edges={normalized.edges} models={[]} inputLabel={source} readonly />
@@ -938,11 +938,11 @@ export default function ProjectProcessingWorkflow({
                     {run.steps[0]?.workflow_can_route_uploaded_crops && (
                       <Select
                         size="small"
-                        aria-label="上传裁剪图入口"
-                        prefix="裁剪图入口："
-                        placeholder="选择开始步骤"
+                        aria-label="新上传裁剪图的起始步骤"
+                        prefix="新上传裁剪图的起始步骤："
+                        placeholder="按输入范围处理"
                         allowClear
-                        style={{ minWidth: 205 }}
+                        style={{ minWidth: 300 }}
                         disabled={busy}
                         value={run.steps[0].uploaded_crop_job_id ?? undefined}
                         options={run.steps.map((step, index) => ({
