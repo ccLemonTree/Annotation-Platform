@@ -130,6 +130,37 @@ def test_video_preview_rejects_invalid_uploads(pclient,detector,auth_headers,moc
                ('files',('image.jpg',mock_image_data.getvalue(),'image/jpeg'))]).status_code==400
 
 
+def test_preview_video_limits(pclient, auth_headers):
+    config = pclient.get('/api/model-previews/config', headers=auth_headers).json()
+    assert config['max_video_size'] == 4 * 1024**3
+    assert config['max_video_seconds'] == 3600
+    assert (config['max_video_long_edge'], config['max_video_short_edge']) == (3840, 2160)
+
+
+@pytest.mark.parametrize('width,height,duration,error', [
+    (3840, 2160, 3600, None), (2160, 3840, 2400.122, None),
+    (1920, 1080, 3600.01, '60 分钟'), (3841, 1080, 300, '分辨率'),
+    (2161, 3840, 300, '分辨率'), (0, 1080, 1, '分辨率'),
+])
+def test_preview_video_boundaries(tmp_path, monkeypatch, width, height, duration, error):
+    from io import BytesIO
+    from services import model_preview_video
+    def run(command, **kwargs):
+        if command[0] == 'ffprobe':
+            info = {'streams': [{'width': width, 'height': height}], 'format': {'duration': duration}}
+            return subprocess.CompletedProcess(command, 0, json.dumps(info).encode())
+        assert command[0] == 'ffmpeg' and not error
+        (tmp_path / 'frames' / '000001.jpg').touch()
+    monkeypatch.setattr(model_preview_video.subprocess, 'run', run)
+    if error:
+        with pytest.raises(HTTPException) as exc:
+            model_preview_video.prepare(BytesIO(b'video'), tmp_path, 1)
+        assert exc.value.status_code == 400 and error in exc.value.detail
+    else:
+        info, frames = model_preview_video.prepare(BytesIO(b'video'), tmp_path, 1)
+        assert info['duration'] == duration and len(frames) == 1
+
+
 def test_video_sampling_rejects_more_than_5000_frames(tmp_path,monkeypatch):
     from io import BytesIO
     from services import model_preview_video

@@ -10,8 +10,10 @@ from pathlib import Path
 from fastapi import HTTPException
 from PIL import Image, ImageDraw, ImageFont
 
-MAX_VIDEO_SIZE = 512 * 1024**2
-MAX_VIDEO_SECONDS = 600
+MAX_VIDEO_SIZE = 4 * 1024**3
+MAX_VIDEO_SECONDS = 3600
+MAX_VIDEO_LONG_EDGE = 3840
+MAX_VIDEO_SHORT_EDGE = 2160
 _render_locks: weakref.WeakValueDictionary[str, asyncio.Lock] = weakref.WeakValueDictionary()
 
 
@@ -44,18 +46,22 @@ def prepare(upload, directory, interval):
         metadata = json.loads(result.stdout)
         stream = metadata['streams'][0]
         width, height, duration = int(stream['width']), int(stream['height']), float(metadata['format']['duration'])
-        if not 0 < duration <= MAX_VIDEO_SECONDS or not 0 < width * height <= 1920 * 1080 or max(width, height) > 1920:
-            raise ValueError('视频时长或分辨率超限')
+        if not 0 < duration <= MAX_VIDEO_SECONDS:
+            raise HTTPException(400, f'视频时长须大于零且不超过 {MAX_VIDEO_SECONDS // 60} 分钟')
+        if not 0 < min(width, height) <= MAX_VIDEO_SHORT_EDGE or max(width, height) > MAX_VIDEO_LONG_EDGE:
+            raise HTTPException(400, f'视频分辨率不得超过 {MAX_VIDEO_LONG_EDGE}×{MAX_VIDEO_SHORT_EDGE}（支持竖屏）')
         if duration / interval > 5000:raise HTTPException(400,'采样帧超过5000张，请调大分析间隔')
         frames = Path(directory) / 'frames'
         frames.mkdir()
         subprocess.run(['ffmpeg', '-v', 'error', '-nostdin', '-i', str(source), '-vf', f'fps={frame_rate(interval)}',
-            '-frames:v', '5000', '-q:v', '3', str(frames / '%06d.jpg')], capture_output=True, check=True, timeout=180)
+            '-frames:v', '5000', '-q:v', '3', str(frames / '%06d.jpg')], capture_output=True, check=True, timeout=2700)
         paths = sorted(frames.glob('*.jpg'))
         if not paths:raise ValueError('视频没有可分析的画面')
         return dict(width=width, height=height, duration=duration), paths
+    except subprocess.TimeoutExpired:
+        raise HTTPException(504, '视频解析或抽帧超时，请缩短视频后重试')
     except (OSError, subprocess.SubprocessError, ValueError, KeyError, IndexError, TypeError):
-        raise HTTPException(400, '视频无法解码，或超过 10 分钟 / 1920×1080 限制')
+        raise HTTPException(400, '视频无法解码，请检查文件格式或编码')
 
 
 def render(source, items, interval, directory):
@@ -81,7 +87,7 @@ def render(source, items, interval, directory):
         subprocess.run(['ffmpeg', '-v', 'error', '-nostdin', '-y', '-i', str(source), '-framerate', frame_rate(interval),
             '-i', str(overlays / '%06d.png'), '-filter_complex', '[0:v][1:v]overlay=0:0:shortest=0:eof_action=repeat[v]',
             '-map', '[v]', '-map', '0:a?', '-c:v', 'libx264', '-pix_fmt', 'yuv420p', '-c:a', 'aac',
-            '-movflags', '+faststart', str(output)], capture_output=True, check=True, timeout=600)
+            '-movflags', '+faststart', str(output)], capture_output=True, check=True, timeout=3300)
     except (OSError, subprocess.SubprocessError):
         raise HTTPException(500, '视频绘制失败，请稍后重试')
     return output

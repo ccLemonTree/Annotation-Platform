@@ -149,7 +149,7 @@ async def create(db,user,request,files):
         raise HTTPException(400,'视频预览每次仅支持一个 MP4 / WebM / MOV 文件')
     if not video and any((file.filename or '').lower().endswith(('.mp4','.webm','.mov')) for file in files):
         raise HTTPException(400,'请设置视频分析间隔')
-    if video and files[0].size>model_preview_video.MAX_VIDEO_SIZE:raise HTTPException(413,'视频不能超过 512 MiB')
+    if video and files[0].size>model_preview_video.MAX_VIDEO_SIZE:raise HTTPException(413,f'视频不能超过 {model_preview_video.MAX_VIDEO_SIZE // 1024**3} GiB')
     temporary=TemporaryDirectory() if video else None
     video_path=f'previews/{user.tenant_id}/{id}/source.video' if video else None
     video_info=None

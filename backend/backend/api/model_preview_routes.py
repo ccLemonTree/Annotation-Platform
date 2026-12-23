@@ -58,7 +58,8 @@ async def create(request:Request,
 async def config(user:User=Depends(get_current_user)):
     return dict(max_images=model_preview.MAX_IMAGES,max_upload_size=settings.MAX_ARCHIVE_UPLOAD_SIZE,
         max_expanded_size=settings.MAX_ARCHIVE_EXPANDED_SIZE,max_image_size=settings.MAX_UPLOAD_SIZE,
-        max_video_size=model_preview_video.MAX_VIDEO_SIZE)
+        max_video_size=model_preview_video.MAX_VIDEO_SIZE, max_video_seconds=model_preview_video.MAX_VIDEO_SECONDS,
+        max_video_long_edge=model_preview_video.MAX_VIDEO_LONG_EDGE, max_video_short_edge=model_preview_video.MAX_VIDEO_SHORT_EDGE)
 
 
 @router.get('')

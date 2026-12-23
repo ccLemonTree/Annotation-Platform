@@ -47,7 +47,26 @@ function ModelPreviewWorkspace({embeddedProject}:{embeddedProject?:Project}){
 
 type Values={source:'service'|'checkpoint';model_id?:string;labels?:string[];checkpoint:CheckpointInput;weight_source:string;confidence:number;iou:number;video_interval:number};
 const imageFile=/\.(jpe?g|png|bmp|webp)$/i,videoFile=/\.(mp4|webm|mov)$/i,acceptedFile=/\.(jpe?g|png|bmp|webp|zip|tar|tar\.gz|tgz|mp4|webm|mov)$/i;
-const formatBytes=(bytes:number)=>bytes>=1024**3?`${(bytes/1024**3).toFixed(1)} GiB`:`${(bytes/1024**2).toFixed(0)} MiB`;
+type UploadStatus={loaded:number;total?:number;rate?:number;estimated?:number};
+function UploadDetails({status}:{status:UploadStatus}){
+  const {loaded,total,rate,estimated}=status;
+  const done=!!total&&loaded>=total;
+  const [stalled,setStalled]=useState<UploadStatus>();
+  useEffect(()=>{
+    if(done)return;
+    const timer=window.setTimeout(()=>setStalled(status),5000);
+    return ()=>window.clearTimeout(timer);
+  },[status,done]);
+  const seconds=estimated===undefined?undefined:Math.ceil(estimated);
+  const eta=seconds===undefined?'估算中':[Math.floor(seconds/3600),Math.floor(seconds/60)%60,seconds%60].map(v=>String(v).padStart(2,'0')).join(':');
+  return <>
+    <Progress percent={total?Math.min(100,Math.floor(loaded*100/total)):0} size="small" showInfo={!!total}/>
+    <p className="workspace-help">已上传 {formatBytes(loaded)}{total?' / '+formatBytes(total):''}<br/>
+      {done?'上传完成，正在校验文件并准备推理…':stalled===status?'暂未收到上传进度，等待响应…':<>速度 {rate?formatBytes(rate)+'/s':'计算中'} · 预计剩余 {eta}</>}
+    </p>
+  </>;
+}
+const formatBytes=(bytes:number)=>bytes<1024?Math.round(bytes)+" B":bytes<1024**2?(bytes/1024).toFixed(1)+" KiB":bytes>=1024**3?`${(bytes/1024**3).toFixed(2)} GiB`:`${(bytes/1024**2).toFixed(1)} MiB`;
 function DetectionModelPreviewPage({embeddedProject}:{embeddedProject?:Project}){
   const [params,setParams]=useSearchParams(),[form]=Form.useForm<Values>();
   const projectId=embeddedProject?.id;
@@ -57,7 +76,7 @@ function DetectionModelPreviewPage({embeddedProject}:{embeddedProject?:Project})
   const [shown,setShown]=useState<{runId:string;item:ValidationItem}>();
   const [admin,setAdmin]=useState(false),[ready,setReady]=useState(false),[busy,setBusy]=useState(false),[downloading,setDownloading]=useState(false),[error,setError]=useState('');
   const [refresh,setRefresh]=useState(0),[showBoxes,setShowBoxes]=useState(true);
-  const [config,setConfig]=useState<PreviewConfig>(),[selectionNote,setSelectionNote]=useState(''),[uploadProgress,setUploadProgress]=useState<number>();
+  const [config,setConfig]=useState<PreviewConfig>(),[selectionNote,setSelectionNote]=useState(''),[uploadProgress,setUploadProgress]=useState<UploadStatus>();
   const picker=useRef<HTMLInputElement>(null),folder=useRef<HTMLInputElement>(null),uploadController=useRef<AbortController|null>(null),mounted=useRef(false),writing=useRef(false);
   const source=Form.useWatch('source',form)||'service',runId=params.get('run_id')||'';
   const modelId=Form.useWatch('model_id',form),model=models.find(row=>row.id===modelId);
@@ -117,7 +136,7 @@ function DetectionModelPreviewPage({embeddedProject}:{embeddedProject?:Project})
   };
   const start=async(values:Values)=>{
     if(writing.current)return;if(!files.length&&!projectImages.length){setError('请先选择上传文件或项目图片');return;}
-    writing.current=true;setBusy(true);setError('');setUploadProgress(0);
+    writing.current=true;setBusy(true);setError('');setUploadProgress({loaded:0,total:files.reduce((sum,file)=>sum+file.size,0)});
     const controller=new AbortController();uploadController.current=controller;
     const config={...(hasConfidence?{confidence:values.confidence}:{}),...(hasNms?{iou:values.iou}:{}),...(files.length===1&&videoFile.test(files[0].name)?{video_interval:values.video_interval}:{})};
     const input:PreviewInput=values.source==='checkpoint'?{...config,checkpoint:{...values.checkpoint,...(values.weight_source==='remote'?{training_run_id:undefined}:{})}}:{...config,model_id:values.model_id!,...(values.labels?.length?{labels:values.labels}:{})};
@@ -174,12 +193,12 @@ function DetectionModelPreviewPage({embeddedProject}:{embeddedProject?:Project})
             onDragOver={event=>event.preventDefault()} onDrop={event=>{event.preventDefault();choose(Array.from(event.dataTransfer.files));}}>选择图片、视频或压缩包</Button>
           <Button disabled={busy||!ready} onClick={()=>folder.current?.click()}>选择文件夹</Button>
           {files.length===1&&videoFile.test(files[0].name)&&<Form.Item name="video_interval" label="每隔几秒分析一帧" rules={[{required:true,message:'请设置分析间隔'}]}><InputNumber min={.1} max={60} step={.1} precision={2} aria-label="视频分析间隔秒数" addonAfter="秒"/></Form.Item>}
-          <p className="workspace-help">支持 JPG / PNG / BMP / WebP、MP4 / WebM / MOV 和 ZIP / TAR / TAR.GZ / TGZ；文件夹请用“选择文件夹”。{config&&`每批最多${config.max_images}张（含解包后），上传合计${formatBytes(config.max_upload_size)}，展开图片合计${formatBytes(config.max_expanded_size)}，单图${formatBytes(config.max_image_size)}，单视频${formatBytes(config.max_video_size)}。`}视频最长10分钟、分辨率不超过1920×1080；压缩包仅提取图片。</p>
+          <p className="workspace-help">支持 JPG / PNG / BMP / WebP、MP4 / WebM / MOV 和 ZIP / TAR / TAR.GZ / TGZ；文件夹请用“选择文件夹”。{config&&`每批最多${config.max_images}张（含解包后），上传合计${formatBytes(config.max_upload_size)}，展开图片合计${formatBytes(config.max_expanded_size)}，单图${formatBytes(config.max_image_size)}，单视频${formatBytes(config.max_video_size)}，最长${config.max_video_seconds/60}分钟，最高${config.max_video_long_edge}×${config.max_video_short_edge}（支持竖屏），最多抽取${config.max_images}帧。`}压缩包仅提取图片。</p>
           {selectionNote&&<p className="workspace-help">{selectionNote}</p>}
           {!!files.length&&<><div>已选择 {files.length} 个文件 <Button type="link" onClick={()=>{setFiles([]);setSelectionNote('');}}>清空所选</Button></div>
             <ul className="model-preview-files">{files.slice(0,50).map((file,index)=><li key={index}>{file.webkitRelativePath||file.name}<Button type="text" size="small" aria-label={`移除预览文件 ${index+1}`} onClick={()=>setFiles(current=>current.filter((_,i)=>i!==index))}>移除</Button></li>)}{files.length>50&&<li>另有 {files.length-50} 个文件待上传</li>}</ul></>}
           </>}
-          {uploadProgress!==undefined&&<><Progress percent={uploadProgress} size="small"/><p className="workspace-help">{uploadProgress<100?'正在上传文件…':'上传完成，正在检查压缩包并准备推理…'}</p><Button onClick={()=>uploadController.current?.abort()} disabled={false}>停止上传请求</Button></>}
+          {uploadProgress!==undefined&&<><UploadDetails status={uploadProgress}/><Button onClick={()=>uploadController.current?.abort()} disabled={false}>停止上传请求</Button></>}
           <Button aria-label="开始模型预览" type="primary" block htmlType="submit" loading={busy} disabled={!ready||(!files.length&&!projectImages.length)||busy}>开始模型预览</Button>
           <p className="workspace-help model-preview-note">结果不修改项目图片或标注；快速测试未提供真值，不计算准确率。视频按设定间隔抽帧，上传内容仅用于预览，不进入图片库。</p>
         </Form>
