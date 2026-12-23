@@ -97,7 +97,7 @@ async def change(id:UUID,action:str,db:AsyncSession=Depends(get_db_session),user
 async def remove(id:UUID,db:AsyncSession=Depends(get_db_session),user:User=Depends(get_current_user)):
     await model_preview.remove(db,await model_preview.scoped(db,id,user,lock=True))
     await get_storage().delete_file(model_preview_video.cache_path(user.tenant_id,id))
-    await get_storage().delete_file(model_preview_video.legacy_cache_path(user.tenant_id,id))
+    await get_storage().delete_file(model_preview_video.cache_path(user.tenant_id,id,show_confidence=True))
 
 
 @router.get('/{id}/items/{item_id}/image')
@@ -113,7 +113,7 @@ async def image(id:UUID,item_id:UUID,db:AsyncSession=Depends(get_db_session),use
 
 
 @router.get('/{id}/video')
-async def video(id:UUID,db:AsyncSession=Depends(get_db_session),user:User=Depends(get_current_user)):
+async def video(id:UUID,db:AsyncSession=Depends(get_db_session),user:User=Depends(get_current_user),show_confidence:bool=False):
     run=await model_preview.scoped(db,id,user)
     if not run.model_snapshot.get('video'):raise HTTPException(404,'此预览没有视频')
     if run.status!='completed':raise HTTPException(409,'请等待所有采样画面分析完成')
@@ -123,12 +123,12 @@ async def video(id:UUID,db:AsyncSession=Depends(get_db_session),user:User=Depend
     tenant_id=run.tenant_id
     source_video_key=dataset.source['video_path']
     interval=run.model_snapshot['video']['interval']
-    download_filename=Path(run.name).stem+'-检测结果.mp4'
+    download_filename=Path(run.name).stem+('-检测结果-含置信度.mp4' if show_confidence else '-检测结果.mp4')
     item_snapshots=[SimpleNamespace(width=item.width,height=item.height,predictions=list(item.predictions or [])) for item in items]
     await db.rollback()
 
     storage=get_storage()
-    cached_key=model_preview_video.cache_path(tenant_id,id)
+    cached_key=model_preview_video.cache_path(tenant_id,id,show_confidence)
     if not await storage.file_exists(cached_key):
         lock=model_preview_video.render_lock(id)
         async with lock:
@@ -141,7 +141,7 @@ async def video(id:UUID,db:AsyncSession=Depends(get_db_session),user:User=Depend
                             await asyncio.to_thread(shutil.copyfileobj,source,target)
                     finally:source.close()
                     pending=asyncio.create_task(asyncio.to_thread(model_preview_video.render,Path(temporary.name)/'source',
-                        item_snapshots,interval,temporary.name))
+                        item_snapshots,interval,temporary.name,show_confidence))
                     try:output=await asyncio.shield(pending)
                     except asyncio.CancelledError:await pending;raise
                     with Path(output).open('rb') as rendered_stream:

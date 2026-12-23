@@ -519,7 +519,7 @@ async def test_model_preview_video_caches_rendered_mp4_with_lock(
 
     render_calls = 0
 
-    def fake_render(source, items, interval, directory):
+    def fake_render(source, items, interval, directory, show_confidence=False):
         nonlocal render_calls
         render_calls += 1
         out = Path(directory) / "result.mp4"

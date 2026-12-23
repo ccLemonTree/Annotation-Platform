@@ -91,7 +91,8 @@ async def test_video_preview_samples_exports_and_cleans_up(pclient,detector,auth
         for index in range(2):
             path=Path(directory)/f'{index}.jpg';path.write_bytes(mock_image_data.getvalue());paths.append(path)
         return {'duration':4,'width':40,'height':40},paths
-    def render(source,items,interval,directory):
+    def render(source,items,interval,directory,show_confidence):
+        assert show_confidence is False
         assert source.read_bytes()==b'video' and interval==.5 and len(items)==2
         assert all(item.predictions[0]['label']=='person' for item in items)
         output=Path(directory)/'result.mp4';output.write_bytes(b'boxed');return output
@@ -221,7 +222,16 @@ async def test_video_preview_real_media_pipeline(pclient,detector,auth_headers,t
         files={'files':('clip.mp4',clip.read_bytes(),'video/mp4')})
     assert response.status_code==201,response.text
     run=response.json();sessions=async_sessionmaker(test_engine,expire_on_commit=False)
-    for _ in range(8):assert await validation.process_one(sessions)
+    # Lose the first result write after the frame was claimed and inference returned.
+    calls = 0
+    def interrupted_sessions():
+        nonlocal calls
+        calls += 1
+        if calls == 3:
+            raise ConnectionRefusedError()
+        return sessions()
+    assert await validation.process_one(interrupted_sessions)
+    for _ in range(7):assert await validation.process_one(sessions)
     url='/api/model-previews/'+run['id']
     from PIL import ImageDraw
     labels = []
@@ -233,6 +243,11 @@ async def test_video_preview_real_media_pipeline(pclient,detector,auth_headers,t
     result=pclient.get(url+'/video',headers=auth_headers)
     assert result.status_code==200,result.text
     assert labels == ['行人'] * 8
+    labels.clear()
+    scored = pclient.get(url+'/video?show_confidence=true',headers=auth_headers)
+    assert scored.status_code == 200 and labels == ['行人 90.0%'] * 8
+    assert pclient.get(url+'/video?show_confidence=false',headers=auth_headers).content == result.content
+    assert pclient.get(url+'/video?show_confidence=invalid',headers=auth_headers).status_code == 422
     output=tmp_path/'result.mp4';output.write_bytes(result.content)
     probe=json.loads(subprocess.run(['ffprobe','-v','error','-show_entries','format=duration:stream=codec_type',
         '-of','json',str(output)],capture_output=True,check=True).stdout)

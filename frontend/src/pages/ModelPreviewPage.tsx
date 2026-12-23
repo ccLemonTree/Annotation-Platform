@@ -153,11 +153,12 @@ function DetectionModelPreviewPage({embeddedProject}:{embeddedProject?:Project})
     }catch(e){if(mounted.current)setError(validationError(e,'预览操作失败，请重试'));}
     finally{writing.current=false;if(mounted.current)setBusy(false);}
   };
+  const [videoConfidence,setVideoConfidence]=useState(false);
   const download=async()=>{
     if(!detail||downloading)return;setDownloading(true);setError('');
     try{
-      const blob=await getPreviewVideo(detail.id),url=URL.createObjectURL(blob),link=document.createElement('a');
-      link.href=url;link.download=detail.name.replace(/\.[^.]+$/,'')+'-检测结果.mp4';link.click();setTimeout(()=>URL.revokeObjectURL(url),60000);
+      const blob=await getPreviewVideo(detail.id,videoConfidence),url=URL.createObjectURL(blob),link=document.createElement('a');
+      link.href=url;link.download=detail.name.replace(/\.[^.]+$/,'')+(videoConfidence?'-检测结果-含置信度.mp4':'-检测结果.mp4');link.click();setTimeout(()=>URL.revokeObjectURL(url),60000);
     }catch(e){setError(validationError(e,'生成或下载检测视频失败'));}
     finally{setDownloading(false);}
   };
@@ -211,7 +212,10 @@ function DetectionModelPreviewPage({embeddedProject}:{embeddedProject?:Project})
             {!!detail.config.labels?.length&&<p className="workspace-help">本次标签：{detail.config.labels.join('；')}</p>}
             {detail.model.source==='checkpoint'&&<p className="workspace-help">权重：{detail.model.weight_path} · 设备：{detail.model.device}</p>}
             <Space wrap><Button disabled={busy} onClick={()=>setRefresh(n=>n+1)}>刷新结果</Button>
-              {detail.video&&<Button disabled={detail.status!=='completed'} loading={downloading} onClick={()=>void download()}>下载画框视频 MP4</Button>}
+              {detail.video&&<Space wrap>
+                <Checkbox checked={videoConfidence} disabled={downloading} onChange={e=>setVideoConfidence(e.target.checked)}>视频中显示置信度</Checkbox>
+                <Button disabled={detail.status!=='completed'} loading={downloading} onClick={()=>void download()}>下载画框视频 MP4</Button>
+              </Space>}
               {(activeValidationRun(detail)||detail.remote_active)&&<Button disabled={busy} onClick={()=>void change('cancel')}>取消 / 确认停止</Button>}
               {!activeValidationRun(detail)&&detail.failed_count>0&&<Button disabled={busy} onClick={()=>void change('retry')}>重试失败图片</Button>}
               <Popconfirm title="删除本次预览和临时图片？" description="运行中会先取消；远端停止确认后才删除。" onConfirm={()=>change('delete')}><Button danger disabled={busy}>删除预览</Button></Popconfirm>

@@ -19,4 +19,4 @@ export const changeModelPreview=async(id:string,action:'cancel'|'retry'):Promise
 export const deleteModelPreview=async(id:string):Promise<void>=>{await api.delete(`${root}/${id}`,{timeout:320000});};
 export const previewImageUrl=(id:string,item:string)=>`${root}/${id}/items/${item}/image`;
 export const getPreviewImage=async(id:string,item:string,signal?:AbortSignal):Promise<Blob>=>(await api.get(previewImageUrl(id,item),{responseType:'blob',signal})).data;
-export const getPreviewVideo=async(id:string):Promise<Blob>=>(await api.get(`${root}/${id}/video`,{responseType:'blob',timeout:0})).data;
+export const getPreviewVideo=async(id:string,showConfidence=false):Promise<Blob>=>(await api.get(`${root}/${id}/video`,{params:{show_confidence:showConfidence},responseType:'blob',timeout:0})).data;

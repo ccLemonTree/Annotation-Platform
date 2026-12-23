@@ -541,6 +541,22 @@ async def process_one(sessions):
         if run.model_snapshot.get('preview'):
             failure=error.detail if isinstance(error,HTTPException) and isinstance(error.detail,str) else '图片读取或检测推理失败，请检查图片、模型接口或训练权重后重试'
         logger.warning('Validation item failed: %s', type(error).__name__)
+    while True:
+        try:
+            return await _save_result(sessions, run_id, item_id, attempt, predictions, evaluation, failure, batch_failure)
+        except Exception as error:
+            cause = getattr(error, 'orig', error)
+            state = getattr(cause, 'sqlstate', '') or ''
+            if (not run.model_snapshot.get('video') or run.model_snapshot.get('source') == 'checkpoint'
+                    or not (isinstance(cause, ConnectionError) or getattr(error, 'connection_invalidated', False)
+                            or state.startswith('08') or state in ('57P01', '57P02', '57P03'))):
+                raise
+            # Preserve this frame during a database outage. The attempt check also guards ambiguous commits.
+            logger.warning('Retrying video frame write after database disconnect: %s', item_id)
+            await asyncio.sleep(2)
+
+
+async def _save_result(sessions, run_id, item_id, attempt, predictions, evaluation, failure, batch_failure):
     async with sessions() as db:
         current_run = await db.scalar(select(ValidationRun).where(ValidationRun.id == run_id).with_for_update())
         current = await db.scalar(select(ValidationItem).where(ValidationItem.id == item_id).with_for_update())
