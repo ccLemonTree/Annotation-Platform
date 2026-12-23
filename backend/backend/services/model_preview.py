@@ -150,6 +150,9 @@ async def create(db,user,request,files):
     if not video and any((file.filename or '').lower().endswith(('.mp4','.webm','.mov')) for file in files):
         raise HTTPException(400,'请设置视频分析间隔')
     if video and files[0].size>model_preview_video.MAX_VIDEO_SIZE:raise HTTPException(413,f'视频不能超过 {model_preview_video.MAX_VIDEO_SIZE // 1024**3} GiB')
+    if project:
+        # Detach the loaded project and assets during file I/O. Recheck the project under lock before saving.
+        await db.close()
     temporary=TemporaryDirectory() if video else None
     video_path=f'previews/{user.tenant_id}/{id}/source.video' if video else None
     video_info=None

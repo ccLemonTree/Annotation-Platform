@@ -32,6 +32,8 @@ router=APIRouter()
 @router.post('',status_code=201)
 async def create(request:Request,
     db:AsyncSession=Depends(get_db_session),user:User=Depends(get_current_user)):
+    # Release the authentication read transaction before streaming a potentially slow upload.
+    await db.close()
     received=0
     async def receive():
         nonlocal received

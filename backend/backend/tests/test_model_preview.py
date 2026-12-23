@@ -130,6 +130,39 @@ def test_video_preview_rejects_invalid_uploads(pclient,detector,auth_headers,moc
                ('files',('image.jpg',mock_image_data.getvalue(),'image/jpeg'))]).status_code==400
 
 
+def test_video_upload_releases_idle_transactions(pclient, detector, test_project, auth_headers, mock_image_data, monkeypatch):
+    from pathlib import Path
+    from starlette.requests import Request
+    from database import get_db_session
+    from services import model_preview_video
+
+    original_db = pclient.app.dependency_overrides[get_db_session]
+    original_form = Request.form
+    states = {}
+    async def tracked_db():
+        nonlocal session
+        async for session in original_db():
+            yield session
+    session = None
+    def form(request, **kwargs):
+        states['upload'] = session.in_transaction()
+        return original_form(request, **kwargs)
+    def prepare(upload, directory, interval):
+        states['sampling'] = session.in_transaction()
+        (Path(directory) / 'source').write_bytes(b'video')
+        frame = Path(directory) / 'frame.jpg'
+        frame.write_bytes(mock_image_data.getvalue())
+        return {'duration': 2400}, [frame]
+    monkeypatch.setitem(pclient.app.dependency_overrides, get_db_session, tracked_db)
+    monkeypatch.setattr(Request, 'form', form)
+    monkeypatch.setattr(model_preview_video, 'prepare', prepare)
+    response = pclient.post('/api/model-previews', headers=auth_headers,
+        data={'request': json.dumps(dict(model_id=str(detector.id), project_id=str(test_project.id), video_interval=1))},
+        files={'files': ('clip.mp4', b'video', 'video/mp4')})
+    assert response.status_code == 201, response.text
+    assert states == {'upload': False, 'sampling': False}
+
+
 def test_preview_video_limits(pclient, auth_headers):
     config = pclient.get('/api/model-previews/config', headers=auth_headers).json()
     assert config['max_video_size'] == 4 * 1024**3
