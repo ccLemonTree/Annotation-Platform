@@ -97,6 +97,7 @@ async def change(id:UUID,action:str,db:AsyncSession=Depends(get_db_session),user
 async def remove(id:UUID,db:AsyncSession=Depends(get_db_session),user:User=Depends(get_current_user)):
     await model_preview.remove(db,await model_preview.scoped(db,id,user,lock=True))
     await get_storage().delete_file(model_preview_video.cache_path(user.tenant_id,id))
+    await get_storage().delete_file(model_preview_video.legacy_cache_path(user.tenant_id,id))
 
 
 @router.get('/{id}/items/{item_id}/image')

@@ -223,8 +223,16 @@ async def test_video_preview_real_media_pipeline(pclient,detector,auth_headers,t
     run=response.json();sessions=async_sessionmaker(test_engine,expire_on_commit=False)
     for _ in range(8):assert await validation.process_one(sessions)
     url='/api/model-previews/'+run['id']
+    from PIL import ImageDraw
+    labels = []
+    original_text = ImageDraw.ImageDraw.text
+    def record_text(draw, xy, text, **kwargs):
+        labels.append(text)
+        return original_text(draw, xy, text, **kwargs)
+    monkeypatch.setattr(ImageDraw.ImageDraw, 'text', record_text)
     result=pclient.get(url+'/video',headers=auth_headers)
     assert result.status_code==200,result.text
+    assert labels == ['行人'] * 8
     output=tmp_path/'result.mp4';output.write_bytes(result.content)
     probe=json.loads(subprocess.run(['ffprobe','-v','error','-show_entries','format=duration:stream=codec_type',
         '-of','json',str(output)],capture_output=True,check=True).stdout)

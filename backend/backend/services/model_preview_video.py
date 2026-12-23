@@ -18,6 +18,10 @@ _render_locks: weakref.WeakValueDictionary[str, asyncio.Lock] = weakref.WeakValu
 
 
 def cache_path(tenant_id, run_id) -> str:
+    return f'previews/{tenant_id}/{run_id}/rendered-labels.mp4'
+
+
+def legacy_cache_path(tenant_id, run_id) -> str:
     return f'previews/{tenant_id}/{run_id}/rendered.mp4'
 
 
@@ -79,8 +83,7 @@ def render(source, items, interval, directory):
         for box in item.predictions:
             x, y = box['x'], box['y']
             draw.rectangle((x, y, x + box['width'], y + box['height']), outline='#00e5a8', width=max(2, width // 500))
-            label = box['label'] + (f" {box['score'] * 100:.1f}%" if 'score' in box else '')
-            draw.text((x, max(0, y - 20)), label, font=font, fill='white', stroke_width=2, stroke_fill='black')
+            draw.text((x, max(0, y - 20)), box['label'], font=font, fill='white', stroke_width=2, stroke_fill='black')
         picture.save(overlays / f'{index + 1:06d}.png')
     output = Path(directory) / 'result.mp4'
     try:

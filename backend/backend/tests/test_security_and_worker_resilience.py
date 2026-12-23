@@ -527,6 +527,8 @@ async def test_model_preview_video_caches_rendered_mp4_with_lock(
         return out
 
     monkeypatch.setattr(model_preview_video, "render", fake_render)
+    old_key = f"previews/1/{run_id}/rendered.mp4"
+    await get_storage().save_file(BytesIO(b"old-video-with-scores"), old_key)
 
     r1 = client.get(f"/api/model-previews/{run_id}/video", headers=auth_headers)
     r2 = client.get(f"/api/model-previews/{run_id}/video", headers=auth_headers)
@@ -539,6 +541,7 @@ async def test_model_preview_video_caches_rendered_mp4_with_lock(
     del_resp = client.delete(f"/api/model-previews/{run_id}", headers=auth_headers)
     assert del_resp.status_code == 204
     assert not await get_storage().file_exists(cache_key)
+    assert not await get_storage().file_exists(old_key)
 
 
 def test_auth_public_config_optional_email_rate_limit_and_user_conflict(client, auth_headers, monkeypatch):
