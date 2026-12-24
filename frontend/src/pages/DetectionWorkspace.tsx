@@ -120,6 +120,9 @@ export default function DetectionWorkspace({initial,cropLabels,imageView,setImag
   const [readyImage,setReadyImage]=useState<string>();
   const session=useReviewQueue();
   const pendingBatch = !!workJobId && reviewStatus === 'pending';
+  const [locatedAsset, setLocatedAsset] = useState<string>();
+  // 协同审核由领取接口分配下一张，只有批次校验和手动跳转需要定位。
+  const deferNavigation = !!session.token && !pendingBatch && locatedAsset !== assetId;
   const readonly = !!session.paused || !!readError || loading || historical || (pendingBatch && neighbors?.matched === false);
   const width = asset?.width || 1, height = asset?.height || 1;
   const canvasPanels=useFittedImageColumn();
@@ -291,11 +294,12 @@ export default function DetectionWorkspace({initial,cropLabels,imageView,setImag
   useEffect(() => {
     let active = true;
     setNeighbors(undefined); setNavigationError(''); setJumpPosition(null);
+    if (deferNavigation) return;
     const timer=window.setTimeout(()=>{void getAssetNeighbors(assetId,annotationLabel,reviewStatus,collectionId,{work_job_id:workJobId,image_kind:imageKind,crop_label:cropLabel,annotation_kind:'detection',annotation_filter:annotationFilter,keypoint_status:keypointStatus,ai_pending:aiPending||undefined}).then(result => { if (active) { setNeighbors(result); setJumpPosition(result.matched===false?null:result.position); } })
-      .catch(() => { if (active) setNavigationError(reviewStatus?'审核筛选队列读取失败，请重试并确认后台支持审核状态筛选':'图片顺序读取失败，请重试'); });
-    },session.token&&!pendingBatch?650:0);
+      .catch(() => { if (active) setNavigationError(reviewStatus?'审核队列定位失败，请重试':'图片顺序读取失败，请重试'); });
+    },0);
     return () => { active = false; clearTimeout(timer); };
-  }, [assetId, session.token, pendingBatch, annotationLabel, cropLabel, reviewStatus, collectionId, workJobId, imageKind, aiPending, annotationFilter, keypointStatus, navigationReload]);
+  }, [assetId, deferNavigation, annotationLabel, cropLabel, reviewStatus, collectionId, workJobId, imageKind, aiPending, annotationFilter, keypointStatus, navigationReload]);
   useEffect(() => {
     if (asset && !rememberAnnotationProgress(asset)) notice.warning('浏览器存储不可用，无法记住本次标注位置');
   }, [asset, notice]);
@@ -581,6 +585,7 @@ export default function DetectionWorkspace({initial,cropLabels,imageView,setImag
         options={[{value:'all',label:'全部关键点状态'},{value:'with_keypoints',label:'关键点已标齐'},
           {value:'missing_keypoints',label:'缺少关键点'}]} disabled={noBoxes(annotationFilter)||loading||dirty||busy||drawing||jumping}
         onChange={value=>void filterQueue(annotationLabel,reviewStatus,collectionId,imageKind,cropLabel,value)} />}
+      {deferNavigation ? <Button onClick={() => setLocatedAsset(assetId)}>定位并跳转图片</Button> : <>
       <Button disabled={!asset || loading || !neighbors?.previous_id || busy || drawing || jumping} onClick={() => neighbors?.previous_id && go(neighbors.previous_id)}>上一张</Button>
       {neighbors ? <Space size={6}>
         <InputNumber aria-label="跳转图片序号" min={1} max={neighbors.total||1} precision={0} placeholder={neighbors.matched===false?'未匹配':''}
@@ -589,6 +594,7 @@ export default function DetectionWorkspace({initial,cropLabels,imageView,setImag
         <span>/ {neighbors.total}</span>
       </Space> : <span>{navigationError ? '位置读取失败' : '定位中…'}</span>}
       <Button disabled={!asset || loading || !neighbors?.next_id || busy || drawing || jumping} onClick={() => neighbors?.next_id && go(neighbors.next_id)}>下一张</Button>
+      </>}
       <Select aria-label="绘图工具" value={activePoint ? tool : tool === 'keypoint' ? 'select' : tool} onChange={setTool} disabled={drawing}
         options={[{ value: 'draw', label: '绘制矩形' }, { value: 'select', label: '选择 / 移动' },
           ...(keypoints.length ? [{value:'keypoint' as const,label:'标注关键点（K）'}] : [])]} />

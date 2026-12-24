@@ -190,14 +190,18 @@ async def asset_conditions(db,project,scope,image_kind,annotation_status=None,la
         conditions.append(Asset.annotation_status == annotation_status)
     conditions.extend(annotation_conditions(db,project,annotation_filter,label,keypoint_status))
     if review_status or ai_pending:
-        latest=select(1).where(Annotation.project_id==project.id,Annotation.asset_id==Asset.id,Annotation.is_latest.is_(True))
-        if annotation_kind=='detection' and db.get_bind().dialect.name=='postgresql':
+        latest=select(1).where(Annotation.project_id==project.id,Annotation.asset_id==Asset.id,Annotation.is_latest)
+        pg_detection=annotation_kind=='detection' and db.get_bind().dialect.name=='postgresql'
+        if pg_detection:
             # Test presence without serializing every box and keypoint as text for queue counts.
             latest=latest.where(func.jsonb_typeof(Annotation.annotation_data['boxes'])!='null')
         elif annotation_kind:
             latest=latest.where(Annotation.has_kind(annotation_kind))
         if review_status:
             state=Annotation.status_for_query(annotation_kind) if annotation_kind else Annotation.review_status
+            # Match ix_annotations_project_review_detection without a VARCHAR cast.
+            if pg_detection:
+                state=func.coalesce(Annotation.review_by_kind['detection'].astext,Annotation.review_status)
             latest=latest.where(state==review_status)
         if ai_pending:latest=latest.where(Annotation.ai_pending())
         conditions.append(latest.exists())
@@ -353,8 +357,8 @@ async def asset_neighbors(asset_id: UUID, response:Response,label:str|None=Query
     if scene:response.headers['X-Asset-Scene-Filter']='1'
     # Compare against the stored timestamp, including SQLite's legacy timestamp representation.
     anchor_created = select(Asset.created_at).where(Asset.id == asset.id).correlate(None).scalar_subquery()
-    # Share one filtered workflow projection between counts and both adjacent lookups.
-    if work_job_id:
+    # Evaluate expensive workflow and keypoint filters once for counts and both neighbors.
+    if work_job_id or keypoint_status != 'all':
         queue = select(Asset.id, Asset.created_at).where(*conditions).cte('workflow_queue').prefix_with('MATERIALIZED')
         key, created = queue.c.id, queue.c.created_at
         conditions = []

@@ -70,6 +70,16 @@ async def test_round_trip_and_keypoint_queue(client, auth_headers, work_env):
         assert response.json()['matched'] == (status == 'with_keypoints')
         assert response.json()['total'] == len(expected)
 
+    params = dict(keypoint_status='with_keypoints', review_status='pending',
+                  annotation_kind='detection', image_kind='originals')
+    url = f'/api/assets/{env.asset.id}/neighbors'
+    assert client.get(url, headers=auth_headers, params=params).json()['position'] == 1
+    latest = await env.db.scalar(select(Annotation).where(Annotation.asset_id == env.asset.id, Annotation.is_latest))
+    latest.review_by_kind = {'detection': 'approved'}
+    await env.db.commit()
+    result = client.get(url, headers=auth_headers, params=params).json()
+    assert result['matched'] is False and result['total'] == 0
+
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(('mode','dimensions','expected'), [
