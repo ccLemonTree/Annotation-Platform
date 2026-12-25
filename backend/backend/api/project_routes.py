@@ -120,11 +120,10 @@ async def annotation_scopes(project_id: UUID, db: AsyncSession = Depends(get_db)
 @router.get('/{project_id}/preannotation-batches')
 async def preannotation_batches(project_id: UUID, db: AsyncSession = Depends(get_db), user: User = Depends(get_current_user)):
     project = await scoped_project(db, project_id, user.tenant_id)
-    if project.task_type != 'detection':
-        return []
+    operations = ('preannotate', 'preannotate_keypoints', 'plate_ocr') if project.task_type == 'detection' else ('plate_ocr',)
     job = ProjectWorkJob
     rows = await db.execute(select(job.id, job.operation, job.options['workflow_name'].as_string(), job.created_at)
-        .where(job.project_id == project.id, job.operation.in_(('preannotate', 'preannotate_keypoints')),
+        .where(job.project_id == project.id, job.operation.in_(operations),
                job.options['workflow_id'].as_string().is_not(None), job.options['batch_root'].as_string().is_(None),
                job.options['queue_deleted'].as_boolean().is_not(True))
         .order_by(job.created_at.desc(), job.id.desc()))

@@ -316,7 +316,7 @@ export default function DetectionWorkspace({initial,cropLabels,imageView,setImag
     if (readonly || busy || drawing) return;
     setDraft(previous => changeDraft(previous, next));
   };
-  const edit = (key: 'label'|'x'|'y'|'width'|'height', value: number | string | null) => {
+  const edit = (key: 'description'|'label'|'x'|'y'|'width'|'height', value: number | string | null) => {
     if (value === null || selected < 0) return;
     const box = boxes[selected];
     if (!box) return;
@@ -674,7 +674,10 @@ export default function DetectionWorkspace({initial,cropLabels,imageView,setImag
           {(boxes[selected].labels?.length ?? 0) > 1 && <div>标签 {boxes[selected].labels?.join('、')}</div>}
           {Object.entries(boxes[selected].attributes ?? {}).map(([name,value]) =>
             <div key={name} style={{overflowWrap:'anywhere'}}>{name} · {value || '未提供'}</div>)}
-          {boxes[selected].description && <div style={{whiteSpace:'pre-wrap',overflowWrap:'anywhere'}}>{boxes[selected].description}</div>}
+          {boxes[selected].description !== undefined && boxes[selected].keypoints?.length === 4 ?
+            <Input aria-label="车牌识别文本" placeholder="核对车牌号" disabled={readonly || busy || drawing}
+              value={boxes[selected].description} onChange={event => edit('description',event.target.value)}/> :
+            boxes[selected].description && <div style={{whiteSpace:'pre-wrap',overflowWrap:'anywhere'}}>{boxes[selected].description}</div>}
           {boxes[selected].keypoints?.map(point => <Space key={point.name} wrap>
             <span>{point.name} · {point.visibility ? `(${point.x.toFixed(1)}, ${point.y.toFixed(1)})` : '未标注'}</span>
             <Select aria-label={`${point.name} 可见性`} size="small" value={point.visibility} disabled={readonly||busy||drawing||!point.visibility||!keypoints.includes(point.name)}

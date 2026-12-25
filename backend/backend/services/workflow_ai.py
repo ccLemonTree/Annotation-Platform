@@ -141,7 +141,8 @@ HELMET_ATTRIBUTE_EXAMPLE = {
 
 
 WORKFLOW_NODE_GUIDE = '''【平台支持的节点 operation】
-一、平台内置功能节点（零模型消耗、极速确定性执行，model_id 必须为 null，优先选用）：
+一、平台内置功能节点（model_id 必须为 null，车牌识别使用专用 GPU 服务）：
+0. "plate_ocr"：车牌四角点检测和号码识别，内置 YOLO26-Pose + PP-OCRv6，无需 model_id。输入车辆裁剪图，输出待审核标注，保留已有标注。整图先 crop 车辆。检测项目 labels 仅填一个车牌类别，描述项目留空。
 1. "img_filter"（图像基础规则过滤）：配置字段 img_filter_config: {min_width?, max_width?, min_height?, max_height?, min_short_edge?, min_long_edge?, min_aspect_ratio?, max_aspect_ratio?, min_sharpness?(清晰度推荐 60~120), min_brightness?(防黑屏推荐 15), max_brightness?(防过曝推荐 245), dedup_phash_distance?(近重复去重推荐 4~6)}（至少填一项）
 2. "box_clean"（检测框规则清洗）：配置字段 box_clean_config: {min_box_width:0, min_box_height:0, min_area_ratio:0, max_area_ratio:1, edge_margin_px:0, keep_labels:[], drop_labels:[], rename_map:{}, nms_iou_threshold:null(如 0.5), pass_when_empty:false, save_boxes:true}
 3. "img_transform"（图像变换与脱敏）：配置字段 img_transform_config: {roi_mode:"none"|"ratio"|"pixels", roi_ratio:[left,top,right,bottom](0~1), roi_margins_px:[左,上,右,下], blur_labels:[], blur_all_boxes:false, blur_radius:18}

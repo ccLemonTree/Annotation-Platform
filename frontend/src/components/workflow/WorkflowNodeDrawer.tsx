@@ -313,6 +313,15 @@ export default function WorkflowNodeDrawer({
         <Divider style={{ margin: '4px 0' }} />
 
         {/* === 1. 模型推理节点配置 === */}
+        {op === 'plate_ocr' && <>
+          <Alert type="info" showIcon title="YOLO26-Pose + PP-OCRv6 · 嘉善移动 167"
+            description="建议输入车辆裁剪图。检测项目写入车牌框、四角点和号码，描述项目写入识别文本。已有标注保持不变，未检出不生成负样本。候选号码须人工复核。"/>
+          <label>检测项目车牌类别
+            <Input value={step.labels?.[0] ?? ''} placeholder="默认使用「车牌」" disabled={disabled}
+              onChange={e => onUpdateStep({...step, labels: e.target.value ? [e.target.value] : []})}/>
+          </label>
+          <Typography.Text type="secondary">检测项目请按左上、右上、右下、左下顺序设置四个关键点。</Typography.Text>
+        </>}
         {isModelOp && (
           <Space orientation="vertical" size="middle" style={{ width: '100%' }}>
             <div>

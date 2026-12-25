@@ -14,6 +14,7 @@ export const WORKFLOW_OPERATIONS: Record<WorkflowOperation, string> = {
   classify: '大模型图片分类',
   attributes: '目标属性分析',
   branch: '条件分流',
+  plate_ocr: '车牌识别（四角点 + OCR）',
   img_filter: '图像基础规则过滤',
   box_clean: '检测框规则清洗',
   img_transform: '图像变换与脱敏',
@@ -42,8 +43,9 @@ export const CATEGORY_LABELS: Record<NodeCategory, string> = {
 
 export const NODE_MENU_GROUPS: { group: string; items: { operation: WorkflowOperation; label: string; hint: string }[] }[] = [
   {
-    group: '内置功能（零代码 · 极速规则）',
+    group: '内置功能',
     items: [
+      { operation: 'plate_ocr', label: '车牌识别（四角点 + OCR）', hint: '车辆裁剪图 → 车牌四角点与号码，写入待审核标注' },
       { operation: 'img_filter', label: '图像基础规则过滤', hint: '按分辨率、清晰度、亮度或 pHash 去重筛图' },
       { operation: 'branch', label: '条件分流', hint: '按图片分类、裁剪类别、目标框数或属性值路由' },
       { operation: 'box_clean', label: '检测框规则清洗', hint: '按尺寸/面积占比、边缘截断、重命名或 NMS 清洗框' },
@@ -164,6 +166,7 @@ export function workflowModels(operation:WorkflowOperation, models:ModelService[
 export function createDefaultStep(operation: WorkflowOperation, existing: WorkflowStep[], models: ModelService[] = [], classificationLabels?: string[]): WorkflowStep {
   const node_key = nextNodeKey(existing);
   const title = WORKFLOW_OPERATIONS[operation];
+  if (operation === 'plate_ocr') return { node_key, title, operation };
   if (operation === 'branch') {
     return {
       node_key,
@@ -294,6 +297,7 @@ export function summarizeStep(step: WorkflowStep, models: ModelService[]): { sub
     const branches = step.branch_config?.branches || [];
     return { subtitle: branches.length ? `${branches.length} 条条件分支 + 默认兜底` : '未配置分支', warning: branches.length ? undefined : '请添加条件' };
   }
+  if (op === 'plate_ocr') return { subtitle: 'YOLO26-Pose + PP-OCRv6' };
   if (op === 'img_filter') {
     const cfg = step.img_filter_config || {};
     const parts: string[] = [];

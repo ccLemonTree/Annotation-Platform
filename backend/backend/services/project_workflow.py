@@ -61,10 +61,10 @@ def output_ids(db, job, *, pending_review=False):
     items = select(ProjectWorkItem.asset_id).where(
         ProjectWorkItem.job_id.in_(batch_jobs(job)), ProjectWorkItem.status == 'completed',
     )
-    if pending_review and job.operation in ('preannotate', 'preannotate_keypoints'):
+    if pending_review and job.operation in ('plate_ocr', 'preannotate', 'preannotate_keypoints'):
         # A completed item may have skipped inference or preserved a different annotation version.
         from models import Annotation
-        field = 'annotation_id' if job.operation == 'preannotate_keypoints' else 'source_annotation_id'
+        field = 'annotation_id' if job.operation != 'preannotate' else 'source_annotation_id'
         written = ProjectWorkItem.result[field].as_string()
         if db.bind.dialect.name == 'sqlite':
             written = func.replace(written, '-', '')
@@ -295,6 +295,10 @@ async def create(db, project, request, user_id):
                 'workflow_previous': str(steps[-1].id) if steps and request.edges is None else None,
             },
         )
+        if step.operation == 'plate_ocr':
+            from services.plate_ocr import plate_options
+            job.options.update(plate_options(project, step.labels))
+            model['config']['name'] = 'YOLO26-Pose + PP-OCRv6'
         if step.operation == 'preannotate_keypoints':
             from services.keypoint_preannotation import workflow_keypoint_names
             job.options['project_keypoints'] = workflow_keypoint_names(project, step.keypoint_names, protocol)

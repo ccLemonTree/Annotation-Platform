@@ -14,10 +14,10 @@ class WorkFollowUploads(FollowUploads):
 
 FOLLOW_UPLOAD_OPERATIONS = ('crop', 'caption', 'index', 'detect_attributes', 'attributes', 'quality')
 MODEL_WORKFLOW_OPERATIONS = ('crop', 'detect', 'preannotate', 'preannotate_keypoints', 'ai_review', 'filter', 'quality', 'caption', 'classify', 'attributes')
-BUILTIN_WORKFLOW_OPERATIONS = ('branch', 'img_filter', 'box_clean', 'img_transform', 'script')
+BUILTIN_WORKFLOW_OPERATIONS = ('plate_ocr', 'branch', 'img_filter', 'box_clean', 'img_transform', 'script')
 WorkflowOperationType = Literal[
     'crop', 'detect', 'preannotate', 'preannotate_keypoints', 'ai_review', 'filter', 'quality', 'caption', 'classify', 'attributes',
-    'branch', 'img_filter', 'box_clean', 'img_transform', 'script',
+    'plate_ocr', 'branch', 'img_filter', 'box_clean', 'img_transform', 'script',
 ]
 
 OPERATION_TITLES: dict[str, str] = {
@@ -32,6 +32,7 @@ OPERATION_TITLES: dict[str, str] = {
     'classify': '大模型图片分类',
     'attributes': '目标属性分析',
     'branch': '条件分流',
+    'plate_ocr': '车牌识别（四角点 + OCR）',
     'img_filter': '图像基础规则过滤',
     'box_clean': '检测框规则清洗',
     'img_transform': '图像变换与脱敏',
@@ -273,8 +274,11 @@ class WorkflowStep(BaseModel):
                 'box_clean': 'box_clean_config',
                 'img_transform': 'img_transform_config',
                 'script': 'script_config',
+                'plate_ocr': None,
             }[self.operation]
-            if getattr(self, required_field) is None:
+            if self.operation == 'plate_ocr' and len(self.labels) > 1:
+                raise ValueError('车牌识别只支持一个车牌类别')
+            if required_field and getattr(self, required_field) is None:
                 raise ValueError(f'请完善「{self.title or OPERATION_TITLES[self.operation]}」节点的规则或脚本配置')
 
         if (self.attribute_prompt or self.review_attributes) and self.operation != 'attributes':

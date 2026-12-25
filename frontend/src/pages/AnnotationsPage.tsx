@@ -98,15 +98,15 @@ export default function AnnotationsPage() {
   useEffect(() => {
     let active = true;
     setBatches([]); setBatchError(false);
-    if (!projectId || !reviewing || kind !== 'detection') return;
+    if (!projectId || !reviewing || !kind) return;
     getPreannotationBatches(projectId).then(items => { if (active) setBatches(items); })
       .catch(() => { if (active) setBatchError(true); });
     return () => { active = false; };
   }, [projectId, reviewing, kind, reload]);
   const selectedBatch = batches.find(batch => batch.id === workJobId);
   const chooseBatch = (id?: string) => {
-    if (!projectId) return;
-    const next = new URLSearchParams({ project_id: projectId, kind: 'detection', review_status: 'pending' });
+    if (!projectId || !kind) return;
+    const next = new URLSearchParams({ project_id: projectId, kind, review_status: 'pending' });
     if (id) next.set('work_job_id', id);
     if (imageKind) next.set('image_kind',imageKind);
     setParams(next);
@@ -255,12 +255,12 @@ export default function AnnotationsPage() {
             {project.task_type==='vector'&&<Link to={`/annotate/project/${project.id}`}>向量匹配标注</Link>}
             {status!=='pending'&&<Link to={reviewLink(false)}>查看待审核 →</Link>}
             {reviewing&&kind==='detection'&&<Link to={reviewLink(!aiPending)}>{aiPending?'返回全部待审核':'AI转交待审'}</Link>}
-            {reviewing && kind === 'detection' && <>
+            {reviewing && (kind === 'detection' || batches.length > 0) && <>
               <Select aria-label="AI 预标注批次" placeholder="选择 AI 预标注批次" allowClear showSearch
                 optionFilterProp="label" style={{width:320,maxWidth:'100%'}} value={selectedBatch?.id}
                 onChange={chooseBatch} notFoundContent="暂无 AI 预标注批次"
                 options={batches.map(batch => ({value:batch.id,label:[
-                  batch.name, batch.operation==='preannotate_keypoints'?'关键点预标注':'检测预标注',
+                  batch.name, batch.operation==='plate_ocr'?'车牌识别':batch.operation==='preannotate_keypoints'?'关键点预标注':'检测预标注',
                   new Date(batch.created_at).toLocaleString('zh-CN'),
                 ].filter(Boolean).join(' · ')}))} />
               <Button loading={loading} onClick={() => setReload(n=>n+1)}>刷新结果</Button>

@@ -4,7 +4,7 @@ import apiClient from './client';
 export interface PreannotationBatch {
   id: string;
   name: string | null;
-  operation: 'preannotate' | 'preannotate_keypoints';
+  operation: 'preannotate' | 'preannotate_keypoints' | 'plate_ocr';
   created_at: string;
 }
 

@@ -17,7 +17,7 @@ export function inputDescription(filter?:WorkflowInputFilter) {
 
 export type Operation = 'crop' | 'caption' | 'index' | 'detect_attributes' | 'attributes' | 'quality';
 export type ModelWorkflowOperation = 'crop' | 'detect' | 'preannotate' | 'preannotate_keypoints' | 'ai_review' | 'filter' | 'quality' | 'caption' | 'classify' | 'attributes';
-export type BuiltinWorkflowOperation = 'branch' | 'img_filter' | 'box_clean' | 'img_transform' | 'script';
+export type BuiltinWorkflowOperation = 'plate_ocr' | 'branch' | 'img_filter' | 'box_clean' | 'img_transform' | 'script';
 export type WorkflowOperation = ModelWorkflowOperation | BuiltinWorkflowOperation;
 
 export interface BranchCase {

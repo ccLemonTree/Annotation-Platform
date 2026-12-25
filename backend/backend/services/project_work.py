@@ -935,7 +935,10 @@ async def _finish(sessions,work,result,error):
             write_image=work['options'].get('save_attributes') or work['options'].get('save_description')
             if work['operation'] not in ('crop','detect_attributes') and not work['options'].get('workflow_id'):
                 require_annotation_asset(project,asset)
-            if work['operation']=='quality':
+            if work['operation']=='plate_ocr':
+                from services.plate_ocr import save_plates
+                await save_plates(db, project, asset, work, result)
+            elif work['operation']=='quality':
                 from services.image_quality import validate_result
                 result=validate_result(result)
                 previous=await db.scalar(select(Annotation).where(Annotation.asset_id==asset.id,Annotation.is_latest.is_(True)))
@@ -1307,14 +1310,17 @@ async def process_one(sessions,client):
             if result is not None:
                 await finish(sessions,work,result,None)
                 return True
-            if work['operation'] in ('branch', 'img_filter', 'box_clean', 'img_transform', 'script'):
+            if work['operation'] in ('plate_ocr', 'branch', 'img_filter', 'box_clean', 'img_transform', 'script'):
                 from services import workflow_builtins as builtins
                 from services.script_sandbox import run_script
                 ann_data = work.get('annotation_data') or {}
                 boxes = ann_data.get('boxes') or []
                 attrs = ann_data.get('attributes') or {}
                 desc = ann_data.get('description') or ''
-                if work['operation'] == 'branch':
+                if work['operation'] == 'plate_ocr':
+                    from services.plate_ocr import recognize
+                    result = await recognize(content, width, height, options)
+                elif work['operation'] == 'branch':
                     result = builtins.execute_branch(width=width, height=height, crop_label=asset_meta['crop_label'],
                                                      boxes=boxes, attributes=attrs, config=options['branch_config'],
                                                      classification_labels=ann_data.get('labels') or [])

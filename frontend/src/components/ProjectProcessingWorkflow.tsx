@@ -615,7 +615,7 @@ export default function ProjectProcessingWorkflow({
 
   const resultLink = (job: WorkJob) => {
     const search = new URLSearchParams({ work_job_id: job.id });
-    const kind = resultKind(job.operation);
+    const kind = job.operation === 'plate_ocr' ? (project.task_type === 'detection' ? 'detection' : 'image') : resultKind(job.operation);
     if (kind) search.set('kind', kind);
     if (job.operation === 'crop' || job.operation === 'img_transform') search.set('image_kind', 'crops');
     return `/projects/${projectId}/images?${search}`;
@@ -1107,7 +1107,7 @@ export default function ProjectProcessingWorkflow({
                 title: '图片',
                 dataIndex: 'original_name',
                 render: (name, item) => {
-                  const kind = resultKind(details?.operation);
+                  const kind = details?.operation === 'plate_ocr' ? (project.task_type === 'detection' ? 'detection' : 'image') : resultKind(details?.operation);
                   if (!item.asset_id || !kind || !details || item.result?.attribute_skipped || (kind === 'image' && item.status !== 'completed')) {
                     return name;
                   }

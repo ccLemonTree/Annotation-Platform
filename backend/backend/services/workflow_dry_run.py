@@ -63,6 +63,8 @@ async def run_dry_run(db, project, request: WorkflowDryRunRequest) -> dict:
         )).all()
     }
 
+    from services.plate_ocr import plate_options, recognize
+    plates = {key: plate_options(project, step.labels) for key, step in by_key.items() if step.operation == 'plate_ocr'}
     snapshots: dict[str, dict] = {}
     classifications = {}
     keypoint_definitions = {}
@@ -135,7 +137,15 @@ async def run_dry_run(db, project, request: WorkflowDryRunRequest) -> dict:
                     op = step.operation
                     width, height = sim['width'], sim['height']
                     content = sim['content']
-                    if op == 'branch':
+                    if op == 'plate_ocr':
+                        res = await recognize(content, width, height, plates[node_key])
+                        next_sim = sim if sim.get('has_annotation') or not res['annotation'] else {
+                            **sim, **res['annotation'], 'has_annotation': True, 'annotation_source': 'auto'}
+                        routed_outputs.append(({'default'}, [next_sim]))
+                        item_summaries.append({'name': sim['original_name'], 'passed': True, 'reason': res['reason'],
+                                               'plates': res['plates'], 'boxes': res['boxes'],
+                                               'preview_url': _preview_data_url(content), 'width': width, 'height': height})
+                    elif op == 'branch':
                         res = builtins.execute_branch(
                             width=width, height=height, crop_label=sim['crop_label'],
                             boxes=sim['boxes'], attributes=sim['attributes'],

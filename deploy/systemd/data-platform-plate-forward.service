@@ -1,0 +1,15 @@
+[Unit]
+Description=Plate OCR loopback forward via Jiashan 133 to 167
+After=network-online.target docker.service
+Wants=network-online.target
+
+[Service]
+WorkingDirectory=/ai/chen/code/workspace/数据管理平台/backend/backend
+ExecStart="/ai/chen/code/workspace/数据管理平台/backend-venv/bin/python" -m scripts.plate_forward
+Restart=always
+RestartSec=10
+KillMode=control-group
+NoNewPrivileges=true
+
+[Install]
+WantedBy=multi-user.target
