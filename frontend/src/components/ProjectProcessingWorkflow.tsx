@@ -45,6 +45,8 @@ import {
   followWorkUploads,
   getWork,
   getWorkflowHistoryConfig,
+  getWorkflowOutlines,
+  type WorkflowOutline,
   getWorkflows,
   getWorkflowSources,
   type WorkflowSource,
@@ -70,6 +72,15 @@ const running = (job: WorkJob) => !!(job.counts.pending || job.counts.running ||
 const needsManualRetry = (job: WorkJob) => (job.counts.failed || 0) > (job.retrying_count || 0) || !!job.counts.cancelled;
 const waitingToStart = (job: WorkJob) => job.workflow_started === false && !job.workflow_cancelled;
 const completedResults = (job: WorkJob) => (job.counts.completed || 0) - (job.attribute_skipped_count || 0);
+function progressRate(job:WorkJob, perMinute:number) {
+  if(!perMinute||!running(job))return null;
+  const left=(job.counts.pending||0)+(job.counts.running||0)+(job.retrying_count||0);
+  const seconds=Math.ceil(left*60/perMinute);
+  const eta=seconds<60?`${seconds} 秒`:seconds<3600?`${Math.ceil(seconds/60)} 分钟`:`${(seconds/3600).toFixed(1)} 小时`;
+  return <div className="workspace-help" title="按最近两次刷新间完成的图片数估算，不含后续新增图片">
+    {perMinute.toFixed(1)} 张/分钟 · 当前队列预计剩余 {eta}
+  </div>;
+}
 const resultCount = (job: WorkJob) =>
   job.operation === 'quality'
     ? job.passed_count || 0
@@ -283,10 +294,14 @@ export default function ProjectProcessingWorkflow({
   type SourcePage=Awaited<ReturnType<typeof getWorkflowSources>>;
   const sourceCache=useRef(new Map<string,{expires:number;result:SourcePage;counts?:Promise<SourcePage>}>());
   const needsSource = !!sourceJobId && pinned?.id!==sourceJobId;
-  const [runs, setRuns] = useState<WorkflowRun[]>([]);
+  const [progress, setProgress] = useState<WorkflowRun[]>();
+  const [rates,setRates]=useState<Record<string,number>>({});
+  const runs=progress??[];
+  const [outlines,setOutlines]=useState<WorkflowOutline[]>();
+  const [progressError,setProgressError]=useState('');
   const [page, setPage] = useState(1);
   const [revision, setRevision] = useState(0);
-  const [configRun, setConfigRun] = useState<WorkflowRun>();
+  const [configRun, setConfigRun] = useState<Pick<WorkflowRun,'id'|'name'>>();
   const [historyConfig, setHistoryConfig] = useState<WorkflowHistoryConfig>();
   const [configError, setConfigError] = useState('');
   const [error, setError] = useState('');
@@ -480,34 +495,80 @@ export default function ProjectProcessingWorkflow({
 
   useEffect(() => { if (history && visible) setPage(1); }, [history, visible]);
 
+  useEffect(()=>{
+    if(!history||!visible)return;
+    const controller=new AbortController();
+    setProgress(undefined);
+    setOutlines(undefined);
+    setProgressError('');
+    getWorkflowOutlines(projectId,page,controller.signal)
+      .then(rows=>{if(!controller.signal.aborted)setOutlines(rows);})
+      .catch(()=>{/* The full history request also supplies the list and handles errors. */});
+    return ()=>controller.abort();
+  },[projectId,page,history,visible]);
+
   useEffect(() => {
     if (!history || !visible) return;
+    const controller=new AbortController();
     let active = true, pending = false, shouldPoll = true;
+    let previous: Map<string,number>|undefined;
+    let sampledAt=0;
     const read = async () => {
       if (pending) return;
       pending = true;
       try {
-        const rows = await getWorkflows(projectId, page);
-        if (active) setRuns(rows);
+        const rows = await getWorkflows(projectId, page,controller.signal);
+        if (!active)return;
+        const now=performance.now();
+        const elapsed=now-sampledAt;
+        const current=new Map<string,number>();
+        const speeds:Record<string,number>={};
+        for(const run of rows)for(const job of run.steps){
+          const done=job.counts.completed||0;
+          const before=previous?.get(job.id);
+          if(before!==undefined&&done>before&&elapsed>=1000&&elapsed<120000)
+            speeds[job.id]=(done-before)*60000/elapsed;
+          current.set(job.id,done);
+        }
+        previous=current;
+        sampledAt=now;
+        setRates(speeds);
+        setProgress(rows);
+        setProgressError('');
         shouldPoll = rows.some(
           run =>
             run.steps.some(job => running(job) || job.follow_uploads) ||
             (run.steps.some(waitingToStart) && !run.steps.some(job => job.counts.failed || job.counts.cancelled)),
         );
-        if (openJob) {
-          const detail = await getWork(projectId, openJob, detailPage);
-          if (active) setDetails(detail);
-        }
       } catch (cause) {
-        if (active) setError(errorText(cause));
+        if (active) setProgressError(errorText(cause));
       } finally {
         pending = false;
       }
     };
     void read();
     const timer = setInterval(() => { if (shouldPoll && !document.hidden) void read(); }, 3500);
-    return () => { active = false; clearInterval(timer); };
-  }, [projectId, page, revision, openJob, detailPage, history, visible]);
+    return () => { active = false; controller.abort(); clearInterval(timer); };
+  }, [projectId, page, revision, history, visible]);
+
+  useEffect(()=>{
+    if(!history||!visible||!openJob)return;
+    let active=true,pending=false,shouldPoll=true;
+    const read=async()=>{
+      if(pending||document.hidden)return;
+      pending=true;
+      try{
+        const detail=await getWork(projectId,openJob,detailPage);
+        shouldPoll=running(detail)||!!detail.follow_uploads||waitingToStart(detail);
+        if(active)setDetails(detail);
+      }catch(cause){
+        if(active)setError(errorText(cause));
+      }finally{pending=false;}
+    };
+    void read();
+    const timer=setInterval(()=>{if(shouldPoll)void read();},3500);
+    return ()=>{active=false;clearInterval(timer);};
+  }, [projectId, revision, openJob, detailPage, history, visible]);
 
   useEffect(() => {
     if (!configRun) return;
@@ -948,8 +1009,21 @@ export default function ProjectProcessingWorkflow({
           title="工作流记录"
           size="small"
         >
-          {!runs.length && <p className="workspace-help">暂无工作流记录</p>}
+          {progressError&&<Alert type="warning" showIcon title={`工作流进度读取失败：${progressError}`}
+            action={<Button size="small" onClick={()=>setRevision(v=>v+1)}>重试</Button>}/>}
+          {progress===undefined&&!progressError&&<p className="workspace-help">
+            {outlines?.length?'正在统计各步骤进度…':'正在读取工作流记录…'}
+          </p>}
+          {progress?.length===0&&<p className="workspace-help">暂无工作流记录</p>}
           <Space orientation="vertical" style={{ width: '100%' }}>
+            {progress===undefined&&outlines?.map(run=>(
+              <Card key={run.id} size="small" extra={workflowTime(run.created_at)}
+                title={<Button type="link" size="small" style={{paddingInline:0}} onClick={()=>{
+                  setHistoryConfig(undefined);setConfigError('');setConfigRun(run);
+                }}>{run.name}</Button>}>
+                {run.steps.join(' → ')}
+              </Card>
+            ))}
             {runs.map(run => (
               <Card
                 key={run.id}
@@ -1060,9 +1134,7 @@ export default function ProjectProcessingWorkflow({
                           !job.workflow_cancelled &&
                           (waitingToStart(job) || run.steps.slice(0, index).some(step => running(step) || step.follow_uploads));
                         const status = active
-                          ? job.counts.pending || job.counts.running
-                            ? '处理中'
-                            : '等待自动重试'
+                          ? job.counts.running ? '执行中' : job.counts.pending ? '排队中' : '等待自动重试'
                           : cancelled
                             ? '已取消'
                             : needsRetry
@@ -1079,8 +1151,10 @@ export default function ProjectProcessingWorkflow({
                             <Tag color={active ? 'processing' : cancelled ? 'default' : needsRetry ? 'error' : waiting || job.follow_uploads ? 'processing' : 'success'}>
                               {status}
                             </Tag>
-                            <span>
+                            <div>
                               完成 {completedResults(job)} / {job.total}
+                              {job.counts.running ? ` · 执行中 ${job.counts.running}` : ''}
+                              {job.counts.pending ? ` · 排队 ${job.counts.pending}` : ''}
                               {job.attribute_skipped_count ? ` · 跳过 ${job.attribute_skipped_count}` : ''}
                               {job.quality_counts
                                 ? ` · 合格 ${job.quality_counts.passed} · 已删除 ${job.quality_counts.deleted}`
@@ -1091,7 +1165,8 @@ export default function ProjectProcessingWorkflow({
                               {(job.counts.failed || 0) > (job.retrying_count || 0)
                                 ? ` · 失败 ${(job.counts.failed || 0) - (job.retrying_count || 0)}`
                                 : ''}
-                            </span>
+                              {progressRate(job,rates[job.id])}
+                            </div>
                           </Space>
                         );
                       },
@@ -1133,7 +1208,7 @@ export default function ProjectProcessingWorkflow({
               </Card>
             ))}
           </Space>
-          <CursorPager page={page} hasMore={runs.length >= 10}
+          <CursorPager page={page} hasMore={(progress?.length??outlines?.length??0) >= 10}
             onPrev={() => setPage(value => value - 1)} onNext={() => setPage(value => value + 1)} />
         </Card>
       )}

@@ -1,3 +1,6 @@
+import asyncio
+from datetime import datetime
+
 import httpx
 import pytest
 from sqlalchemy import select
@@ -5,6 +8,53 @@ from sqlalchemy import select
 from models import Annotation, ProjectWorkItem
 from services import plate_ocr, project_work
 from tests.test_project_work import work_env  # noqa: F401
+
+
+@pytest.mark.asyncio
+async def test_plate_runs_while_older_crop_is_busy(work_env, monkeypatch):
+    import hashlib
+    from io import BytesIO
+    from PIL import Image
+    from models import Asset
+    from services.storage import get_storage
+    from schemas.project_work import WorkflowCreate
+    from services import project_workflow
+    env = work_env
+    env.project.task_type = 'caption'
+    data = BytesIO()
+    Image.new('RGB', (64,48), 'blue').save(data, 'PNG')
+    raw = data.getvalue()
+    other = Asset(project_id=env.project.id,original_name='next.png',blob_path='next.png',
+                  content_hash=hashlib.sha256(raw).hexdigest(),file_size=len(raw),width=64,height=48,source_type='upload')
+    await get_storage().save_file(BytesIO(raw),other.blob_path)
+    env.db.add(other)
+    await env.db.commit()
+    crop, = await project_workflow.create(env.db,env.project,WorkflowCreate(
+        follow_uploads=True,steps=[dict(operation='crop',model_id=env.models[0].id)]),env.user.id)
+    crop.created_at = datetime(2025,1,1)
+    await env.db.commit()
+    await project_workflow.create(env.db,env.project,WorkflowCreate(
+        steps=[dict(operation='plate_ocr')]),env.user.id)
+    started, release, recognized = asyncio.Event(), asyncio.Event(), asyncio.Event()
+    async def slow(*args, **kwargs):
+        started.set()
+        await release.wait()
+        return {'boxes':[]}
+    async def ocr(*args):
+        recognized.set()
+        return {'plates':[], 'annotation':None}
+    monkeypatch.setattr(project_work,'infer',slow)
+    monkeypatch.setattr(plate_ocr,'recognize',ocr)
+    scheduler = project_work.WorkScheduler()
+    async with httpx.AsyncClient() as http:
+        tasks = [asyncio.create_task(project_work.process_one(env.sessions,http,scheduler))]
+        try:
+            await asyncio.wait_for(started.wait(),3)
+            tasks.append(asyncio.create_task(project_work.process_one(env.sessions,http,scheduler)))
+            await asyncio.wait_for(recognized.wait(),3)
+        finally:
+            release.set()
+            await asyncio.gather(*tasks)
 
 
 def prediction():

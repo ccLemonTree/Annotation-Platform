@@ -304,7 +304,11 @@ export async function getWorkflowSources(id:string,page:number,q:string,selected
       timeout:lightweight?30000:90000,skipErrorToast:true})).data;
 }
 export const getWorkJobs = async (id: string, page = 1, crops_only = false): Promise<WorkJob[]> => (await apiClient.get(base(id) + '/work/jobs', { params: { page, roots_only: true, crops_only } })).data;
-export const getWorkflows = async (id: string, page = 1): Promise<WorkflowRun[]> => (await apiClient.get(base(id) + '/work/workflows', { params: { page }, skipErrorToast: true })).data;
+export interface WorkflowOutline { id:string; name:string; created_at:string; steps:string[] }
+export const getWorkflowOutlines = async (id:string, page:number, signal:AbortSignal): Promise<WorkflowOutline[]> =>
+  (await apiClient.get(base(id) + '/work/workflows', { params:{page, lightweight:true}, signal, skipErrorToast:true })).data;
+export const getWorkflows = async (id: string, page = 1, signal?:AbortSignal): Promise<WorkflowRun[]> =>
+  (await apiClient.get(base(id) + '/work/workflows', { params: { page }, signal, timeout:90000, skipErrorToast: true })).data;
 export const getWorkflowHistoryConfig = async (id: string, workflow: string): Promise<WorkflowHistoryConfig> =>
   (await apiClient.get(base(id) + `/work/workflows/${workflow}`, { skipErrorToast: true })).data;
 export const deleteWorkflow = async (id: string, workflow: string): Promise<void> => {

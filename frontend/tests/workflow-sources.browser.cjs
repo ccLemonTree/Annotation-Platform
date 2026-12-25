@@ -12,6 +12,7 @@ const { chromium } = require(process.env.PLAYWRIGHT_MODULE || 'playwright');
       workflow_id: 'flow', workflow_name: '历史工作流', step: 1, created_at: '2026-12-20T00:00:00Z',
       output_count: null, target_labels: [] };
     let menus = 0, counts = 0, selected = 0;
+    let pendingProgress, poll = 0;
     await page.addInitScript(() => localStorage.setItem('token', 'synthetic-ui-only'));
     await page.route('**/*', route => {
       const { origin, pathname, searchParams } = new URL(route.request().url());
@@ -25,6 +26,18 @@ const { chromium } = require(process.env.PLAYWRIGHT_MODULE || 'playwright');
         return json([{ id: 'plate', name: '车牌测试模板', steps: [{ operation: 'plate_ocr' }] }]);
       if (pathname.endsWith('/work/workflows') && route.request().method() === 'POST')
         return json({ id: 'synthetic-run' });
+      if (pathname.endsWith('/work/workflows')) {
+        if (searchParams.get('lightweight') === 'true')
+          return json([{ id: 'synthetic-run', name: '新建车牌任务', created_at: source.created_at, steps: ['四角点识别'] }]);
+        if (poll++ > 0) {
+          const counts = poll === 2 ? { pending: 6082 } : { completed: 10, running: 2, pending: 6070 };
+          return json([{ id: 'synthetic-run', name: '新建车牌任务', steps: [{
+            id: 'plate', operation: 'plate_ocr', total: 6082, counts, created_at: source.created_at
+          }] }]);
+        }
+        pendingProgress = route;
+        return;
+      }
       if (pathname === '/api/projects/synthetic')
         return json({ id: 'synthetic', project_name: '隔离项目', task_type: 'detection' });
       if (pathname === '/api/assets') return route.fulfill({
@@ -68,6 +81,17 @@ const { chromium } = require(process.env.PLAYWRIGHT_MODULE || 'playwright');
     const body = (await submitted).postDataJSON();
     assert.equal(body.source_job_id, source.id);
     assert.equal(body.steps[0].operation, 'plate_ocr');
+    await page.getByText('新建车牌任务').waitFor();
+    await page.getByText('四角点识别').waitFor();
+    assert.equal(await page.getByText('暂无工作流记录').count(), 0);
+    await pendingProgress.fulfill({ status: 503, json: { detail: '模拟统计失败' } });
+    await page.getByText(/工作流进度读取失败/).waitFor();
+    assert(await page.getByText('新建车牌任务').isVisible());
+    assert.equal(await page.getByText('暂无工作流记录').count(), 0);
+    await page.getByRole('button', { name: /重\s*试/ }).first().click();
+    await page.getByText('排队中', { exact: true }).waitFor();
+    await page.getByText('执行中', { exact: true }).waitFor();
+    await page.getByText(/张.*分钟.*当前队列预计剩余/).first().waitFor();
   } finally {
     await browser.close();
   }

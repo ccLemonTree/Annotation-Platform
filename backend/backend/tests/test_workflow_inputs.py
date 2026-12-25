@@ -226,6 +226,13 @@ async def test_reusable_sources_match_result_images_and_filters(client, auth_hea
     item(hidden,env.asset,{'asset_ids':[str(other.id)]})
     await env.db.commit()
     base=f'/api/projects/{env.project.id}/work'
+    from unittest.mock import patch
+    with patch('services.project_work.summaries',side_effect=AssertionError('unexpected progress scan')):
+        preview=client.get(base+'/workflows?lightweight=true',headers=auth_headers)
+    assert preview.status_code==200 and 'never-return-this' not in preview.text
+    assert preview.json()[0]['id']==root
+    assert preview.json()[0]['steps']==['清晰度过滤','人头预标注','审核佩戴状态','人员裁剪','属性分析','衍生图片']
+    assert client.get(base+'/workflows?lightweight=true&page=2',headers=auth_headers).json()==[]
     res=client.get(base+'/input-sources',headers=auth_headers)
     assert res.status_code==200,res.text
     assert 'never-return-this' not in res.text

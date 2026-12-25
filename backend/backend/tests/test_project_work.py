@@ -13,6 +13,27 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import async_sessionmaker
 
 
+def test_scheduler_rotates_models_and_workflows_without_starvation():
+    from services.project_work import WorkScheduler
+    scheduler = WorkScheduler()
+    def job(i, model, workflow):
+        return SimpleNamespace(id=i,model_id=model,workflow_id=workflow,running=0,
+                               has_pending=True,retry_due=False,operation='filter')
+    rows = [job(i,'a',str(i)) for i in range(35)] + [job(35,'b','b')]
+    def take():
+        row,keys = scheduler.order(rows)[0]
+        scheduler.dispatched(keys)
+        return row.id
+    assert [take() for _ in range(70)] == [i for n in range(35) for i in (n,35)]
+    rows[-1].running = 1
+    assert take() != 35
+    rows[-1].running = 0
+    rows[-1].has_pending = False
+    rows[-1].retry_due = True
+    assert take() == 35
+    assert scheduler.order([]) == [] and not scheduler.last
+
+
 @pytest.mark.parametrize('value',[0,129])
 def test_worker_concurrency_setting_bounds(value):
     from config.settings import Settings
@@ -35,7 +56,7 @@ async def test_worker_bounded_parallelism_and_cancellation(monkeypatch,limit):
     monkeypatch.setattr(service.httpx,'AsyncClient',lambda **kwargs:client_factory(transport=httpx.MockTransport(lambda request:httpx.Response(200)),**kwargs))
     monkeypatch.setattr(service,'settings',SimpleNamespace(PROJECT_WORK_CONCURRENCY=limit),raising=False)
     reached=asyncio.Event();blocked=asyncio.Event();active=0;clients=set()
-    async def process(sessions,client):
+    async def process(sessions,client,scheduler):
         nonlocal active
         active+=1;clients.add(id(client))
         if active==min(limit,6):reached.set()
@@ -74,7 +95,7 @@ async def test_high_concurrency_has_enough_http_connections(monkeypatch):
     server=await asyncio.start_server(respond,'127.0.0.1',0,backlog=256)
     url='http://127.0.0.1:'+str(server.sockets[0].getsockname()[1])
     monkeypatch.setattr(service,'settings',SimpleNamespace(PROJECT_WORK_CONCURRENCY=limit),raising=False)
-    async def process(sessions,client):
+    async def process(sessions,client,scheduler):
         response=await client.get(url);assert response.status_code==200;return True
     monkeypatch.setattr(service,'process_one',process)
     task=asyncio.create_task(service.run_worker(None))
@@ -101,7 +122,7 @@ async def test_worker_uses_fresh_connections_between_batches(monkeypatch):
     server=await asyncio.start_server(respond,'127.0.0.1',0)
     url='http://127.0.0.1:'+str(server.sockets[0].getsockname()[1])
     monkeypatch.setattr(service,'settings',SimpleNamespace(PROJECT_WORK_CONCURRENCY=2),raising=False)
-    async def process(sessions,client):
+    async def process(sessions,client,scheduler):
         nonlocal calls
         if calls>=4:await blocked.wait()
         response=await client.get(url);assert response.status_code==200
@@ -127,7 +148,7 @@ async def test_worker_recovers_only_after_other_requests_finish(monkeypatch):
     monkeypatch.setattr(service.httpx,'AsyncClient',lambda **kwargs:client_factory(transport=httpx.MockTransport(lambda request:httpx.Response(200)),**kwargs))
     monkeypatch.setattr(service,'settings',SimpleNamespace(PROJECT_WORK_CONCURRENCY=4),raising=False)
     started=asyncio.Event();release=asyncio.Event();recovered=asyncio.Event();active=0;calls=0
-    async def process(sessions,client):
+    async def process(sessions,client,scheduler):
         nonlocal active,calls
         calls+=1
         if calls==1:

@@ -10,7 +10,7 @@ from api.deps import get_current_user
 from api.asset_routes import scoped_project
 from models.project_work import ProjectWorkJob, ProjectWorkItem, MatchQuery
 from schemas.project_work import (
-    WorkCreate, WorkFollowUploads, WorkflowCreate, WorkflowStep,
+    WorkCreate, WorkFollowUploads, WorkflowCreate, WorkflowStep, OPERATION_TITLES,
     WorkflowDryRunRequest, WorkflowAiChatRequest, WorkflowAiGenerateRequest, WorkflowAiScriptRequest,
     MatchSearch, MatchJudgment, MatchReview, MatchReviewBatch,
 )
@@ -147,24 +147,33 @@ async def ai_generate_workflow_script(request:WorkflowAiScriptRequest,ctx=Depend
 
 
 @router.get('/{project_id}/work/workflows')
-async def list_workflows(page:int=Query(1,ge=1),ctx=Depends(context)):
+async def list_workflows(page:int=Query(1,ge=1),lightweight:bool=False,ctx=Depends(context)):
     from collections import defaultdict
     db,_,project=ctx
     workflow=ProjectWorkJob.options['workflow_id'].as_string()
     step=ProjectWorkJob.options['workflow_step'].as_integer()
-    roots=(await db.scalars(select(ProjectWorkJob).where(ProjectWorkJob.project_id==project.id,step==0,
+    roots=(await db.execute(select(ProjectWorkJob.id,ProjectWorkJob.created_at,
+        ProjectWorkJob.options['workflow_name'].as_string().label('name')).where(ProjectWorkJob.project_id==project.id,step==0,
         ProjectWorkJob.options['workflow_hidden'].as_boolean().is_not(True))
         .order_by(ProjectWorkJob.created_at.desc(),ProjectWorkJob.id).offset((page-1)*10).limit(10))).all()
     if not roots:
         return []
     root_ids=[str(root.id) for root in roots]
-    all_jobs=(await db.scalars(select(ProjectWorkJob).where(
-        ProjectWorkJob.project_id==project.id,workflow.in_(root_ids)).order_by(step,ProjectWorkJob.id))).all()
-    summary_by_id={row['id']:row for row in await service.summaries(db,all_jobs)}
+    jobs=select(ProjectWorkJob).where(ProjectWorkJob.project_id==project.id,workflow.in_(root_ids),
+        ProjectWorkJob.options['workflow_hidden'].as_boolean().is_not(True)).order_by(step,ProjectWorkJob.id)
     steps_by_workflow=defaultdict(list)
+    if lightweight:
+        for key,title,op in await db.execute(jobs.with_only_columns(workflow,
+                ProjectWorkJob.options['title'].as_string(),ProjectWorkJob.operation)):
+            steps_by_workflow[key].append(title or OPERATION_TITLES.get(op,op))
+        return [dict(id=str(root.id),name=root.name,steps=steps_by_workflow[str(root.id)],
+                     created_at=root.created_at.replace(tzinfo=timezone.utc) if root.created_at.tzinfo is None else root.created_at)
+                for root in roots]
+    all_jobs=(await db.scalars(jobs)).all()
+    summary_by_id={row['id']:row for row in await service.summaries(db,all_jobs)}
     for job in all_jobs:
         steps_by_workflow[job.options['workflow_id']].append(summary_by_id[str(job.id)])
-    return [dict(id=str(root.id),name=root.options['workflow_name'],steps=steps_by_workflow.get(str(root.id),[])) for root in roots]
+    return [dict(id=str(root.id),name=root.name,steps=steps_by_workflow.get(str(root.id),[])) for root in roots]
 
 
 @router.get('/{project_id}/work/workflows/{workflow_id}')

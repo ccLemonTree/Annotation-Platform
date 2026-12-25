@@ -1132,8 +1132,37 @@ def _encode_detection_crops(content,boxes,width,height,work,options,req_labels,l
     return {'crops':crops,'filtered_count':filtered_count,'source_boxes':source_boxes}
 
 
-async def process_one(sessions,client):
-    async with sessions() as db:
+class WorkScheduler:
+    """Single worker process. Serialize claims, never model calls."""
+    def __init__(self):
+        self.lock = asyncio.Lock()
+        self.turn = 0
+        self.last = {}
+
+    def order(self, rows):
+        # Model snapshots share capacity across operations. Built-ins have no model ID.
+        load = defaultdict(int)
+        candidates = []
+        for row in rows:
+            keys = (('model', row.model_id or row.operation),
+                    ('workflow', row.workflow_id or str(row.id)), ('step', row.id))
+            for key in keys:
+                load[key] += row.running or 0
+            if row.has_pending or row.retry_due:
+                candidates.append((row, keys))
+        self.last = {key:self.last.get(key, 0) for key in load}
+        # SQL supplies stable ties, including downstream-first within a pipeline.
+        return sorted(candidates, key=lambda pair: tuple((load[k], self.last[k]) for k in pair[1]))
+
+    def dispatched(self, keys):
+        self.turn += 1
+        for key in keys:
+            self.last[key] = self.turn
+
+
+async def process_one(sessions,client,scheduler=None):
+    scheduler = scheduler or WorkScheduler()
+    async with scheduler.lock, sessions() as db:
         now_ts = int(time())
         is_pg = db.get_bind().dialect.name == 'postgresql'
         active = (
@@ -1172,19 +1201,25 @@ async def process_one(sessions,client):
             workflow_active,
             select(1).where(ProjectWorkItem.job_id == ProjectWorkJob.id, retry_due_cond).exists(),
         )
-        # Step 1: pick prioritized candidate job_ids on small project_work_jobs table.
+        # Include busy models even if their last pending image was just claimed.
+        # Limiting by creation time here would starve models beyond the first page.
         candidates = (await db.execute(
-            select(ProjectWorkJob.id, has_pending.label('has_pending'), workflow_active.label('wf_active'))
+            select(ProjectWorkJob.id, ProjectWorkJob.operation,
+                   ProjectWorkJob.model['id'].as_string().label('model_id'),
+                   ProjectWorkJob.options['workflow_id'].as_string().label('workflow_id'),
+                   active.c.running, has_pending.label('has_pending'), has_retry_due.label('retry_due'))
             .outerjoin(active, active.c.job_id == ProjectWorkJob.id)
             .where(ProjectWorkJob.options['workflow_started'].as_boolean().is_not(False),
-                or_(has_pending, has_retry_due))
-            .order_by(ProjectWorkJob.created_at, func.coalesce(active.c.running, 0), stage.desc(), ProjectWorkJob.id)
-            .limit(32)
+                ProjectWorkJob.options['workflow_cancelled'].as_boolean().is_not(True),
+                ProjectWorkJob.options['queue_deleted'].as_boolean().is_not(True),
+                or_(active.c.running.is_not(None), has_pending, has_retry_due))
+            .order_by(ProjectWorkJob.created_at, stage.desc(), ProjectWorkJob.id)
         )).all()
         # Step 2: claim first unlocked item directly via ix_project_work_claim(status, job_id, id).
         item = None
-        for jid, job_has_pending, wf_active in candidates:
-            if job_has_pending:
+        for candidate, keys in scheduler.order(candidates):
+            jid = candidate.id
+            if candidate.has_pending:
                 item = await db.scalar(
                     select(ProjectWorkItem)
                     .where(ProjectWorkItem.job_id == jid, ProjectWorkItem.status == 'pending')
@@ -1192,7 +1227,7 @@ async def process_one(sessions,client):
                     .with_for_update(skip_locked=True)
                     .limit(1)
                 )
-            if item is None and wf_active:
+            if item is None and candidate.retry_due:
                 item = await db.scalar(
                     select(ProjectWorkItem)
                     .where(ProjectWorkItem.job_id == jid, retry_due_cond)
@@ -1201,6 +1236,7 @@ async def process_one(sessions,client):
                     .limit(1)
                 )
             if item is not None:
+                scheduler.dispatched(keys)
                 break
         if not item:return False
         job=await db.get(ProjectWorkJob,item.job_id);project=await db.get(Project,job.project_id)
@@ -1578,6 +1614,7 @@ async def run_worker(sessions):
         in_flight = 0
         needs_recovery = False
         gate = asyncio.Lock()
+        scheduler = WorkScheduler()
 
         async def _run_recovery_locked():
             nonlocal needs_recovery
@@ -1605,7 +1642,7 @@ async def run_worker(sessions):
                 busy = False
                 failed = False
                 try:
-                    busy = await process_one(sessions, client)
+                    busy = await process_one(sessions, client, scheduler)
                 except asyncio.CancelledError:
                     raise
                 except Exception:
