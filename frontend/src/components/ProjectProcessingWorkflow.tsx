@@ -68,7 +68,8 @@ const errorText = (error: unknown) =>
   isAxiosError(error) && typeof error.response?.data?.detail === 'string'
     ? error.response.data.detail
     : '操作失败，请重试';
-const running = (job: WorkJob) => !!(job.counts.pending || job.counts.running || job.retrying_count);
+const stopped = (job: WorkJob) => !!job.workflow_cancelled && !job.follow_uploads && !!job.counts.pending;
+const running = (job: WorkJob) => !!job.counts.running || (!stopped(job) && !!(job.counts.pending || job.retrying_count));
 const needsManualRetry = (job: WorkJob) => (job.counts.failed || 0) > (job.retrying_count || 0) || !!job.counts.cancelled;
 const waitingToStart = (job: WorkJob) => job.workflow_started === false && !job.workflow_cancelled;
 const completedResults = (job: WorkJob) => (job.counts.completed || 0) - (job.attribute_skipped_count || 0);
@@ -1135,7 +1136,7 @@ export default function ProjectProcessingWorkflow({
                           (waitingToStart(job) || run.steps.slice(0, index).some(step => running(step) || step.follow_uploads));
                         const status = active
                           ? job.counts.running ? '执行中' : job.counts.pending ? '排队中' : '等待自动重试'
-                          : cancelled
+                          : stopped(job) ? '已停止' : cancelled
                             ? '已取消'
                             : needsRetry
                               ? '需重试'
@@ -1148,13 +1149,13 @@ export default function ProjectProcessingWorkflow({
                                     : '已完成';
                         return (
                           <Space wrap>
-                            <Tag color={active ? 'processing' : cancelled ? 'default' : needsRetry ? 'error' : waiting || job.follow_uploads ? 'processing' : 'success'}>
+                            <Tag color={active ? 'processing' : cancelled || stopped(job) ? 'default' : needsRetry ? 'error' : waiting || job.follow_uploads ? 'processing' : 'success'}>
                               {status}
                             </Tag>
                             <div>
                               完成 {completedResults(job)} / {job.total}
                               {job.counts.running ? ` · 执行中 ${job.counts.running}` : ''}
-                              {job.counts.pending ? ` · 排队 ${job.counts.pending}` : ''}
+                              {job.counts.pending ? ` · ${stopped(job) ? '保留队列' : '排队'} ${job.counts.pending}` : ''}
                               {job.attribute_skipped_count ? ` · 跳过 ${job.attribute_skipped_count}` : ''}
                               {job.quality_counts
                                 ? ` · 合格 ${job.quality_counts.passed} · 已删除 ${job.quality_counts.deleted}`
@@ -1195,7 +1196,7 @@ export default function ProjectProcessingWorkflow({
                               <Button type="link" size="small" danger disabled={busy}>取消处理</Button>
                             </Popconfirm>
                           )}
-                          {needsManualRetry(job) && (
+                          {needsManualRetry(job) && !stopped(job) && (
                             <Button type="link" size="small" disabled={busy} onClick={() => void act(() => workAction(projectId, job.id, 'retry'))}>
                               重试
                             </Button>

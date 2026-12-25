@@ -33,6 +33,9 @@ const { chromium } = require(process.env.PLAYWRIGHT_MODULE || 'playwright');
           const counts = poll === 2 ? { pending: 6082 } : { completed: 10, running: 2, pending: 6070 };
           return json([{ id: 'synthetic-run', name: '新建车牌任务', steps: [{
             id: 'plate', operation: 'plate_ocr', total: 6082, counts, created_at: source.created_at
+          }, {
+            id: 'stopped', operation: 'filter', total: 100, counts: { completed: 20, pending: 80 },
+            workflow_cancelled: true, created_at: source.created_at
           }] }]);
         }
         pendingProgress = route;
@@ -90,6 +93,8 @@ const { chromium } = require(process.env.PLAYWRIGHT_MODULE || 'playwright');
     assert.equal(await page.getByText('暂无工作流记录').count(), 0);
     await page.getByRole('button', { name: /重\s*试/ }).first().click();
     await page.getByText('排队中', { exact: true }).waitFor();
+    await page.getByText('已停止', { exact: true }).waitFor();
+    await page.getByText(/保留队列 80/).waitFor();
     await page.getByText('执行中', { exact: true }).waitFor();
     await page.getByText(/张.*分钟.*当前队列预计剩余/).first().waitFor();
   } finally {
