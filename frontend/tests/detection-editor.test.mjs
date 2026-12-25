@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { draftHistory, changeDraft, undoDraft, redoDraft, hitBoxes, duplicatePairs, zoomView, prefillPlate, boxCaption, detectionLabel, labelColor, nextMissingKeypoint } from '../src/components/detectionEditor.ts';
+import { draftHistory, changeDraft, undoDraft, redoDraft, hitBoxes, duplicatePairs, zoomView, plateCorners, fitPlateBox, prefillPlate, boxCaption, detectionLabel, labelColor, nextMissingKeypoint } from '../src/components/detectionEditor.ts';
 
 test('helmet head labels display wearing status without renaming unrelated classes', () => {
   assert.equal(detectionLabel('yolov5head'), '已戴安全帽');
@@ -19,6 +19,20 @@ test('plate captions distinguish candidates from reviewed text without changing 
   assert.equal(boxCaption(manual), 'plate · 浙A12345（待复核）');
   assert.equal(boxCaption({ ...box, plate_review: { ...plate_review, candidates: [] } }), 'plate · 未识别（待复核）');
   assert.equal(boxCaption({ ...b, description: '车辆描述' }), '车');
+});
+
+test('plate outline follows named corners, not the old detector rectangle', () => {
+  const points = [['左上',5,8],['右上',25,4],['右下',28,16],['左下',8,20]]
+    .map(([name,x,y])=>({name,x,y,visibility:2}));
+  const plate = {...b, label:'plate',keypoints:[points[2],points[1],points[3],points[0]]};
+  assert.deepEqual(plateCorners(plate),points);
+  const fitted = fitPlateBox(plate);
+  assert.deepEqual(fitted,{...plate,x:5,y:4,width:23,height:16});
+  assert.deepEqual(hitBoxes([fitted],{x:6,y:5}),[]);
+  assert.deepEqual(hitBoxes([fitted],{x:12,y:10}),[0]);
+  assert.equal(plateCorners({...plate,label:'person'}),undefined);
+  assert.equal(plateCorners({...plate,keypoints:points.slice(1)}),undefined);
+  assert.equal(plateCorners({...plate,keypoints:points.map(p=>({...p,visibility:0}))}),undefined);
 });
 
 test('continuous focus completes the current box, skips marked points and wraps once', () => {

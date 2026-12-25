@@ -1,6 +1,6 @@
 import { useState } from 'react';
 import type { Keypoint } from './detectionEditor';
-import { detectionLabel, labelColor } from './detectionEditor';
+import { detectionLabel, labelColor, plateCorners } from './detectionEditor';
 
 export interface DetectionBoxItem {
   label: string;
@@ -10,6 +10,15 @@ export interface DetectionBoxItem {
   height: number;
   score?: number;
   keypoints?: Keypoint[];
+}
+
+export function DetectionOutline({box, ...style}: {
+  box: DetectionBoxItem; fill: string; stroke: string; strokeWidth: number; vectorEffect?: string
+}) {
+  const points = plateCorners(box);
+  return points
+    ? <polygon points={points.map(p => `${p.x},${p.y}`).join(' ')} strokeLinejoin="round" {...style}/>
+    : <rect x={box.x} y={box.y} width={box.width} height={box.height} {...style}/>;
 }
 
 export function DetectionKeypoint({ point, radius, interactive }: { point: Keypoint; radius: number; interactive?: boolean }) {
@@ -105,9 +114,9 @@ export function DetectionBoxOverlay({
             const textY = Math.max(fontSize, box.y - 4);
             return (
               <g key={index}>
-                <rect x={box.x} y={box.y} width={box.width} height={box.height} fill="none" stroke="#0b101b" strokeWidth={6} vectorEffect="non-scaling-stroke" />
-                <rect x={box.x} y={box.y} width={box.width} height={box.height} fill="none" stroke="#ffffff" strokeWidth={4} vectorEffect="non-scaling-stroke" />
-                <rect x={box.x} y={box.y} width={box.width} height={box.height} fill="none" stroke={color} strokeWidth={2} vectorEffect="non-scaling-stroke" />
+                <DetectionOutline box={box} fill="none" stroke="#0b101b" strokeWidth={6} vectorEffect="non-scaling-stroke" />
+                <DetectionOutline box={box} fill="none" stroke="#ffffff" strokeWidth={4} vectorEffect="non-scaling-stroke" />
+                <DetectionOutline box={box} fill="none" stroke={color} strokeWidth={2} vectorEffect="non-scaling-stroke" />
                 <text
                   x={textX}
                   y={textY}

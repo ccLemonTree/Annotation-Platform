@@ -11,7 +11,7 @@ import { AnnotationCropLabelSelect, AnnotationImageKindSelect, AnnotationSourceV
 import useAnnotationImage from '../components/useAnnotationImage';
 import type {ImageView} from '../components/useAnnotationImageView';
 import useFittedImageColumn from '../components/useFittedImageColumn';
-import { draftHistory, changeDraft, undoDraft, redoDraft, duplicatePairs, prefillPlate, detectionLabel, labelColor, translateKeypoints, nextMissingKeypoint } from '../components/detectionEditor';
+import { draftHistory, changeDraft, undoDraft, redoDraft, duplicatePairs, hasPlateNumber, plateCorners, fitPlateBox, prefillPlate, detectionLabel, labelColor, translateKeypoints, nextMissingKeypoint } from '../components/detectionEditor';
 import type { Box, Draft, DetectionTool } from '../components/detectionEditor';
 import apiClient from '../api/client';
 import { getAssetNeighbors, getAssets, getProjectAssetCollections, readAssetImageKind, readKeypointStatus } from '../api/assets';
@@ -30,9 +30,6 @@ import { useCurrentUser } from '../components/currentUser';
 type Event = { id: string; action: string; user_id: number; created_at: string; detail: { version?: number; source?: string; comment?: string } };
 
 type ToolMode = DetectionTool | 'focus';
-const hasPlateNumber = (box: Box) => !!box.plate_review || box.label === 'plate' || box.label === '车牌'
-  || (box.description !== undefined && box.keypoints?.length === 4);
-
 export default function DetectionWorkspace({initial,cropLabels,imageView,setImageView,mode,setTool,pointName,setPointName}:{
   initial:{asset:Asset;project:Project};cropLabels:string[];imageView:ImageView;setImageView:(view:ImageView)=>void;
   mode:ToolMode;setTool:(mode:ToolMode)=>void;pointName?:string;setPointName:(name:string|undefined)=>void;
@@ -103,8 +100,6 @@ export default function DetectionWorkspace({initial,cropLabels,imageView,setImag
   const [removalOpen,setRemovalOpen]=useState(false),[removalLabel,setRemovalLabel]=useState('');
   const [removalPreview,setRemovalPreview]=useState<LabelRemovalPreview>(),[removalError,setRemovalError]=useState('');
   const [removalPhase,setRemovalPhase]=useState<'preview'|'delete'>();
-  const [rejectOpen, setRejectOpen] = useState(false);
-  const [rejectComment, setRejectComment] = useState('');
   const [neighbors, setNeighbors] = useState<AssetNeighbors>();
   const [collections,setCollections]=useState<{id:string;name:string}[]>([]);
   const [collectionError,setCollectionError]=useState(''),[collectionReload,setCollectionReload]=useState(0);
@@ -228,7 +223,7 @@ export default function DetectionWorkspace({initial,cropLabels,imageView,setImag
   const accept = (annotation?: Annotation) => {
     setViewed(annotation);
     const fill = annotation?.annotation_source === 'auto' && annotationReviewStatus(annotation, 'detection') === 'pending';
-    const initial = { boxes: annotation?.annotation_data.boxes?.map((box: Box) => fill ? prefillPlate(box) : box) || [],
+    const initial = { boxes: annotation?.annotation_data.boxes?.map((box: Box) => fitPlateBox(fill ? prefillPlate(box) : box)) || [],
       negative: annotation?.annotation_data.boxes?.length === 0 };
     setBaseline(initial); setDraft(draftHistory(initial)); setSelected(-1);
   };
@@ -263,7 +258,7 @@ export default function DetectionWorkspace({initial,cropLabels,imageView,setImag
   }, [assetId, navigationReload]);
   useEffect(() => {
     setLoadedId(undefined); setReadError(''); setHistory([]); setLatest(undefined); accept();
-    setError(''); setReviewDestination(undefined);setDrawing(false);setRemovalOpen(false);setRemovalPreview(undefined);setRejectOpen(false);setRejectComment('');
+    setError(''); setReviewDestination(undefined);setDrawing(false);setRemovalOpen(false);setRemovalPreview(undefined);
     if(initial.asset.id!==assetId)return;
     const {asset:item,project:p}=initial;
     setAsset(item); setProject(p);
@@ -390,9 +385,11 @@ export default function DetectionWorkspace({initial,cropLabels,imageView,setImag
     }
   }, [blocker.state]);
 
-  const review = async (approved: boolean, commentText?: string) => {
+  const canReject = !!latest && hasDetection && !readonly && !busy && !drawing && !jumping && !waitingForQueue
+    && (dirty ? canApprove : annotationReviewStatus(latest, 'detection') !== 'rejected');
+  const review = async (approved: boolean) => {
     if (saving.current || waitingForQueue) return;
-    if (approved ? !canApprove : (!latest || !hasDetection || dirty || readonly || busy || drawing || jumping)) return;
+    if (approved ? !canApprove : !canReject) return;
     const work_session=finishWork.current?.();
     saving.current = true; setBusy(true); setError('');
     let savedAnn: Annotation | undefined;
@@ -402,7 +399,7 @@ export default function DetectionWorkspace({initial,cropLabels,imageView,setImag
       // Persist legacy OCR suggestions only on explicit approval or edit, never on navigation.
       const prefilled = latest?.annotation_source === 'auto' && annotationReviewStatus(latest, 'detection') === 'pending'
         && latest.annotation_data.boxes?.some((box: Box) => prefillPlate(box) !== box);
-      if (approved && (dirty || prefilled)) {
+      if (dirty || (approved && prefilled)) {
         const data = { boxes: boxes.map(b => ({ ...b })), negative };
         target = latest
           ? await updateAnnotation(latest.id, { kind: 'detection', annotation_data: data, base_version: latest.version, work_session, claim_token:session.token, expected_status:annotationReviewStatus(latest,'detection') })
@@ -410,13 +407,9 @@ export default function DetectionWorkspace({initial,cropLabels,imageView,setImag
         savedAnn = target;
       }
       if (!target) return;
-      const comment = approved ? '人工核对通过' : (commentText?.trim() || '需要修改');
+      const comment = approved ? '人工核对通过' : undefined;
       const updated = await reviewAnnotation(target.id, { kind: 'detection', approved, review_comment: comment, pending_only: !!session.token, next_queue:session.nextQueue, work_session, claim_token:session.token, expected_status:annotationReviewStatus(target,'detection') });
       reviewed = true;
-      if (!approved) {
-        setRejectOpen(false);
-        setRejectComment('');
-      }
       setLatest(updated);
       setHistory(prev => savedAnn ? [updated, ...prev.map(a => ({ ...a, is_latest: false }))] : prev.map(a => a.id === updated.id ? updated : a));
       accept(updated);
@@ -519,7 +512,7 @@ export default function DetectionWorkspace({initial,cropLabels,imageView,setImag
   useEffect(() => {
     const keyboard = (event: KeyboardEvent) => {
       const target = event.target as Element | null;
-      if (event.repeat || event.isComposing || loading || drawing || busy || jumping || showShortcuts || removalOpen || labelsOpen || rejectOpen || target?.closest('input, textarea, select, [contenteditable="true"], [role="combobox"], [role="dialog"], .ant-select, .ant-modal-wrap, .ant-drawer')) return;
+      if (event.repeat || event.isComposing || loading || drawing || busy || jumping || showShortcuts || removalOpen || labelsOpen || target?.closest('input, textarea, select, [contenteditable="true"], [role="combobox"], [role="dialog"], .ant-select, .ant-modal-wrap, .ant-drawer')) return;
       const key = event.key.toLowerCase(), modified = event.ctrlKey || event.metaKey;
       if (modified && key === 's') { event.preventDefault(); if (dirty) void save(); }
       else if (modified && key === 'z') { event.preventDefault(); if (event.shiftKey) redo(); else undo(); }
@@ -530,6 +523,7 @@ export default function DetectionWorkspace({initial,cropLabels,imageView,setImag
         else if (key === 'b') setTool('draw');
         else if (key === 'v') setTool('select');
         else if (key === 'n') { event.preventDefault(); markNegative(); }
+        else if (key === 'x') { event.preventDefault(); void review(false); }
         else if (key === 'r') { event.preventDefault(); void review(true); }
         else if (key === 'a' || key === 'arrowleft') { event.preventDefault(); if (asset && neighbors?.previous_id) go(neighbors.previous_id); }
         else if (key === 'd' || key === 'arrowright') { event.preventDefault(); if (asset && neighbors?.next_id) go(neighbors.next_id); }
@@ -612,7 +606,9 @@ export default function DetectionWorkspace({initial,cropLabels,imageView,setImag
       {isAdmin&&!!labels.length&&!pendingCategories&&<Button disabled={!project||readonly||busy||drawing||dirty} onClick={()=>void openLabels()}>设置类别</Button>}
       <Button type={dirty ? 'default' : 'primary'} loading={busy} disabled={!asset || readonly || !dirty || drawing || !labels.length || invalidLabels} onClick={save}>保存标注</Button>
       <Button type={dirty && canApprove ? 'primary' : 'default'} aria-label="审核通过" aria-keyshortcuts="R" loading={busy && canApprove} disabled={!canApprove} onClick={() => void review(true)}>{dirty ? '保存并通过（R）' : '审核通过（R）'}</Button>
-      <Button danger disabled={!hasDetection || dirty || readonly || busy || drawing} onClick={() => { setRejectComment(''); setRejectOpen(true); }}>驳回</Button>
+      <Button danger aria-keyshortcuts="X" disabled={!canReject} onClick={() => void review(false)}>
+        {dirty ? '保存并驳回（X）' : '驳回（X）'}
+      </Button>
       <Button aria-label="撤销标注操作" disabled={!draft.past.length || readonly || busy || drawing} onClick={undo}>撤销</Button>
       <Button aria-label="重做标注操作" disabled={!draft.future.length || readonly || busy || drawing} onClick={redo}>重做</Button>
       {historical ? <Tag color="warning">v{viewed.version} · 当前为历史版本，只读。</Tag> :
@@ -693,7 +689,7 @@ export default function DetectionWorkspace({initial,cropLabels,imageView,setImag
         })}
         {selected >= 0 && boxes[selected] && <Space orientation="vertical">
           <Select aria-label="选中框类别" disabled={readonly} value={boxes[selected].yolo_class_id===undefined?boxes[selected].label:undefined} placeholder={boxes[selected].label} onChange={v => edit('label', v)} options={[...new Set([...labels, ...(boxes[selected].yolo_class_id===undefined?[boxes[selected].label]:[])])].map(l => ({ value: l, label: detectionLabel(l), disabled: !labels.includes(l) }))} />
-          {(['x', 'y', 'width', 'height'] as const).map(k => <label key={k}>{{x:'X',y:'Y',width:'宽',height:'高'}[k]}（px） <InputNumber id={k==='x'?'box-coordinate-x':undefined} aria-label={`框${k}`} disabled={readonly}
+          {(['x', 'y', 'width', 'height'] as const).map(k => <label key={k}>{{x:'X',y:'Y',width:'宽',height:'高'}[k]}（px） <InputNumber id={k==='x'?'box-coordinate-x':undefined} aria-label={`框${k}`} disabled={readonly || ((k === 'width' || k === 'height') && !!plateCorners(boxes[selected]))}
             value={boxes[selected][k]} min={k === 'x' || k === 'y' ? 0 : 1} onChange={v => edit(k, v)} /></label>)}
           {(boxes[selected].labels?.length ?? 0) > 1 && <div>标签 {boxes[selected].labels?.join('、')}</div>}
           {Object.entries(boxes[selected].attributes ?? {}).map(([name,value]) =>
@@ -801,15 +797,6 @@ export default function DetectionWorkspace({initial,cropLabels,imageView,setImag
       <p>图片、其他类别框、历史版本及冻结导出包保留；项目类别配置和图库原始导入标注不变。</p>
       {removalError&&<Alert type="error" showIcon title={removalError}/>}
     </Modal>
-    <Modal title="驳回当前标注" open={rejectOpen} okText="确认驳回" cancelText="取消" confirmLoading={busy}
-      okButtonProps={{ danger: true, disabled: busy }} cancelButtonProps={{ disabled: busy }}
-      closable={!busy} mask={{ closable: !busy }} keyboard={!busy}
-      onCancel={() => { if (!busy) setRejectOpen(false); }} onOk={() => void review(false, rejectComment)}>
-      <p style={{ color: 'var(--ui-muted)', marginTop: 0 }}>填写简短修改意见（可选，留空默认为“需要修改”）。{fromReview || reviewStatus ? '确认驳回后自动进入当前队列下一张。' : ''}</p>
-      <Input.TextArea aria-label="驳回意见" value={rejectComment} disabled={busy} maxLength={500} showCount
-        placeholder="例如：漏框右侧行人 / 边界框过大" autoSize={{ minRows: 2, maxRows: 4 }}
-        onChange={e => setRejectComment(e.target.value)} />
-    </Modal>
     <Modal title="标注快捷键" open={showShortcuts} onCancel={() => setShowShortcuts(false)} footer={null}
       styles={{body:{maxHeight:'65dvh',overflowY:'auto'}}}>
       <dl className="workspace-shortcuts">
@@ -817,6 +804,7 @@ export default function DetectionWorkspace({initial,cropLabels,imageView,setImag
           ['上一张 / 下一张', '← / → 或 A / D'],
           ['保存标注', 'Ctrl / ⌘ + S'],
           ['保存、审核通过并切到下一张', 'R'],
+          ['直接驳回，有修改时先保存再驳回新版本', 'X'],
           ['清空框并标记负样本', 'N'],
           ['撤销', 'Ctrl / ⌘ + Z'],
           ['重做', 'Ctrl / ⌘ + Shift + Z 或 Ctrl + Y'],

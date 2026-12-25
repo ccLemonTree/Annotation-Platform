@@ -27,9 +27,40 @@ export function redoDraft(history: DraftHistory): DraftHistory {
   if (!history.future.length) return history;
   return { past: [...history.past, history.present], present: history.future[0], future: history.future.slice(1) };
 }
+export const hasPlateNumber = (box: Box) => !!box.plate_review || box.label === 'plate' || box.label === '车牌'
+  || (box.description !== undefined && box.keypoints?.length === 4);
+
+const cornerNames = ['左上', '右上', '右下', '左下'];
+
+export function plateCorners(box: Box) {
+  const points = box.keypoints;
+  if (!points || points.length !== 4 || points.some(p => !p.visibility)) return;
+  if (!hasPlateNumber(box)) return;
+  if (points.every(p => p.x === points[0].x) || points.every(p => p.y === points[0].y)) return;
+  const ordered = cornerNames.map(name => points.find(p => p.name === name));
+  return ordered.every((p): p is Keypoint => !!p) ? ordered : points;
+}
+
+export function fitPlateBox(box: Box): Box {
+  const points = plateCorners(box);
+  if (!points) return box;
+  const xs = points.map(p => p.x), ys = points.map(p => p.y);
+  const x = Math.min(...xs), y = Math.min(...ys);
+  const width = Math.max(...xs) - x, height = Math.max(...ys) - y;
+  return { ...box, x, y, width, height };
+}
+
 export function hitBoxes(boxes: Box[], point: { x: number; y: number }) {
-  return boxes.map((box, i) => ({ box, i })).filter(({ box }) =>
-    point.x >= box.x && point.x <= box.x + box.width && point.y >= box.y && point.y <= box.y + box.height)
+  return boxes.map((box, i) => ({ box, i })).filter(({ box }) => {
+    const corners = plateCorners(box);
+    if (!corners) return point.x >= box.x && point.x <= box.x + box.width && point.y >= box.y && point.y <= box.y + box.height;
+    // Include the edges as well as the interior of a convex plate.
+    const sides = corners.map((a,i) => {
+      const b = corners[(i+1)%4];
+      return (b.x-a.x)*(point.y-a.y) - (b.y-a.y)*(point.x-a.x);
+    });
+    return sides.some(s => s !== 0) && (sides.every(s => s >= 0) || sides.every(s => s <= 0));
+  })
     .sort((a, b) => a.box.width * a.box.height - b.box.width * b.box.height || b.i - a.i).map(({ i }) => i);
 }
 export function nextMissingKeypoint(boxes: Box[], names: string[], start = 0) {

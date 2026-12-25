@@ -84,6 +84,15 @@ def test_review_prefills_text_without_accepting(reason):
     assert not plate_ocr.prepare(data, 64, 48, {})['annotation']
 
 
+def test_plate_box_uses_corner_extents():
+    data = prediction()
+    data['plates'][0]['corners'] = [[3, 5], [17, 1], [19, 8], [4, 10]]
+    result = plate_ocr.prepare(data, 64, 48, {'plate_kind':'detection'})
+    box = result['annotation']['boxes'][0]
+    assert (box['x'], box['y'], box['width'], box['height']) == (3, 1, 16, 9)
+    assert result['plates'][0]['box'] == [2, 3, 12, 8]
+
+
 def test_edge_plate_review():
     data = prediction()
     data['plates'].append(dict(data['plates'][0], box=[-2, 30, 65, 50],

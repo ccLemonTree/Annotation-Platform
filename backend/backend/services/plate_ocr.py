@@ -72,6 +72,10 @@ def prepare(data, width, height, options):
                 p.candidate_texts = list(dict.fromkeys([p.plate, *p.candidate_texts]))[:8]
             p.status = 'review'
             p.review_reason = 'boundary_clipped'
+        # Keep the original detector output in the workflow, fit the annotation to the plate.
+        xs, ys = zip(*corners)
+        if min(xs) < max(xs) and min(ys) < max(ys):
+            x, y, right, bottom = min(xs), min(ys), max(xs), max(ys)
         lines.append(p.plate or '待复核候选：无法辨认')
         boxes.append(dict(label=options.get('plate_label', '车牌'), x=x, y=y, width=right-x, height=bottom-y,
                               description=p.plate, keypoints=[

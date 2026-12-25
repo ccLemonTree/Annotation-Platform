@@ -1,8 +1,8 @@
 import { useCallback, useEffect, useEffectEvent, useLayoutEffect, useRef, useState } from 'react';
 import type { PointerEvent as ReactPointerEvent,ReactNode } from 'react';
 import { Button, Space, Tag } from 'antd';
-import { DetectionKeypoint } from './DetectionBoxOverlay';
-import { hitBoxes, zoomView, boxCaption, labelColor, translateKeypoints } from './detectionEditor';
+import { DetectionKeypoint, DetectionOutline } from './DetectionBoxOverlay';
+import { hitBoxes, zoomView, plateCorners, fitPlateBox, boxCaption, labelColor, translateKeypoints } from './detectionEditor';
 import type { Box, View, DetectionTool } from './detectionEditor';
 
 type Props = {
@@ -73,11 +73,12 @@ export default function DetectionCanvas({ image, width, height, boxes, selected,
       if (event.altKey && hits.length) {
         onSelect(hits[(hits.indexOf(selected) + 1) % hits.length]); return;
       }
-      if (tool === 'keypoint') {
+      const vertex = (event.target as Element).getAttribute('data-keypoint');
+      if (tool === 'keypoint' || vertex) {
         if (raw.x < 0 || raw.y < 0 || raw.x > width || raw.y > height) return;
         if (!boxes[index]) index = hits[0] ?? (boxes.length === 1 ? 0 : -1);
         if (!boxes[index]) return;
-        pointName = (event.target as Element).getAttribute('data-keypoint') || keypoint;
+        pointName = vertex || keypoint;
         if (!pointName) return;
         if (index !== selected) onSelect(index);
         mode = 'keypoint';
@@ -122,7 +123,7 @@ export default function DetectionCanvas({ image, width, height, boxes, selected,
       if (d.handle?.includes('n')) { b.y = Math.max(0, Math.min(bottom - 1, b.y + dy)); b.height = bottom - b.y; }
       if (d.handle?.includes('s')) b.height = Math.max(1, Math.min(height - b.y, b.height + dy));
     }
-    preview.current = d.before.map((box, i) => i === d.index ? b : box); setPreviewBoxes(preview.current);
+    preview.current = d.before.map((box, i) => i === d.index ? fitPlateBox(b) : box); setPreviewBoxes(preview.current);
   };
   const finish = (event: ReactPointerEvent<SVGSVGElement>) => {
     const d = drag.current; if (!d || d.pointerId !== event.pointerId) return;
@@ -171,15 +172,15 @@ export default function DetectionCanvas({ image, width, height, boxes, selected,
       }}>
       <image href={image} width={width} height={height} preserveAspectRatio="none" />
       {displayed.map((b, i) => <g key={i}>
-        <rect x={b.x} y={b.y} width={b.width} height={b.height} fill="none" stroke="#000" strokeWidth={(i === selected ? 2 : 1) * stroke + 4 * stroke} />
-        <rect x={b.x} y={b.y} width={b.width} height={b.height} fill="none" stroke="#fff" strokeWidth={(i === selected ? 2 : 1) * stroke + 2 * stroke} />
-        <rect x={b.x} y={b.y} width={b.width} height={b.height} fill="rgba(22,119,255,.08)" stroke={labelColor(b.label, labels)} strokeWidth={i === selected ? stroke * 2 : stroke} />
+        <DetectionOutline box={b} fill="none" stroke="#000" strokeWidth={(i === selected ? 2 : 1) * stroke + 4 * stroke} />
+        <DetectionOutline box={b} fill="none" stroke="#fff" strokeWidth={(i === selected ? 2 : 1) * stroke + 2 * stroke} />
+        <DetectionOutline box={b} fill="rgba(22,119,255,.08)" stroke={labelColor(b.label, labels)} strokeWidth={i === selected ? stroke * 2 : stroke} />
         <text x={b.x + stroke * 2}
           textAnchor={(b.plate_review || (b.keypoints?.length === 4 && b.description)) && b.x > view.x + view.width * .6 ? 'end' : 'start'} y={Math.max(stroke * 10, b.y - stroke * 3)} fill="#fff" stroke="#000" strokeWidth={stroke * 1.6} paintOrder="stroke" strokeLinejoin="round" fontSize={stroke * 8} pointerEvents="none">{i + 1} · {boxCaption(b)}</text>
       </g>)}
       {displayed.map((box, i) => box.keypoints?.map(point => <DetectionKeypoint key={i + ':' + point.name}
-        point={point} radius={stroke * (i === selected ? 4 : 3)} interactive={i === selected && tool === 'keypoint' && !disabled && (!keypointNames || keypointNames.includes(point.name))} />))}
-      {active && !disabled && tool !== 'keypoint' && ([['nw',0,0],['n',.5,0],['ne',1,0],['e',1,.5],['se',1,1],['s',.5,1],['sw',0,1],['w',0,.5]] as const).map(([direction,x,y]) =>
+        point={point} radius={stroke * (i === selected ? 4 : 3)} interactive={i === selected && (tool === 'keypoint' || !!plateCorners(box)) && !disabled && (!keypointNames || keypointNames.includes(point.name))} />))}
+      {active && !plateCorners(active) && !disabled && tool !== 'keypoint' && ([['nw',0,0],['n',.5,0],['ne',1,0],['e',1,.5],['se',1,1],['s',.5,1],['sw',0,1],['w',0,.5]] as const).map(([direction,x,y]) =>
         <rect key={direction} data-resize={direction} aria-label={`调整框 ${direction}`} x={active.x + active.width * x - handle / 2} y={active.y + active.height * y - handle / 2}
           width={handle} height={handle} fill="#ffff00" style={{cursor:`${direction}-resize`}} />)}
     </svg>
