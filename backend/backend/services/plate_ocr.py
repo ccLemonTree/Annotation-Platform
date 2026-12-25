@@ -43,20 +43,35 @@ def plate_options(project, labels):
     return {'plate_kind': 'detection', 'plate_label': label, 'plate_points': names}
 
 
+EDGE_TOLERANCE_PX = 5
+
+
+def _clip(value, limit):
+    if not -EDGE_TOLERANCE_PX <= value <= limit + EDGE_TOLERANCE_PX:
+        raise ValueError('Plate outside image')
+    return min(max(value, 0), limit)
+
+
 def prepare(data, width, height, options):
     result = Prediction.model_validate(data)
     if (result.width, result.height) != (width, height):
         raise ValueError('Image size mismatch')
     boxes, lines = [], []
     for p in result.plates:
-        x, y, right, bottom = p.box
-        if not (0 <= x < right <= width and 0 <= y < bottom <= height and
-                all(0 <= u <= width and 0 <= v <= height for u, v in p.corners)):
-            raise ValueError('Plate outside image')
+        if p.status == 'accepted' and not p.plate.strip():
+            raise ValueError('Missing accepted text')
+        x, y, right, bottom = box = tuple(_clip(v, limit) for v, limit in zip(p.box, (width, height, width, height)))
+        corners = [(_clip(u, width), _clip(v, height)) for u, v in p.corners]
+        if x >= right or y >= bottom:
+            raise ValueError('Empty plate box')
+        if box != p.box or corners != p.corners:
+            p.box, p.corners = box, corners
+            if p.status == 'accepted':
+                p.candidate_texts = list(dict.fromkeys([p.plate, *p.candidate_texts]))[:8]
+            p.status = 'review'
+            p.review_reason = 'boundary_clipped'
         if p.status == 'review':
             p.plate = ''
-        elif not p.plate.strip():
-            raise ValueError('Missing accepted text')
         text = p.plate or '待复核候选：' + ('、'.join(p.candidate_texts[:3]) or '无法辨认')
         lines.append(text)
         boxes.append(dict(label=options.get('plate_label', '车牌'), x=x, y=y, width=right-x, height=bottom-y,

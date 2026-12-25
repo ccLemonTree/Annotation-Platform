@@ -677,7 +677,8 @@ export default function DetectionWorkspace({initial,cropLabels,imageView,setImag
             <div key={name} style={{overflowWrap:'anywhere'}}>{name} · {value || '未提供'}</div>)}
           {(boxes[selected].description !== undefined || boxes[selected].label==='plate') && boxes[selected].keypoints?.length === 4 ?
             <>
-            {boxes[selected].plate_review && <Alert type="warning" showIcon title="号码待复核"
+            {boxes[selected].plate_review && <Alert type="warning" showIcon
+              title={boxes[selected].plate_review?.reason === 'boundary_clipped' ? '坐标已修正到图片边界，请复核车牌框、四角点和号码' : '号码待复核'}
               description={'候选号码仅供参考，请对照图片填写。候选值为 '+(boxes[selected].plate_review?.candidates.join('、') || '无法辨认')}/>}
             <label>车牌号码<Input aria-label="车牌识别文本" placeholder="核对车牌号" disabled={readonly || busy || drawing}
               value={boxes[selected].description ?? ''} onChange={event => edit('description',event.target.value)}/></label></> :

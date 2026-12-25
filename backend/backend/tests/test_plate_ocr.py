@@ -69,16 +69,39 @@ def test_review_is_not_accepted():
     result = plate_ocr.prepare(data, 64, 48, {'plate_kind': 'image'})
     assert result['plates'][0]['plate'] == ''
     assert result['annotation']['description'].startswith('待复核候选')
-    data['plates'][0]['corners'][0][0] = -1
+    data['plates'][0]['corners'][0][0] = -5.1
     with pytest.raises(ValueError):
         plate_ocr.prepare(data, 64, 48, {})
     data['plates'] = []
     assert not plate_ocr.prepare(data, 64, 48, {})['annotation']
 
 
+def test_edge_plate_review():
+    data = prediction()
+    data['plates'].append(dict(data['plates'][0], box=[-2, 30, 65, 50],
+                               corners=[[-.2, 30], [69, 30], [64, 52.3], [0, 48]],
+                               candidate_texts=[]))
+    result = plate_ocr.prepare(data, 64, 48, {'plate_kind': 'detection'})
+    normal, edge = result['annotation']['boxes']
+    assert normal['description'] == '浙A12345' and 'plate_review' not in normal
+    assert edge['description'] == ''
+    assert edge['plate_review'] == {'reason': 'boundary_clipped', 'candidates': ['浙A12345']}
+    assert result['plates'][1]['box'] == [0, 30, 64, 48]
+    assert result['plates'][1]['status'] == 'review'
+    assert [(p['x'], p['y']) for p in edge['keypoints']] == [(0,30),(64,30),(64,48),(0,48)]
+
+
+@pytest.mark.parametrize('box', [[-5.01, 0, 2, 5], [-4, 1, -1, 9], [0, 1, float('nan'), 9]])
+def test_invalid_edge_box(box):
+    data = prediction()
+    data['plates'][0]['box'] = box
+    with pytest.raises(ValueError):
+        plate_ocr.prepare(data, 64, 48, {'plate_kind': 'detection'})
+
+
 @pytest.mark.asyncio
-@pytest.mark.parametrize('kind', ['caption', 'detection'])
-async def test_plate_workflow(client, auth_headers, work_env, monkeypatch, kind):
+@pytest.mark.parametrize('kind,edge', [('caption', False), ('detection', False), ('detection', True)])
+async def test_plate_workflow(client, auth_headers, work_env, monkeypatch, kind, edge):
     env = work_env
     env.project.task_type = kind
     points = ['左上', '右上', '右下', '左下']
@@ -86,7 +109,10 @@ async def test_plate_workflow(client, auth_headers, work_env, monkeypatch, kind)
     await env.db.commit()
 
     async def fake(content, width, height, options):
-        return plate_ocr.prepare(dict(prediction(), width=width, height=height), width, height, options)
+        data = dict(prediction(), width=width, height=height)
+        if edge:
+            data['plates'][0]['corners'][0][0] = -.8
+        return plate_ocr.prepare(data, width, height, options)
 
     monkeypatch.setattr(plate_ocr, 'recognize', fake)
     project_id = env.project.id
@@ -95,7 +121,7 @@ async def test_plate_workflow(client, auth_headers, work_env, monkeypatch, kind)
     dry = client.post(url + '/dry-run', headers=auth_headers, json=payload)
     assert dry.status_code == 200, dry.text
     assert not dry.json()['nodes'][0].get('error'), dry.text
-    assert dry.json()['nodes'][0]['items'][0]['reason'] == '浙A12345'
+    assert dry.json()['nodes'][0]['items'][0]['reason'] == ('待复核候选：浙A12345' if edge else '浙A12345')
     assert not await env.db.scalar(select(Annotation.id))
     await env.db.rollback()
     for i in range(2):
@@ -114,7 +140,10 @@ async def test_plate_workflow(client, auth_headers, work_env, monkeypatch, kind)
         else:
             box = ann.annotation_data['boxes'][0]
             assert [p['name'] for p in box['keypoints']] == points
-            assert box['description'] == '浙A12345'
+            assert box['description'] == ('' if edge else '浙A12345')
+            if edge:
+                assert box['keypoints'][0]['x'] == 0
+                assert box['plate_review']['reason'] == 'boundary_clipped'
         scope = dict(project_id=str(project_id), work_job_id=launched.json()['id'],
                      scope='annotation', review_status='pending')
         assert client.get('/api/assets', params=scope, headers=auth_headers).json()['total'] == 1-i
