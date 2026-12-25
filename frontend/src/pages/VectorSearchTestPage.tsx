@@ -299,7 +299,7 @@ export default function VectorSearchTestPage({embeddedProject}: {embeddedProject
           </Space>}/>}
         <Form layout="vertical" onFinish={() => void search()}>
           <Form.Item label="对比模型" extra="最多选 4 个模型，同一次检索使用共同已索引的候选图片。">
-            <Select mode="multiple" maxCount={4} aria-label="对比模型" value={selected} onChange={ids => {setModelIds(ids);setResult(undefined);}}
+            <Select mode="multiple" maxCount={4} aria-label="对比模型" showSearch={{optionFilterProp:'label'}} value={selected} onChange={ids => {setModelIds(ids);setResult(undefined);}}
               disabled={!!busy} placeholder="选择已就绪且已建索引的模型"
               options={selectable.map(model => ({value:model.id,label:model.name+' · '+model.server+':'+model.port}))}/>
           </Form.Item>

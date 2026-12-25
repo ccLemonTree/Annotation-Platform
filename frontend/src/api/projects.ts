@@ -53,8 +53,8 @@ export interface PaginatedResponse<T> {
   page: number;
   page_size: number;
 }
-export const getProjects = async (params?: {page?: number; page_size?: number; task_type?: TaskType; status?: ProjectStatus; q?: string}): Promise<PaginatedResponse<Project>> => {
-  return (await apiClient.get('/api/projects', {params})).data;
+export const getProjects = async (params?: {page?: number; page_size?: number; task_type?: TaskType; status?: ProjectStatus; q?: string},signal?:AbortSignal): Promise<PaginatedResponse<Project>> => {
+  return (await apiClient.get('/api/projects', {params,signal})).data;
 };
 export const createProject = async (data: ProjectCreate): Promise<Project> => (await apiClient.post('/api/projects', data)).data;
 const projectCache=new Map<string,{project?:Project;expires:number;request:Promise<Project>}>();
@@ -102,14 +102,14 @@ export function scopeDescription(scope:DatasetScope) {
 export type AnnotationStats = Pick<Project,'total_assets'|'annotated_count'|'reviewed_count'> & {
   pending_count:number; rejected_count:number; unmapped_count?:number; unmapped_asset_id?:string|null;
 };
-export async function getAnnotationStats(id:string,scope:DatasetScope,signal?:AbortSignal):Promise<AnnotationStats> {
+export async function getAnnotationStats(id:string,scope:DatasetScope,signal?:AbortSignal,forExport=false):Promise<AnnotationStats> {
   const {data}=await apiClient.get<AnnotationStats & Partial<DatasetScope>>(`/api/projects/${id}/stats`,
-    {params:{scope:'annotation',...scope},signal,skipErrorToast:true});
+    {params:{scope:forExport?'export':'annotation',...scope},signal,skipErrorToast:true});
   if ((data.work_job_id||undefined)!==scope.work_job_id || (data.image_kind??'all')!==scope.image_kind)
     throw Error('图片范围不匹配');
   return data;
 }
-export type ScopeStep={id:string;name:string|null;operation:string;title:string|null;step:number|null;created_at:string};
+export type ScopeStep={id:string;workflow_id:string;intermediate:boolean;model_name?:string;name:string|null;operation:string;title:string|null;step:number|null;created_at:string};
 export async function getAnnotationScopes(id:string,signal:AbortSignal) {
   return (await apiClient.get<ScopeStep[]>(`/api/projects/${id}/annotation-scopes`,{signal,skipErrorToast:true})).data;
 }

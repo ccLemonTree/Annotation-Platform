@@ -28,6 +28,7 @@ export default function WorkflowCanvas({
   selectedKey,
   dryRunByNode,
   readonly = false,
+  summaries,
   onSelectNode,
   onInsertNode,
 }: {
@@ -38,6 +39,7 @@ export default function WorkflowCanvas({
   selectedKey?: string;
   dryRunByNode?: Map<string, WorkflowDryRunNodeReport>;
   readonly?: boolean;
+  summaries?: Map<string,{subtitle:string;warning?:string}>;
   onSelectNode?: (nodeKey: string) => void;
   onInsertNode?: (target: InsertTarget, operation: WorkflowOperation) => void;
 }) {
@@ -112,16 +114,16 @@ export default function WorkflowCanvas({
           {steps.map((step, idx) => {
             const key = step.node_key!;
             const cat = getNodeCategory(step.operation);
-            const info = summarizeStep(step, models);
+            const info = summaries?.get(key) ?? summarizeStep(step, models);
             const dry = dryRunByNode?.get(key);
             const outEdges = edges.filter(e => e.source === key);
             return (
               <div
                 key={key}
-                role={readonly ? undefined : 'button'}
-                tabIndex={readonly ? undefined : 0}
-                onClick={() => !readonly && onSelectNode?.(key)}
-                onKeyDown={e => { if (!readonly && (e.key === 'Enter' || e.key === ' ')) { e.preventDefault(); onSelectNode?.(key); } }}
+                role={onSelectNode ? 'button' : undefined}
+                tabIndex={onSelectNode ? 0 : undefined}
+                onClick={() => onSelectNode?.(key)}
+                onKeyDown={e => { if (onSelectNode && (e.key === 'Enter' || e.key === ' ')) { e.preventDefault(); onSelectNode?.(key); } }}
                 style={{
                   padding: '10px 14px',
                   borderRadius: 8,
@@ -132,7 +134,7 @@ export default function WorkflowCanvas({
                   alignItems: 'center',
                   flexWrap: 'wrap',
                   gap: 8,
-                  cursor: readonly ? 'default' : 'pointer',
+                  cursor: onSelectNode ? 'pointer' : 'default',
                 }}
               >
                 <Space wrap>
@@ -259,7 +261,7 @@ export default function WorkflowCanvas({
 
                 const step = ln.step!;
                 const cat = getNodeCategory(step.operation);
-                const summary = summarizeStep(step, models);
+                const summary = summaries?.get(ln.key) ?? summarizeStep(step, models);
                 const dry = dryRunByNode?.get(ln.key);
 
                 return (
@@ -269,9 +271,9 @@ export default function WorkflowCanvas({
                       className="wf-node-card"
                       data-category={cat}
                       data-selected={selectedKey === ln.key ? 'true' : 'false'}
-                      data-readonly={readonly ? 'true' : 'false'}
+                      data-readonly={onSelectNode ? 'false' : 'true'}
                       aria-label={`步骤 ${ln.stepIndex + 1} ${step.title || WORKFLOW_OPERATIONS[step.operation]}`}
-                      onClick={() => !readonly && onSelectNode?.(ln.key)}
+                      onClick={() => onSelectNode?.(ln.key)}
                       style={{ left: ln.x, top: ln.y, width: ln.width, height: ln.height }}
                     >
                       <div className="wf-node-top">

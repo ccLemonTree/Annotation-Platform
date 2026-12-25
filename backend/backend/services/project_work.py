@@ -258,18 +258,21 @@ async def summaries(db, jobs_list):
 async def _summaries(db, jobs_list):
     if not jobs_list:
         return []
-    batch_roots = {}
+    batch_roots = defaultdict(set)
     for job in jobs_list:
-        root_str = (job.options or {}).get('batch_root')
-        if root_str:
-            batch_roots.setdefault((job.project_id, root_str), set()).add(job.id)
+        root = job.options.get('batch_root')
+        if root:
+            batch_roots[job.project_id].add(root)
     batch_member_map: dict[tuple[UUID, str], set[UUID]] = defaultdict(set)
-    for (proj_id, root_str), _ in batch_roots.items():
-        member_ids = (await db.scalars(select(ProjectWorkJob.id).where(
-            ProjectWorkJob.project_id == proj_id,
-            or_(ProjectWorkJob.id == UUID(root_str), ProjectWorkJob.options['batch_root'].as_string() == root_str),
-        ))).all()
-        batch_member_map[(proj_id, root_str)].update(member_ids)
+    for project_id, roots in batch_roots.items():
+        parent=ProjectWorkJob.options['batch_root'].as_string()
+        rows=await db.execute(select(ProjectWorkJob.id,parent).where(ProjectWorkJob.project_id==project_id,
+            or_(ProjectWorkJob.id.in_([UUID(root) for root in roots]),parent.in_(roots))))
+        for job_id, root in rows:
+            if str(job_id) in roots:
+                batch_member_map[(project_id,str(job_id))].add(job_id)
+            if root in roots:
+                batch_member_map[(project_id,root)].add(job_id)
 
     job_scope_ids: dict[UUID, set[UUID]] = {}
     all_target_job_ids: set[UUID] = set()

@@ -12,7 +12,7 @@ from typing import Annotated, Literal
 from schemas.project_work import AnnotationFilter, KeypointStatus
 from services.annotation_inputs import annotation_conditions
 from time import monotonic
-from services.annotation_scope import eligible_assets,require_annotation_asset
+from services.annotation_scope import in_manual_queue, eligible_assets,require_annotation_asset
 from services.project_access import project_condition
 from services.scene_categories import scene_result_status
 
@@ -153,19 +153,26 @@ def collection_key(value):
     return func.replace(cast(value,String),'-','')
 
 
-async def asset_conditions(db,project,scope,image_kind,annotation_status=None,label=None,q=None,review_status=None,collection_id=None,*,scene=None,attributes=None,crop_depth=None,crop_job_id=None,work_job_id=None,platform_name=None,device_name=None,include_source_collections=False,annotation_kind=None,ai_pending=False,crop_label=None,annotation_filter:AnnotationFilter='all',keypoint_status:KeypointStatus='all'):
+async def asset_conditions(db,project,scope,image_kind,annotation_status=None,label=None,q=None,review_status=None,collection_id=None,*,scene=None,attributes=None,crop_depth=None,crop_job_id=None,work_job_id=None,platform_name=None,device_name=None,include_source_collections=False,annotation_kind=None,annotation_source=None,ai_pending=False,crop_label=None,annotation_filter:AnnotationFilter='all',keypoint_status:KeypointStatus='all',seek=False):
     conditions = [Asset.project_id == project.id]
     if crop_job_id is not None or work_job_id is not None:
         from services.project_workflow import result_job,output_ids
         job=await result_job(db,project,crop_job_id or work_job_id,crop_only=crop_job_id is not None)
-        conditions.append(Asset.id.in_(output_ids(db,job,pending_review=review_status=='pending')))
+        outputs=output_ids(db,job,pending_review=review_status=='pending')
+        if seek and job.operation in ('preannotate','preannotate_keypoints','plate_ocr'):
+            from models import ProjectWorkItem
+            # Keep LIMIT 1 lookups on the (job_id, asset_id) index instead of joining the entire batch.
+            outputs=outputs.where(ProjectWorkItem.asset_id==Asset.id).correlate(Asset).offset(0)
+            conditions.append(outputs.exists())
+        else:
+            conditions.append(Asset.id.in_(outputs))
     if platform_name is not None or device_name:
         from services.image_library import image_source_condition
         conditions.append(image_source_condition(db,platform_name,device_name,Asset.device_info))
     if crop_depth is not None:
         depth=case((Asset.source_type=='model_crop',func.coalesce(Asset.device_info['crop']['depth'].as_integer(),1)),else_=0)
         conditions.append(depth==crop_depth)
-    if scope=='annotation':conditions.append(eligible_assets(project))
+    if scope=='annotation':conditions.extend([eligible_assets(project),in_manual_queue()])
     if image_kind!='all':conditions.append(Asset.source_type=='model_crop' if image_kind=='crops' else Asset.source_type!='model_crop')
     if crop_label:
         categories={label.lower().removeprefix('sam3_') for label in crop_label}
@@ -189,7 +196,7 @@ async def asset_conditions(db,project,scope,image_kind,annotation_status=None,la
             raise HTTPException(status_code=400, detail="无效标注状态")
         conditions.append(Asset.annotation_status == annotation_status)
     conditions.extend(annotation_conditions(db,project,annotation_filter,label,keypoint_status))
-    if review_status or ai_pending:
+    if review_status or ai_pending or annotation_source:
         latest=select(1).where(Annotation.project_id==project.id,Annotation.asset_id==Asset.id,Annotation.is_latest)
         pg_detection=annotation_kind=='detection' and db.get_bind().dialect.name=='postgresql'
         if pg_detection:
@@ -203,8 +210,10 @@ async def asset_conditions(db,project,scope,image_kind,annotation_status=None,la
             if pg_detection:
                 state=func.coalesce(Annotation.review_by_kind['detection'].astext,Annotation.review_status)
             latest=latest.where(state==review_status)
+        if annotation_source:latest=latest.where(Annotation.annotation_source==annotation_source)
         if ai_pending:latest=latest.where(Annotation.ai_pending())
-        conditions.append(latest.exists())
+        # Preserve the ordered index scan when asking for only the next matching asset.
+        conditions.append((latest.offset(0) if seek else latest).exists())
     if attributes and (attributes.attribute_key or attributes.attribute_value is not None or attributes.attribute_state!='all'):
         from services.object_attributes import attribute_query
         query=attribute_query(project,**attributes.model_dump(exclude={'review_status'}))
@@ -231,14 +240,14 @@ async def list_assets(response:Response,project_id: UUID = Query(...), annotatio
                       collection_id:UUID|None=None,
                       scene:str|None=Query(None,min_length=1,max_length=60),
                       review_status:Literal['pending','approved','rejected']|None=None,
-                      annotation_kind:Literal['detection','image']|None=None,ai_pending:bool=False,annotation_filter:AnnotationFilter='all',keypoint_status:KeypointStatus='all',
+                      annotation_kind:Literal['detection','image']|None=None,annotation_source:Annotated[str|None,Query(max_length=50)]=None,ai_pending:bool=False,annotation_filter:AnnotationFilter='all',keypoint_status:KeypointStatus='all',
                       attributes:AttributeFilters=Depends(),crop_depth:int|None=Query(None,ge=0),crop_job_id:UUID|None=None,work_job_id:UUID|None=None,
                       platform_name:str|None=Query(None,max_length=200),device_name:str|None=Query(None,max_length=200),
                       scope:Literal['all','annotation']='all',image_kind:Literal['all','originals','crops']='all',
                       pagination: PaginationParams = Depends(), tenant_id: int = Depends(get_tenant_id),
                       db: AsyncSession = Depends(get_db), current_user: User = Depends(get_current_user)):
     project=await scoped_project(db, project_id, tenant_id)
-    conditions=await asset_conditions(db,project,scope,image_kind,annotation_status,label,q,review_status,collection_id,scene=scene,attributes=attributes,crop_depth=crop_depth,crop_job_id=crop_job_id,work_job_id=work_job_id,platform_name=platform_name,device_name=device_name,include_source_collections=scope=='annotation',annotation_kind=annotation_kind,ai_pending=ai_pending,crop_label=crop_label,annotation_filter=annotation_filter,keypoint_status=keypoint_status)
+    conditions=await asset_conditions(db,project,scope,image_kind,annotation_status,label,q,review_status,collection_id,scene=scene,attributes=attributes,crop_depth=crop_depth,crop_job_id=crop_job_id,work_job_id=work_job_id,platform_name=platform_name,device_name=device_name,include_source_collections=scope=='annotation',annotation_kind=annotation_kind,annotation_source=annotation_source,ai_pending=ai_pending,crop_label=crop_label,annotation_filter=annotation_filter,keypoint_status=keypoint_status)
     if crop_label:response.headers['X-Asset-Crop-Label-Filter']='1'
     if crop_job_id is not None:response.headers['X-Asset-Crop-Batch-Filter']='1'
     if work_job_id is not None:response.headers['X-Asset-Work-Filter']='1'
@@ -246,6 +255,7 @@ async def list_assets(response:Response,project_id: UUID = Query(...), annotatio
     if crop_depth is not None:response.headers['X-Asset-Crop-Depth-Filter']='1'
     if attributes.attribute_key:response.headers['X-Asset-Attribute-Filter']='1'
     if label:response.headers['X-Annotation-Label-Filter']='1'
+    if annotation_source:response.headers['X-Annotation-Source-Filter']='1'
     if q:response.headers['X-Asset-Filename-Filter']='1'
     if annotation_filter!='all':response.headers['X-Annotation-Input-Filter']='1'
     if review_status:response.headers['X-Annotation-Review-Filter']='1'
@@ -278,7 +288,7 @@ async def list_assets(response:Response,project_id: UUID = Query(...), annotatio
     return PaginatedResponse(items=await asset_responses(db,assets,tenant_id), total=total, page=pagination.page, page_size=pagination.page_size)
 
 @router.get('/selection')
-async def select_all_assets(response:Response,project_id:UUID,annotation_filter:AnnotationFilter='all',keypoint_status:KeypointStatus='all',scope:Literal['all','annotation']='all',image_kind:Literal['all','originals','crops']='all',
+async def select_all_assets(response:Response,project_id:UUID,annotation_source:Annotated[str|None,Query(max_length=50)]=None,annotation_filter:AnnotationFilter='all',keypoint_status:KeypointStatus='all',scope:Literal['all','annotation']='all',image_kind:Literal['all','originals','crops']='all',
                             q:str|None=Query(None,max_length=255),
                             collection_id:UUID|None=None,
                             scene:str|None=Query(None,min_length=1,max_length=60),
@@ -288,12 +298,13 @@ async def select_all_assets(response:Response,project_id:UUID,annotation_filter:
                             annotation_status:str|None=None,label:str|None=Query(None,min_length=1,max_length=100),tenant_id:int=Depends(get_tenant_id),
                             db:AsyncSession=Depends(get_db),current_user:User=Depends(get_current_user)):
     project=await scoped_project(db,project_id,tenant_id)
+    if annotation_source:response.headers['X-Annotation-Source-Filter']='1'
     if q:response.headers['X-Asset-Filename-Filter']='1'
     if annotation_filter!='all':response.headers['X-Annotation-Input-Filter']='1'
     if review_status:response.headers['X-Annotation-Review-Filter']='1'
     if collection_id:response.headers['X-Asset-Collection-Filter']='1'
     if scene:response.headers['X-Asset-Scene-Filter']='1'
-    conditions=await asset_conditions(db,project,scope,image_kind,annotation_status,label,q,review_status,collection_id,scene=scene,attributes=attributes,crop_depth=crop_depth,crop_job_id=crop_job_id,work_job_id=work_job_id,platform_name=platform_name,device_name=device_name,annotation_filter=annotation_filter,keypoint_status=keypoint_status)
+    conditions=await asset_conditions(db,project,scope,image_kind,annotation_status,label,q,review_status,collection_id,scene=scene,attributes=attributes,crop_depth=crop_depth,crop_job_id=crop_job_id,work_job_id=work_job_id,platform_name=platform_name,device_name=device_name,include_source_collections=scope=='annotation',annotation_source=annotation_source,annotation_filter=annotation_filter,keypoint_status=keypoint_status)
     if crop_job_id is not None:response.headers['X-Asset-Crop-Batch-Filter']='1'
     if work_job_id is not None:response.headers['X-Asset-Work-Filter']='1'
     if platform_name is not None or device_name:response.headers['X-Asset-Source-Filter']='1'
@@ -333,11 +344,14 @@ async def get_asset(asset_id: UUID, tenant_id: int = Depends(get_tenant_id),
     return (await asset_responses(db,[await scoped_asset(db, asset_id, tenant_id)],tenant_id))[0]
 
 @router.get("/{asset_id}/neighbors")
-async def asset_neighbors(asset_id: UUID, response:Response,label:str|None=Query(None,min_length=1,max_length=100),
+async def asset_neighbors(asset_id: UUID, response:Response,quick:bool=False,
+                          q:Annotated[str|None,Query(max_length=255)]=None,
+                          platform_name:Annotated[str|None,Query(max_length=200)]=None,
+                          device_name:Annotated[str|None,Query(max_length=200)]=None,label:str|None=Query(None,min_length=1,max_length=100),
                           crop_label:list[Annotated[str,StringConstraints(min_length=1,max_length=200)]]|None=Query(None),
                           attributes:AttributeFilters=Depends(),
                           image_kind:Literal['all','originals','crops']='all',
-                          annotation_kind:Literal['detection','image']|None=None,ai_pending:bool=False,annotation_filter:AnnotationFilter='all',keypoint_status:KeypointStatus='all',
+                          annotation_kind:Literal['detection','image']|None=None,annotation_source:Annotated[str|None,Query(max_length=50)]=None,ai_pending:bool=False,annotation_filter:AnnotationFilter='all',keypoint_status:KeypointStatus='all',
                           scene:str|None=Query(None,min_length=1,max_length=60),
                           review_status:Literal['pending','approved','rejected']|None=None,collection_id:UUID|None=None,work_job_id:UUID|None=None,tenant_id: int = Depends(get_tenant_id),
                           db: AsyncSession = Depends(get_db), current_user: User = Depends(get_current_user)):
@@ -346,8 +360,8 @@ async def asset_neighbors(asset_id: UUID, response:Response,label:str|None=Query
     if row is None:raise HTTPException(404,'资产不存在')
     asset,project=row
     require_annotation_asset(project,asset)
-    conditions=await asset_conditions(db,project,'annotation',image_kind,label=label,review_status=review_status,collection_id=collection_id,
-        scene=scene,attributes=attributes,work_job_id=work_job_id,include_source_collections=True,annotation_kind=annotation_kind,ai_pending=ai_pending,crop_label=crop_label,annotation_filter=annotation_filter,keypoint_status=keypoint_status)
+    conditions=await asset_conditions(db,project,'annotation',image_kind,q=q,platform_name=platform_name,device_name=device_name,label=label,review_status=review_status,collection_id=collection_id,
+        scene=scene,attributes=attributes,work_job_id=work_job_id,include_source_collections=True,annotation_kind=annotation_kind,annotation_source=annotation_source,ai_pending=ai_pending,crop_label=crop_label,annotation_filter=annotation_filter,keypoint_status=keypoint_status,seek=quick)
     if crop_label:response.headers['X-Asset-Crop-Label-Filter']='1'
     if work_job_id:response.headers['X-Asset-Work-Filter']='1'
     if attributes.attribute_key:response.headers['X-Asset-Attribute-Filter']='1'
@@ -355,10 +369,13 @@ async def asset_neighbors(asset_id: UUID, response:Response,label:str|None=Query
     if review_status:response.headers['X-Annotation-Review-Filter']='1'
     if collection_id:response.headers['X-Asset-Collection-Filter']='1'
     if scene:response.headers['X-Asset-Scene-Filter']='1'
+    if annotation_source:response.headers['X-Annotation-Source-Filter']='1'
+    if q:response.headers['X-Asset-Filename-Filter']='1'
+    if platform_name is not None or device_name:response.headers['X-Asset-Source-Filter']='1'
     # Compare against the stored timestamp, including SQLite's legacy timestamp representation.
     anchor_created = select(Asset.created_at).where(Asset.id == asset.id).correlate(None).scalar_subquery()
     # Evaluate expensive workflow and keypoint filters once for counts and both neighbors.
-    if work_job_id or keypoint_status != 'all':
+    if not quick and (work_job_id or keypoint_status != 'all'):
         queue = select(Asset.id, Asset.created_at).where(*conditions).cte('workflow_queue').prefix_with('MATERIALIZED')
         key, created = queue.c.id, queue.c.created_at
         conditions = []
@@ -369,19 +386,22 @@ async def asset_neighbors(asset_id: UUID, response:Response,label:str|None=Query
     ahead = tuple_(created, key) > anchor
     behind = tuple_(created, key) < anchor
     order = select(key).where(*conditions)
+    prev=order.where(ahead).order_by(created.asc(),key.asc()).limit(1).correlate(None).scalar_subquery()
+    nxt=order.where(behind).order_by(created.desc(),key.desc()).limit(1).correlate(None).scalar_subquery()
+    if quick:
+        matched,previous,following=(await db.execute(select(order.where(key==asset.id).exists(),prev,nxt))).one()
+        return dict(position=None,total=None,previous_id=previous,next_id=following,matched=matched)
     total, preceding, matched, previous, following = (await db.execute(
         select(func.count(key), func.count(key).filter(ahead),
-            func.count(key).filter(key==asset.id),
-            order.where(ahead).order_by(created.asc(),key.asc()).limit(1).correlate(None).scalar_subquery(),
-            order.where(behind).order_by(created.desc(),key.desc()).limit(1).correlate(None).scalar_subquery()).where(*conditions)
+            func.count(key).filter(key==asset.id),prev,nxt).where(*conditions)
     )).one()
     if not matched:
-        has_filter = bool(review_status or ai_pending or label or crop_label or collection_id or scene or attributes.attribute_key or work_job_id or image_kind != 'all' or keypoint_status != 'all' or annotation_filter != 'all')
+        has_filter = bool(q or annotation_source or platform_name is not None or device_name or review_status or ai_pending or label or crop_label or collection_id or scene or attributes.attribute_key or work_job_id or image_kind != 'all' or keypoint_status != 'all' or annotation_filter != 'all')
         if not has_filter:
             raise HTTPException(404, '资产不存在')
         return dict(position=0,total=total,previous_id=previous,next_id=following,matched=False)
     position = preceding + 1
-    include_matched = bool(review_status or ai_pending or crop_label or collection_id or scene or attributes.attribute_key or work_job_id or image_kind != 'all' or keypoint_status != 'all' or annotation_filter != 'all')
+    include_matched = bool(q or annotation_source or platform_name is not None or device_name or review_status or ai_pending or crop_label or collection_id or scene or attributes.attribute_key or work_job_id or image_kind != 'all' or keypoint_status != 'all' or annotation_filter != 'all')
     return {**dict(position=position, total=total, previous_id=previous, next_id=following), **({'matched': True} if include_matched else {})}
 
 async def original_source(db, asset, tenant_id):
@@ -422,17 +442,19 @@ async def asset_source(asset_id:UUID,tenant_id:int=Depends(get_tenant_id),db:Asy
 @router.get('/{asset_id}/source/content')
 async def asset_source_content(asset_id:UUID,request:Request,preview:bool=False,tenant_id:int=Depends(get_tenant_id),db:AsyncSession=Depends(get_db),current_user:User=Depends(get_current_user)):
     original,_=await original_source(db,await scoped_asset(db,asset_id,tenant_id),tenant_id)
-    response=await image_content(original,preview,if_none_match=request.headers.get("if-none-match"))
+    db.expunge(original)
     await db.rollback()
-    return response
+    return await image_content(original,preview,if_none_match=request.headers.get("if-none-match"))
 
 
 @router.get("/{asset_id}/content")
 async def asset_content(asset_id: UUID, request: Request, preview: bool = False, tenant_id: int = Depends(get_tenant_id),
                         db: AsyncSession = Depends(get_db), current_user: User = Depends(get_current_user)):
-    response=await image_content(await scoped_asset(db, asset_id, tenant_id),preview,if_none_match=request.headers.get("if-none-match"))
+    asset=await scoped_asset(db, asset_id, tenant_id)
+    # Release the connection before filesystem I/O and image decoding.
+    db.expunge(asset)
     await db.rollback()
-    return response
+    return await image_content(asset,preview,if_none_match=request.headers.get("if-none-match"))
 
 def image_preview(data, max_edge=1280):
     with Image.open(data) as picture:

@@ -33,6 +33,8 @@ def test_concurrent_claims_and_migration(isolated_pg):
     command.upgrade(config, '064')
     assert inspect(engine).has_table('review_claims')
 
+    command.upgrade(config,'head')
+
     async def race():
         async_engine = create_async_engine(engine.url.set(drivername='postgresql+asyncpg'))
         sessions = async_sessionmaker(async_engine, expire_on_commit=False)

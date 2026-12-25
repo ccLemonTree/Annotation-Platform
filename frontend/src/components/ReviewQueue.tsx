@@ -5,13 +5,13 @@ import apiClient, { API_BASE_URL } from '../api/client';
 
 import type { Annotation, NextClaim, Reservation } from '../api/annotations';
 import { datasetScope } from '../api/projects';
-import { preloadAsset } from '../api/assets';
+import { preloadAsset, queueSearch } from '../api/assets';
 import { preloadImageBlob } from '../utils/imageBlobCache';
 
 const url = '/api/annotations/review-claims';
 type Progress = { remaining: number; claimed: number; reviewers: { username: string; count: number }[] };
 const Session = createContext<{
-  token?:string; paused?:boolean; history?:Annotation[];
+  token?:string; verifiedJobId?:string; paused?:boolean; history?:Annotation[];
   nextQueue?:Record<string,unknown>; next?:(claim?:NextClaim)=>void;
 }>({});
 export const useReviewQueue = () => useContext(Session);
@@ -54,9 +54,9 @@ function release(claim: Reservation) {
 
 function filters(search: string) {
   const params=new URLSearchParams(search);
-  const scope: Record<string,unknown> = {ai_pending:params.get('ai_pending')==='1',crop_label:params.getAll('crop_label')};
+  const scope: Record<string,unknown> = {...queueSearch(params),ai_pending:params.get('ai_pending')==='1',crop_label:params.getAll('crop_label')};
   for (const key of ['image_kind','collection_id','work_job_id','label','keypoint_status','attribute_key',
-    'attribute_value','attribute_state','q','annotation_source']) {
+    'attribute_value','attribute_state']) {
     const value=params.get(key);
     if (value) scope[key]=value;
   }
@@ -181,7 +181,7 @@ export default function ReviewQueue({assetId,projectId,children}: {assetId:strin
     {(paused || message) && <Alert type="warning" showIcon title={message || '审核占用已失效，重新领取后可继续。'}
       action={<Button size="small" onClick={()=>{reclaim.current=paused;setReload(n=>n+1);}}>重新领取</Button>} />}
     {claim?.asset_id===assetId
-      ? <Session.Provider value={{token:claim.token,paused,next,history:claim.history,
+      ? <Session.Provider value={{token:claim.token,paused,next,history:claim.history,verifiedJobId:claim.verified_job_id,
         nextQueue:{...filters(search),project_id:projectId,preferred_id:claim.preview_id??undefined,preview:true}}}>{children}</Session.Provider>
       : !message && <Spin tip="正在领取待审核图片"><div style={{minHeight:120}}/></Spin>}
   </>;

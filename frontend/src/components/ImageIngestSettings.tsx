@@ -78,7 +78,7 @@ export default function ImageIngestSettings({collectionId,collectionName,onSaved
         </Form.Item>
         <Form.Item name="classification_enabled" valuePropName="checked"><Checkbox>启用自动场景分类</Checkbox></Form.Item>
         <Form.Item label="从模型管理复制（可选）" extra="复制地址和模型 ID，复制后可手动修改。可选无需鉴权或使用 QWEN_API_KEY 的模型。">
-          <Select aria-label="复制模型管理配置" placeholder="选择已启用的 OpenAI Chat 模型" allowClear value={copiedModel}
+          <Select aria-label="复制模型管理配置" showSearch={{optionFilterProp:'label'}} placeholder="选择已启用的 OpenAI Chat 模型" allowClear value={copiedModel}
             options={models.map(model=>({value:model.id,label:canCopyModel(model)?model.name:`${model.name}（暂不支持复制鉴权）`,disabled:!canCopyModel(model)}))} onChange={id=>{
               setCopiedModel(id);const model=models.find(item=>item.id===id&&canCopyModel(item));
               if(model){form.setFieldsValue({base_url:model.base_url,model:model.model_name});setConnection('');}

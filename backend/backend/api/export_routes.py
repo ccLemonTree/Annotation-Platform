@@ -17,7 +17,6 @@ from datetime import datetime, timedelta, timezone
 import hashlib
 import uuid
 import logging
-from collections import Counter
 from typing import Literal
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 from starlette.background import BackgroundTask
@@ -28,7 +27,7 @@ from services.storage import LocalStorage, get_storage
 from services.auth import create_access_token, decode_access_token
 from services.snapshot_manifests import manifest_summary, read_manifest, write_manifest
 from services.annotation_export import DEFAULT_CLASSIFICATION_VAL_RATIO
-from services.detection_export import training_package, export_rows, category_labels, coco_document, preview_splits, preview_simple_split
+from services.detection_export import detection_summary, training_package, export_rows, category_labels, coco_document, preview_splits, preview_simple_split
 from services.validation_upload import stage_archive, load_upload
 from services.annotation_scope import eligible_assets
 from services.dataset_splits import SplitPolicy, SplitSource, source_metadata
@@ -50,13 +49,8 @@ router = APIRouter()
 async def export_summary(project_id: UUID, work_job_id:UUID|None=None, image_kind:Literal['all','originals','crops']='all',
                          db: AsyncSession = Depends(get_db), user: User = Depends(get_current_user)):
     project = await scoped_project(db, project_id, user.tenant_id)
-    rows, _ = await export_rows(db, project, False, lock=False, scope=await dataset_scope(db,project,work_job_id,image_kind))
-    def counts(annotations):
-        return dict(images=len(annotations), images_by_label=dict(Counter(
-            label for ann in annotations for label in {box['label'] for box in ann.annotation_data['boxes']})))
-    return dict(labels=category_labels(project, rows, None),
-        all=counts([ann for _, ann in rows]),
-        approved=counts([ann for _, ann in rows if ann.status_for('detection') == 'approved']))
+    scope=await dataset_scope(db,project,work_job_id,image_kind)
+    return await detection_summary(db,project,scope)
 
 
 @router.get("/projects/{project_id}/export")

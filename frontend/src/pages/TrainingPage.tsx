@@ -4,7 +4,8 @@ import { Link, useSearchParams } from 'react-router-dom';
 import { Alert, AutoComplete, Button, Card, Checkbox, Col, Collapse, Descriptions, Drawer, Form, Input, InputNumber, Modal, Row, Select, Space, Spin, Switch, Table, Tabs, Tag, Typography } from 'antd';
 import { getGpuResources } from '../api/gpuResources';
 import type { GpuResource, GpuServer } from '../api/gpuResources';
-import { getProjects } from '../api/projects';
+import ProjectSearchSelect from '../components/ProjectSearchSelect';
+import { getProject } from '../api/projects';
 import type { Project } from '../api/projects';
 import { createTrainingRun, updateTrainingRun, deleteTrainingRun, downloadTrainingArtifact, getTrainingArtifacts, getTrainingCatalog, getTrainingK8sNodes, getTrainingDefaults, getTrainingLogs, getTrainingRun, getTrainingRuns, getTrainingServers, getTrainingSnapshots, getTrainingTrainers, trainingAction } from '../api/training';
 import { archiveTrainingModel, downloadRepositoryModel, getRepositoryModel, getRepositoryModels } from '../api/modelRepository';
@@ -62,7 +63,7 @@ export default function TrainingPage({ embeddedProject }: { embeddedProject?: Pr
   const contextId=embeddedProjectId || params.get('project_id');
   const [form] = Form.useForm();
   const admin = useCurrentUser()?.role === 'admin';
-  const [catalog, setCatalog] = useState<Record<string, TrainingTemplate>>({}), [servers, setServers] = useState<GpuServer[]>([]), [projects, setProjects] = useState<Project[]>([]);
+  const [catalog, setCatalog] = useState<Record<string, TrainingTemplate>>({}), [servers, setServers] = useState<GpuServer[]>([]), [contextProject,setContextProject]=useState<Project>();
   const [trainers, setTrainers] = useState<TrainingTrainer[]>([]);
   const [savedTrainer, setSavedTrainer] = useState<TrainingTrainer>();
   const [manageTrainers, setManageTrainers] = useState(false);
@@ -133,7 +134,13 @@ export default function TrainingPage({ embeddedProject }: { embeddedProject?: Pr
   const selectedSnapshot=compatibleSnapshots.find(row=>row.snapshot.id===selectedSnapshotId);
   const snapshotInfo=selectedSnapshot;
   const datasetFormat=trainer?.dataset_format || (taskType==='embedding'?(lossType||'infonce'):'swift_sft');
-  const context=embeddedProject || projects.find(project=>project.id===contextId);
+  const context=embeddedProject || (contextProject?.id===contextId?contextProject:undefined);
+  useEffect(()=>{
+    if(embeddedProjectId||!contextId)return;
+    let active=true;
+    getProject(contextId).then(p=>{if(active)setContextProject(p);}).catch(e=>{if(active)setError(errorText(e));});
+    return ()=>{active=false;};
+  },[contextId,embeddedProjectId]);
   useEffect(() => {
     if (!admin) return;
     const controller = new AbortController();
@@ -150,13 +157,6 @@ export default function TrainingPage({ embeddedProject }: { embeddedProject?: Pr
     getTrainingCatalog(controller.signal).then(setCatalog).catch(e => { if (!controller.signal.aborted) setError(errorText(e)); });
     if (admin) {
       getTrainingServers(controller.signal).then(setServers).catch(e => { if (!controller.signal.aborted) setError(errorText(e)); });
-      if(!embeddedProjectId)(async()=>{const rows:Project[]=[];
-        for(let page=1;!controller.signal.aborted;page++){
-          const result=await getProjects({page,page_size:100});rows.push(...result.items);
-          if(rows.length>=result.total||!result.items.length)break;
-        }
-        if(!controller.signal.aborted)setProjects(rows);
-      })().catch(e => { if (!controller.signal.aborted) setError(errorText(e)); });
     }
     return () => controller.abort();
   }, [admin,embeddedProjectId]);
@@ -451,9 +451,9 @@ export default function TrainingPage({ embeddedProject }: { embeddedProject?: Pr
         {kind==='yolo_pose'&&<Form.Item name="dataset_path" label="服务器数据 YAML（可选）" extra="留空时选择 Pose 冻结版本。使用服务器 YAML 时需要配置 kpt_shape。"
           rules={[{pattern:/^\/.*\.ya?ml$/i,message:'请填写服务器 YAML 的绝对路径'}]}><Input allowClear placeholder="/ai/chen/training/dataset/data.yaml" /></Form.Item>}
         {dinov3 && <Alert type="info" showIcon title="DINOv3 电瓶车等目标的监督检测微调" description="使用 dinov3/vits16-ltdetr-coco 完整预训练检测权重；先完成框标注、审核和train/val划分。原始图片不能直接用于本训练器。默认1000步、总batch 4是小数据起点，需用独立验证图片评估；不使用test集训练或选模型。" style={{ marginBottom: 16 }} />}
-        {swift?<TrainingPlatformData key={datasetFormat} form={form} projects={context ? [context] : projects} format={datasetFormat} showSwiftBatchNote={!trainer} projectLocked={!!context} onOpenFreeze={()=>setOpen(false)}/>: !(kind==='yolo_pose'&&poseDatasetPath)&&<Row gutter={16}>
-          <Col xs={24} md={12}><Form.Item name="project_id" label="冻结导出所属项目" rules={[{ required: true }]}><Select disabled={!!context} showSearch optionFilterProp="label" options={(context ? [context] : projects).map(p => ({ value: p.id, label: p.project_name }))} onChange={id => { clearLabels(); form.setFieldValue('snapshot_id', undefined); loadSnapshots(id); }} /></Form.Item></Col>
-          <Col xs={24} md={12}><Form.Item name="snapshot_id" label="冻结版本" rules={[{ required: true }]} extra={<Space wrap><span>{kind === 'damo_yolo' ? '支持 YOLO 和 COCO 冻结版本。YOLO 在训练启动时转换。' : '选择同时包含训练集和验证集的冻结版本。'}</span><Button type="link" size="small" disabled={!form.getFieldValue('project_id')} loading={snapshotLoading} onClick={()=>loadSnapshots(form.getFieldValue('project_id'))}>重新读取冻结版本</Button></Space>}><Select loading={snapshotLoading} onChange={id => { clearLabels(); const available = snapshots.find(s => s.id === id)?.manifest.labels || []; setDatasetLabels(available); form.setFieldValue('selected_labels', available.length ? available : null); }} options={compatibleSnapshots.map(({snapshot:s,problems}) => ({ value: s.id, disabled: !!problems.length, label: `${s.version_label ? s.version_label+' · ' : ''}${s.format.toUpperCase()} · ${new Date(s.created_at).toLocaleString('zh-CN')} · ${s.id.slice(0, 8)}${problems.length ? ' · ' + problems.join('、') : ''}` }))} /></Form.Item></Col>
+        {swift?<TrainingPlatformData key={datasetFormat} form={form} project={context} format={datasetFormat} showSwiftBatchNote={!trainer} projectLocked={!!contextId} onOpenFreeze={()=>setOpen(false)}/>: !(kind==='yolo_pose'&&poseDatasetPath)&&<Row gutter={16}>
+          <Col xs={24} md={12}><Form.Item name="project_id" label="冻结导出所属项目" rules={[{ required: true }]}><ProjectSearchSelect locked={context} disabled={!!contextId} onChange={id => { clearLabels(); form.setFieldValue('snapshot_id', undefined); loadSnapshots(id); }} /></Form.Item></Col>
+          <Col xs={24} md={12}><Form.Item name="snapshot_id" label="冻结版本" rules={[{ required: true }]} extra={<Space wrap><span>{kind === 'damo_yolo' ? '支持 YOLO 和 COCO 冻结版本。YOLO 在训练启动时转换。' : '选择同时包含训练集和验证集的冻结版本。'}</span><Button type="link" size="small" disabled={!form.getFieldValue('project_id')} loading={snapshotLoading} onClick={()=>loadSnapshots(form.getFieldValue('project_id'))}>重新读取冻结版本</Button></Space>}><Select showSearch optionFilterProp="label" loading={snapshotLoading} onChange={id => { clearLabels(); const available = snapshots.find(s => s.id === id)?.manifest.labels || []; setDatasetLabels(available); form.setFieldValue('selected_labels', available.length ? available : null); }} options={compatibleSnapshots.map(({snapshot:s,problems}) => ({ value: s.id, disabled: !!problems.length, label: `${s.version_label ? s.version_label+' · ' : ''}${s.format.toUpperCase()} · ${new Date(s.created_at).toLocaleString('zh-CN')} · ${s.id.slice(0, 8)}${problems.length ? ' · ' + problems.join('、') : ''}` }))} /></Form.Item></Col>
         </Row>}
         {!swift && !(kind==='yolo_pose'&&poseDatasetPath) && <>
           {selectedProjectId && !snapshotLoading && !compatibleSnapshots.some(row=>!row.problems.length) && <Alert type="warning" showIcon style={{marginBottom:16}}

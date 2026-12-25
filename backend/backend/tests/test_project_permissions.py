@@ -82,7 +82,15 @@ async def test_member_reviews_completed_outputs_during_preannotation(client,perm
     assert client.get(nav,params=query,headers=reviewer).json()['total']==1
     claim_url='/api/annotations/review-claims/'
     scope={'project_id':str(project.id),'work_job_id':str(job.id)}
-    claim=client.post(claim_url+'acquire',headers=reviewer,json=scope).json()
+    assert client.get(claim_url+'progress',params=scope,headers=reviewer).json()['remaining']==1
+    fast=client.get(nav,params={**query,'quick':True},headers=reviewer).json()
+    assert fast['matched'] and not fast['next_id'] and not fast['previous_id']
+    management=f'/api/projects/{project.id}/annotation-queue'
+    for action in ('list','preview','apply'):
+        assert client.post(management+'/'+action,headers=reviewer,json={}).status_code==403
+    assert client.post(claim_url+'acquire',headers=reviewer,json={**scope,'device_name':'missing-device'}).json()['asset_id'] is None
+    claim=client.post(claim_url+'acquire',headers=reviewer,json={**scope,'preview':True}).json()
+    assert claim['verified_job_id']==str(job.id) and claim['history'][0]['id']==str(current.id)
     assert claim['asset_id']==str(current.asset_id)
     assert client.post(claim_url+'acquire',headers=p['admin'],json=scope).json()['asset_id'] is None
     assert client.post(claim_url+'release',headers=reviewer,json=claim).status_code==200
@@ -488,7 +496,9 @@ async def test_review_and_next_respects_scope_and_returns_fresh_history(client, 
     await test_db.commit()
     url='/api/annotations/review-claims/acquire'
     scope={'project_id':project,'label':'person','image_kind':'originals'}
-    token=client.post(url,headers=headers,json={**scope,'preferred_id':str(first.asset_id)}).json()['token']
+    acquired=client.post(url,headers=headers,json={**scope,'preferred_id':str(first.asset_id),'preview':True}).json()
+    assert acquired['history'][0]['asset_id']==str(first.asset_id)
+    token=acquired['token']
     path=f'/api/annotations/{first.id}/review'
     body={'approved':True,'claim_token':token,'kind':'detection','pending_only':True,'next_queue':scope}
     assert client.post(path,headers=headers,json={**body,'next_queue':{'project_id':str(p['hidden'].id)}}).status_code==400

@@ -41,6 +41,9 @@ class AnnotationUpdate(ReviewGuard):
 
 class Queue(AttributeFilters):
     preview: bool = False
+    scene: str | None = Field(None, min_length=1, max_length=60)
+    platform_name: str | None = Field(None, max_length=200)
+    device_name: str | None = Field(None, max_length=200)
     project_id: UUID
     preferred_id: UUID | None = None
     exact: bool = False

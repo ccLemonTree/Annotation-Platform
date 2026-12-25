@@ -147,15 +147,28 @@ async def ai_generate_workflow_script(request:WorkflowAiScriptRequest,ctx=Depend
 
 
 @router.get('/{project_id}/work/workflows')
-async def list_workflows(page:int=Query(1,ge=1),lightweight:bool=False,ctx=Depends(context)):
+async def list_workflows(page:int=Query(1,ge=1),lightweight:bool=False,q:str=Query('',max_length=150),
+                         run_ids:list[UUID]|None=Query(None,max_length=10),ctx=Depends(context)):
     from collections import defaultdict
     db,_,project=ctx
     workflow=ProjectWorkJob.options['workflow_id'].as_string()
     step=ProjectWorkJob.options['workflow_step'].as_integer()
+    filters=[]
+    if run_ids:
+        filters.append(ProjectWorkJob.id.in_(run_ids))
+    if keyword:=q.strip():
+        matches=select(workflow).where(ProjectWorkJob.project_id==project.id,or_(
+            ProjectWorkJob.options['workflow_name'].as_string().icontains(keyword,autoescape=True),
+            ProjectWorkJob.options['title'].as_string().icontains(keyword,autoescape=True),
+            ProjectWorkJob.model['config']['name'].as_string().icontains(keyword,autoescape=True),
+            ProjectWorkJob.operation.in_([op for op,name in OPERATION_TITLES.items() if keyword.casefold() in name.casefold()]),
+            workflow.icontains(keyword,autoescape=True),
+            cast(ProjectWorkJob.id,String).icontains(keyword,autoescape=True)))
+        filters.append(workflow.in_(matches))
     roots=(await db.execute(select(ProjectWorkJob.id,ProjectWorkJob.created_at,
-        ProjectWorkJob.options['workflow_name'].as_string().label('name')).where(ProjectWorkJob.project_id==project.id,step==0,
+        ProjectWorkJob.options['workflow_name'].as_string().label('name')).where(ProjectWorkJob.project_id==project.id,step==0,*filters,
         ProjectWorkJob.options['workflow_hidden'].as_boolean().is_not(True))
-        .order_by(ProjectWorkJob.created_at.desc(),ProjectWorkJob.id).offset((page-1)*10).limit(10))).all()
+        .order_by(ProjectWorkJob.created_at.desc(),ProjectWorkJob.id).offset(0 if run_ids else (page-1)*10).limit(10))).all()
     if not roots:
         return []
     root_ids=[str(root.id) for root in roots]
@@ -197,7 +210,10 @@ async def workflow_config(workflow_id:UUID,ctx=Depends(context)):
             config['labels']=model.get('labels',[])
         default_prompt=(model.get('chat_prompts') or {}).get('review' if job.operation=='ai_review' else job.operation)
         result['steps'].append(dict(id=str(job.id),operation=job.operation,model_name=model.get('name'),
-            model_revision=job.model.get('revision'),default_prompt=default_prompt,**config))
+            model_id=job.model.get('id'),model_revision=job.model.get('revision'),
+            **({'resolved_keypoints':job.options.get('project_keypoints') or job.options.get('plate_points')}
+               if job.operation in ('plate_ocr','preannotate_keypoints') else {}),
+            default_prompt=default_prompt,**config))
     return result
 
 

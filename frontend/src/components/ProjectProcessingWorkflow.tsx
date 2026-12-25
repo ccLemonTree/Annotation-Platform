@@ -106,6 +106,9 @@ function upstreamCropLabels(steps: WorkflowStep[], stepIndex: number, models: Mo
 }
 
 function HistoryConfig({ config }: { config: WorkflowHistoryConfig }) {
+  const [selected,setSelected]=useState<string>();
+  const [current,setCurrent]=useState<ModelService[]>();
+  const [comparisonError,setComparisonError]=useState('');
   const cropEntry = config.steps.findIndex(step => step.id === config.uploaded_crop_job_id);
   const source = config.source_job_id
     ? `已有任务输出 · ${config.source_job_id}`
@@ -116,6 +119,13 @@ function HistoryConfig({ config }: { config: WorkflowHistoryConfig }) {
     config.steps.map((s, idx) => ({ ...s, node_key: s.node_key || `step_${idx}` })),
     config.edges,
   );
+  const summaries=new Map(normalized.steps.flatMap((node,index)=>{
+    const s=config.steps[index];
+    if(!MODEL_OPERATIONS.has(s.operation) && s.operation!=='plate_ocr')return [];
+    const detail=s.operation==='preannotate_keypoints' ? s.keypoint_mode==='full_image'?'整图':s.keypoint_mode==='crop_first'?'先裁剪':''
+      : ['crop','detect','preannotate'].includes(s.operation)&&s.confidence!=null?'置信度 '+s.confidence:s.prompt?.slice(0,24);
+    return [[node.node_key!,{subtitle:[s.model_name||'模型未记录',s.model_revision==null?'':'V'+s.model_revision,detail].filter(Boolean).join(' · ')}] as const];
+  }));
   return (
     <Space orientation="vertical" style={{ width: '100%' }} size="middle">
       <Descriptions
@@ -128,8 +138,19 @@ function HistoryConfig({ config }: { config: WorkflowHistoryConfig }) {
           ...(cropEntry < 0 ? [] : [{ key: 'entry', label: '新上传裁剪图的起始步骤', children: `第 ${cropEntry + 1} 步 · ${operations[config.steps[cropEntry].operation]}` }]),
         ]}
       />
-      <WorkflowCanvas steps={normalized.steps} edges={normalized.edges} models={[]} inputLabel={source} readonly />
+      <Space wrap>
+        <Typography.Text type="secondary">运行时配置 · 点击节点查看参数</Typography.Text>
+        <Button size="small" onClick={()=>getModelServices({enabled:true}).then(rows=>{setCurrent(rows);setComparisonError('');})
+          .catch(e=>setComparisonError(errorText(e)))}>对比当前模型版本</Button>
+        {comparisonError&&<Typography.Text type="danger">{comparisonError}</Typography.Text>}
+      </Space>
+      <WorkflowCanvas steps={normalized.steps} edges={normalized.edges} models={[]} inputLabel={source} readonly
+        summaries={summaries} selectedKey={selected} onSelectNode={key=>{
+          setSelected(key);
+          document.getElementById('history-'+config.steps[normalized.steps.findIndex(n=>n.node_key===key)].id)?.scrollIntoView({block:'nearest'});
+        }}/>
       {config.steps.map((step, index) => {
+        const live=current?.find(m=>m.id===step.model_id);
         const detection = ['crop', 'detect', 'preannotate'].includes(step.operation);
         const review = step.operation === 'ai_review';
         const classify = step.operation === 'classify';
@@ -149,7 +170,8 @@ function HistoryConfig({ config }: { config: WorkflowHistoryConfig }) {
           step.attribute_templates?.map(template => ({ name: template.name, config: template.config })) ??
           (step.attribute_schema ? [{ name: '统一使用一套属性', config: step.attribute_schema }] : []);
         return (
-          <Card key={step.id} size="small" title={`${index + 1}. ${step.title || operations[step.operation]}`}>
+          <Card key={step.id} id={'history-'+step.id} size="small"
+            style={{borderColor:selected===normalized.steps[index].node_key?'var(--ui-primary)':undefined}} title={`${index + 1}. ${step.title || operations[step.operation]}`}>
             <Descriptions
               size="small"
               column={1}
@@ -161,6 +183,17 @@ function HistoryConfig({ config }: { config: WorkflowHistoryConfig }) {
                     ? `${step.model_name || '未记录'}${step.model_revision == null ? '' : ` · 配置版本 ${step.model_revision}`}`
                     : step.model_name || operations[step.operation],
                 },
+                ...(current&&isModel?[{key:'live',label:'当前模型',children:live?
+                  live.name+' · V'+live.revision+(live.revision===step.model_revision?'（版本一致）':'（版本已变更）'):'不可用或旧记录缺少模型 ID'}]:[]),
+                ...(step.operation==='preannotate_keypoints'?[
+                  {key:'mode',label:'识别模式',children:step.keypoint_mode==='full_image'?'整图':step.keypoint_mode==='crop_first'?'先裁剪':'未记录'},
+                  {key:'pad',label:'外扩比例',children:step.keypoint_expansion==null?'未记录':Math.round(step.keypoint_expansion*10000)/100+'%'},
+                  {key:'overwrite',label:'覆盖已有关键点',children:step.overwrite_keypoints==null?'未记录':step.overwrite_keypoints?'是':'否'},
+                ]:[]),
+                ...(['preannotate_keypoints','plate_ocr'].includes(step.operation)?[
+                  {key:'points',label:'关键点',children:step.keypoint_names?.join('、')||step.resolved_keypoints?.join('、')||'未记录'},
+                  {key:'targets',label:'目标类别',children:step.labels?.join('、')||'项目默认'},
+                ]:[]),
                 ...(detection || review ? [{ key: 'labels', label: review ? '审核类别' : '检测类别', children: step.labels?.map(detectionLabel).join('、') || (review ? '全部项目类别' : '模型默认类别') }] : []),
                 ...(classify ? [
                   {key:'labels',label:'分类类别',children:step.labels?.join('、')||'全部项目类别'},
@@ -298,6 +331,7 @@ export default function ProjectProcessingWorkflow({
   const [progress, setProgress] = useState<WorkflowRun[]>();
   const [rates,setRates]=useState<Record<string,number>>({});
   const runs=progress??[];
+  const [historyQuery,setHistoryQuery]=useState('');
   const [outlines,setOutlines]=useState<WorkflowOutline[]>();
   const [progressError,setProgressError]=useState('');
   const [page, setPage] = useState(1);
@@ -314,15 +348,17 @@ export default function ProjectProcessingWorkflow({
   const [dryRunByNode, setDryRunByNode] = useState<Map<string, WorkflowDryRunNodeReport>>();
   const lastLoadedSeq = useRef(0);
   const startAttempt = useRef<{ draft: string; id: string } | undefined>(undefined);
+  const [copiedModels,setCopiedModels]=useState<WorkflowHistoryConfig['steps']>([]);
   const pendingModelNames = useRef<Map<string, string>>(new Map());
 
   const applyHistoryConfig = (config: WorkflowHistoryConfig) => {
+    setCopiedModels(config.steps.filter(s=>MODEL_OPERATIONS.has(s.operation)));
     const modelNameMap = new Map<string, string>();
     let extractedSchema: AttributeSchema | undefined;
     const mappedSteps: WorkflowStep[] = config.steps.map((s, idx) => {
       const nodeKey = s.node_key || `step_${idx}`;
       const matchedModelId =
-        (s as unknown as WorkflowStep).model_id ||
+        s.model_id ||
         (s.model_name ? models.find(m => m.name === s.model_name)?.id : undefined) ||
         null;
       if (!matchedModelId && s.model_name) modelNameMap.set(nodeKey, s.model_name);
@@ -342,6 +378,10 @@ export default function ProjectProcessingWorkflow({
         save_input_boxes: s.save_input_boxes,
         inherit_boxes: s.inherit_boxes,
         min_box_retention: s.min_box_retention,
+        keypoint_mode:s.keypoint_mode,
+        keypoint_expansion:s.keypoint_expansion,
+        keypoint_names:s.keypoint_names?.slice(),
+        overwrite_keypoints:s.overwrite_keypoints,
         overwrite_classification: s.overwrite_classification,
         auto_approve_confidence: s.auto_approve_confidence,
         attribute_templates: s.attribute_templates ? structuredClone(s.attribute_templates) : undefined,
@@ -502,11 +542,11 @@ export default function ProjectProcessingWorkflow({
     setProgress(undefined);
     setOutlines(undefined);
     setProgressError('');
-    getWorkflowOutlines(projectId,page,controller.signal)
+    getWorkflowOutlines(projectId,page,controller.signal,historyQuery)
       .then(rows=>{if(!controller.signal.aborted)setOutlines(rows);})
       .catch(()=>{/* The full history request also supplies the list and handles errors. */});
     return ()=>controller.abort();
-  },[projectId,page,history,visible]);
+  },[projectId,page,history,visible,historyQuery]);
 
   useEffect(() => {
     if (!history || !visible) return;
@@ -514,11 +554,19 @@ export default function ProjectProcessingWorkflow({
     let active = true, pending = false, shouldPoll = true;
     let previous: Map<string,number>|undefined;
     let sampledAt=0;
+    let lastRows:WorkflowRun[]=[];
+    let refreshCount=0;
+    const changing=(run:WorkflowRun)=>run.steps.some(job=>running(job)||job.follow_uploads)||
+      (run.steps.some(waitingToStart)&&!run.steps.some(job=>job.counts.failed||job.counts.cancelled));
     const read = async () => {
       if (pending) return;
       pending = true;
       try {
-        const rows = await getWorkflows(projectId, page,controller.signal);
+        const updating=lastRows.filter(changing);
+        const partial=updating.length>0&&updating.length<lastRows.length&&++refreshCount%10!==0;
+        const fresh=await getWorkflows(projectId,page,controller.signal,historyQuery,partial?updating.map(run=>run.id):undefined);
+        const rows=partial?lastRows.map(old=>fresh.find(row=>row.id===old.id)??old):fresh;
+        lastRows=rows;
         if (!active)return;
         const now=performance.now();
         const elapsed=now-sampledAt;
@@ -536,11 +584,7 @@ export default function ProjectProcessingWorkflow({
         setRates(speeds);
         setProgress(rows);
         setProgressError('');
-        shouldPoll = rows.some(
-          run =>
-            run.steps.some(job => running(job) || job.follow_uploads) ||
-            (run.steps.some(waitingToStart) && !run.steps.some(job => job.counts.failed || job.counts.cancelled)),
-        );
+        shouldPoll = rows.some(changing);
       } catch (cause) {
         if (active) setProgressError(errorText(cause));
       } finally {
@@ -550,7 +594,7 @@ export default function ProjectProcessingWorkflow({
     void read();
     const timer = setInterval(() => { if (shouldPoll && !document.hidden) void read(); }, 3500);
     return () => { active = false; controller.abort(); clearInterval(timer); };
-  }, [projectId, page, revision, history, visible]);
+  }, [projectId, page, revision, history, visible, historyQuery]);
 
   useEffect(()=>{
     if(!history||!visible||!openJob)return;
@@ -927,6 +971,13 @@ export default function ProjectProcessingWorkflow({
             />
           )}
 
+          {copiedModels.some(s=>models.some(m=>m.id===s.model_id&&m.revision!==s.model_revision)||!s.model_id)&&
+            <Alert type="warning" showIcon title="历史模型版本已变化或缺少模型 ID，启动前请核对当前配置"
+              description={copiedModels.map(s=>{
+                const live=models.find(m=>m.id===s.model_id);
+                return !s.model_id||live&&live.revision!==s.model_revision?
+                  <div key={s.id}>{s.model_name} · V{s.model_revision??'未知'} → {live?'V'+live.revision:'按名称匹配，请核对'}</div>:null;
+              })} closable onClose={()=>setCopiedModels([])}/>}
           <WorkflowGraphBuilder
             projectKeypoints={project.label_schema?.keypoints}
             classificationLabels={project.task_type==='classification'?(project.label_schema?.labels as string[]|undefined)??[]:undefined}
@@ -1008,6 +1059,8 @@ export default function ProjectProcessingWorkflow({
       {history && (
         <Card
           title="工作流记录"
+          extra={<Input.Search aria-label="搜索工作流" placeholder="工作流、步骤、模型或任务 ID" allowClear maxLength={150}
+            style={{width:'min(310px,45vw)'}} onSearch={v=>{setHistoryQuery(v.trim());setPage(1);}}/>}
           size="small"
         >
           {progressError&&<Alert type="warning" showIcon title={`工作流进度读取失败：${progressError}`}
@@ -1176,6 +1229,7 @@ export default function ProjectProcessingWorkflow({
                       title: '操作',
                       render: (_, job) => (
                         <Space size="small" wrap>
+                          <Link to={'/annotations?project_id='+projectId+'&manage_queue=1&queue_step='+job.id}>管理标注数据</Link>
                           {!!job.total && <Button type="link" size="small" onClick={() => inspect(job.id)}>查看明细</Button>}
                           {resultCount(job) > 0 && <Link to={resultLink(job)}>查看结果图片</Link>}
                           {job.operation === 'quality' && resultCount(job) > 0 && (
@@ -1301,7 +1355,7 @@ export default function ProjectProcessingWorkflow({
         <Modal
           title={`工作流配置 · ${configRun?.name || ''}`}
           open={visible && !!configRun}
-          width={860}
+          width='min(1180px, 96vw)'
           onCancel={() => setConfigRun(undefined)}
           footer={
             <Space>
@@ -1324,7 +1378,7 @@ export default function ProjectProcessingWorkflow({
           styles={{ body: { maxHeight: '70vh', overflowY: 'auto' } }}
           loading={!historyConfig && !configError}
         >
-          {configError ? <Alert type="error" showIcon title={configError} /> : historyConfig && <HistoryConfig config={historyConfig} />}
+          {configError ? <Alert type="error" showIcon title={configError} /> : historyConfig && <HistoryConfig key={configRun?.id} config={historyConfig} />}
         </Modal>
       )}
     </Space>

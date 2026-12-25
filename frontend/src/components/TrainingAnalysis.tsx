@@ -79,7 +79,7 @@ export default function TrainingAnalysis({run,admin}:{run:TrainingRun;admin:bool
       <Link to="/models">管理分析模型 →</Link></Space>
     {admin&&<>
       <Typography.Text>分析大模型</Typography.Text>
-      <Select aria-label="训练分析大模型" style={{width:'100%'}} value={modelId} disabled={!!busy} placeholder="选择模型管理中已启用的对话模型" options={models.map(m=>({value:m.id,label:m.name}))} onChange={id=>{setModelId(id);setPrompt(models.find(m=>m.id===id)?.chat_prompts?.training_analysis||defaultPrompt);}}/>
+      <Select aria-label="训练分析大模型" showSearch={{optionFilterProp:'label'}} style={{width:'100%'}} value={modelId} disabled={!!busy} placeholder="选择模型管理中已启用的对话模型" options={models.map(m=>({value:m.id,label:m.name}))} onChange={id=>{setModelId(id);setPrompt(models.find(m=>m.id===id)?.chat_prompts?.training_analysis||defaultPrompt);}}/>
       {!models.length&&<Alert type="warning" title="请先在模型管理中配置并启用OpenAI对话模型；原始指标仍可查看。"/>}
       <PromptEditor key={modelId??'none'} title="本次训练分析提示词" buttonLabel="编辑提示词" value={prompt} onChange={setPrompt} defaultValue={models.find(m=>m.id===modelId)?.chat_prompts?.training_analysis||defaultPrompt} maxLength={8000} disabled={!!busy||!modelId}/>
       <Button aria-label="大模型分析并保存报告" type="primary" loading={busy==='analyze'} disabled={!!busy||!modelId||!prompt.trim()||!metrics.length} onClick={()=>{void execute(true);}}>大模型分析并保存报告</Button>

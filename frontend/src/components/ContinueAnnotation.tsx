@@ -2,7 +2,7 @@ import { useState } from 'react';
 import { Link,useNavigate } from 'react-router-dom';
 import { Button, message } from 'antd';
 import { isAxiosError } from 'axios';
-import { assetImageKind, defaultAnnotationImageKind, firstAnnotationImage, getAsset, getAssetNeighbors, readAssetImageKind } from '../api/assets';
+import { assetImageKind, queueSearch, readKeypointStatus, defaultAnnotationImageKind, firstAnnotationImage, getAsset, getAssetNeighbors, readAssetImageKind } from '../api/assets';
 import { readAnnotationProgress, clearAnnotationProgress } from './annotationProgress';
 import type { TaskType } from '../api/projects';
 import { useCurrentUser } from './currentUser';
@@ -25,14 +25,19 @@ export default function ContinueAnnotation({ projectId, taskType, reviewSearch =
       const explicit=search.has('image_kind');
       const preferred=explicit?readAssetImageKind(search.get('image_kind')):defaultAnnotationImageKind(mode);
       let asset;
-      if(progress&&!search.has('annotation_filter')){
+      if(progress&&!search.has('annotation_filter')&&!search.has('attribute_key')){
         try{const previous=await getAsset(progress.assetId,true);
           if(previous.project_id===projectId){
-            const neighbors=await getAssetNeighbors(previous.id,undefined,undefined,undefined,{work_job_id:workJobId});
+            const status=search.get('review_status');
+            const neighbors=await getAssetNeighbors(previous.id,search.get('label')||undefined,
+              status==='pending'||status==='approved'||status==='rejected'?status:undefined,search.get('collection_id')||undefined,
+              {...queueSearch(search),work_job_id:workJobId,image_kind:explicit?preferred:'all',annotation_kind:mode,
+                ai_pending:search.get('ai_pending')==='1'||undefined,crop_label:search.getAll('crop_label'),
+                keypoint_status:readKeypointStatus(search.get('keypoint_status')),quick:true});
             if(neighbors.matched!==false)asset=previous;
           }
         }catch(error){if(!isAxiosError(error)||![404,409].includes(error.response?.status||0))throw error;}
-        if(!asset&&!workJobId){clearAnnotationProgress(projectId);setRemoved(true);}
+        if(!asset&&!workJobId&&!search.has('q')&&!search.has('label')&&!search.has('collection_id')&&!search.has('annotation_source')){clearAnnotationProgress(projectId);setRemoved(true);}
       }
       if(!asset||preferred!=='all'&&assetImageKind(asset)!==preferred){
         const first=await firstAnnotationImage(projectId,search,preferred);

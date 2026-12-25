@@ -1,5 +1,5 @@
 import {preloadImageBlob} from '../utils/imageBlobCache';
-import {preloadAsset} from '../api/assets';
+import {preloadAsset,queueSearch} from '../api/assets';
 import { useEffect,useMemo,useRef,useState } from 'react';
 import JsonView from '../components/JsonView';
 import AnnotationLabelFilter from '../components/AnnotationLabelFilter';
@@ -28,7 +28,7 @@ import './ImageAnnotationWorkspace.css';
 type Data={description:string;labels:string[];skipped?:boolean;attribute_schema?:AttributeSchema;attributes?:AttributeValues};
 type QueueFilters=AssetAttributeFilters&{label?:string;crop_label?:string[];review_status?:Annotation['review_status'];collection_id?:string;image_kind?:AssetImageKind};
 const empty:Data={description:'',labels:[]};
-export default function ImageAnnotationWorkspace({asset,project,routeAssetId,cropLabels,suggestions={},suggestionsError,onRefreshSuggestions,imageView,setImageView}:{asset:Asset;project:Project;routeAssetId?:string;cropLabels:string[];suggestions?:Record<string,string[]>;suggestionsError?:string;onRefreshSuggestions?:()=>void;imageView:ImageView;setImageView:(view:ImageView)=>void}){
+export default function ImageAnnotationWorkspace({asset,project,initialHistory,routeAssetId,cropLabels,suggestions={},suggestionsError,onRefreshSuggestions,imageView,setImageView}:{asset:Asset;project:Project;initialHistory?:ReturnType<typeof readAnnotationHistory>;routeAssetId?:string;cropLabels:string[];suggestions?:Record<string,string[]>;suggestionsError?:string;onRefreshSuggestions?:()=>void;imageView:ImageView;setImageView:(view:ImageView)=>void}){
   const canvasPanels=useFittedImageColumn();
   const admin=useCurrentUser()?.role==='admin';
   const [params,setParams]=useSearchParams();
@@ -38,6 +38,7 @@ export default function ImageAnnotationWorkspace({asset,project,routeAssetId,cro
   const classification=project.task_type==='classification';
   const annotationLabel=params.get('label')||undefined,collectionId=params.get('collection_id')||undefined;
   const cropLabel=useMemo(()=>params.getAll('crop_label'),[params]);
+  const searchFilters=useMemo(()=>queueSearch(params),[params]);
   const workJobId=params.get('work_job_id')||undefined;
   const imageKind=readAssetImageKind(params.get('image_kind'));
   const attributeKey=classification?undefined:params.get('attribute_key')||undefined,attributeValue=attributeKey?params.get('attribute_value')||undefined:undefined;
@@ -61,6 +62,7 @@ export default function ImageAnnotationWorkspace({asset,project,routeAssetId,cro
   const [neighbors,setNeighbors]=useState<AssetNeighbors>(),[comment,setComment]=useState('');
   const [showShortcuts,setShowShortcuts]=useState(false);
   const [collections,setCollections]=useState<{id:string;name:string}[]>([]),[collectionError,setCollectionError]=useState(''),[collectionReload,setCollectionReload]=useState(0);
+  const [locatedAsset,setLocatedAsset]=useState<string>();
   const [navigationError,setNavigationError]=useState(''),[navigationReload,setNavigationReload]=useState(0);
   const [jumpPosition,setJumpPosition]=useState<number|null>(null),[jumping,setJumping]=useState(false);
   const [reviewDestination,setReviewDestination]=useState<{from:string;to:string}>();
@@ -83,7 +85,7 @@ export default function ImageAnnotationWorkspace({asset,project,routeAssetId,cro
     setComment('');setError('');setReviewDestination(undefined);setJumping(false);setCurrent(undefined);setVersions([]);setDraft(empty);setOriginal('');
     const history=session.history;
     const initialRead=!readAttempt && history?.some(a=>a.asset_id===asset.id && a.is_latest)
-      ? Promise.resolve({items:history}) : readAnnotationHistory(asset.id,controller.signal);
+      ? Promise.resolve({items:history}) : !readAttempt&&initialHistory||readAnnotationHistory(asset.id,controller.signal);
     initialRead.then(response=>{if(controller.signal.aborted)return;const latest=response.items.find(a=>a.is_latest);
         const saved=latest?.annotation_data||{};
         const data:Data={description:classification?'':saved.description||'',labels:classification?saved.labels||[]:[],
@@ -93,12 +95,12 @@ export default function ImageAnnotationWorkspace({asset,project,routeAssetId,cro
         setVersions(response.items);setCurrent(latest);setDraft(data);setOriginal(JSON.stringify(data));setLoadedAssetId(asset.id);})
       .catch(cause=>{if(!controller.signal.aborted)setReadError(historyError(cause));});
     return()=>controller.abort();
-  },[asset,routeAssetId,classification,readAttempt]);
-  useEffect(()=>{let active=true;setCollectionError('');
+  },[asset,initialHistory,routeAssetId,classification,readAttempt]);
+  useEffect(()=>{if(!collectionId&&!collectionReload)return;let active=true;setCollectionError('');
     getProjectAssetCollections(project.id,true).then(rows=>{if(active)setCollections(rows);})
       .catch(()=>{if(active)setCollectionError('图片集读取失败，请重试');});
     return()=>{active=false;};
-  },[project.id,collectionReload]);
+  },[project.id,collectionReload,collectionId]);
   useEffect(()=>{
     for(const id of [neighbors?.next_id,neighbors?.previous_id]){
       if(!id)continue;
@@ -106,11 +108,13 @@ export default function ImageAnnotationWorkspace({asset,project,routeAssetId,cro
       preloadAsset(id);
     }
   },[neighbors]);
+  const deferNavigation=!!session.token&&locatedAsset!==asset.id;
   useEffect(()=>{let active=true;setNeighbors(undefined);setNavigationError('');setJumpPosition(null);
-    getAssetNeighbors(asset.id,annotationLabel,reviewStatus,collectionId,{attribute_key:attributeKey,attribute_value:attributeValue,attribute_state:attributeState,work_job_id:workJobId,image_kind:imageKind,crop_label:cropLabel,annotation_kind:'image'}).then(rows=>{if(active){setNeighbors(rows);setJumpPosition(rows.matched===false?null:rows.position);}})
+    if(deferNavigation)return;
+    getAssetNeighbors(asset.id,annotationLabel,reviewStatus,collectionId,{...searchFilters,quick:locatedAsset!==asset.id,attribute_key:attributeKey,attribute_value:attributeValue,attribute_state:attributeState,work_job_id:workJobId,image_kind:imageKind,crop_label:cropLabel,annotation_kind:'image'}).then(rows=>{if(active){setNeighbors(rows);setJumpPosition(rows.matched===false?null:rows.position);}})
       .catch(()=>{if(active)setNavigationError('筛选图片顺序读取失败，请重试');});
     return()=>{active=false;};
-  },[asset.id,annotationLabel,cropLabel,reviewStatus,collectionId,attributeKey,attributeValue,attributeState,workJobId,imageKind,navigationReload]);
+  },[asset.id,deferNavigation,searchFilters,locatedAsset,annotationLabel,cropLabel,reviewStatus,collectionId,attributeKey,attributeValue,attributeState,workJobId,imageKind,navigationReload]);
   useEffect(()=>()=>{navigationRequest.current++;},[asset.id]);
   useEffect(()=>{if(!dirty)return;const warn=(event:BeforeUnloadEvent)=>{event.preventDefault();};window.addEventListener('beforeunload',warn);return()=>window.removeEventListener('beforeunload',warn);},[dirty]);
   const fail=(error:unknown)=>setError(isAxiosError(error)&&typeof error.response?.data?.detail==='string'?error.response.data.detail:'操作失败，请重试');
@@ -150,7 +154,7 @@ export default function ImageAnnotationWorkspace({asset,project,routeAssetId,cro
         if(session.next){session.next(updated.next_claim);return;}
       }
       if(session.next){session.next();return;}
-      const queue=neighbors??await getAssetNeighbors(asset.id,annotationLabel,reviewStatus,collectionId,{...attributeFilters,work_job_id:workJobId,image_kind:imageKind,crop_label:cropLabel,annotation_kind:'image'});setNeighbors(queue);
+      const queue=neighbors??await getAssetNeighbors(asset.id,annotationLabel,reviewStatus,collectionId,{...searchFilters,quick:true,...attributeFilters,work_job_id:workJobId,image_kind:imageKind,crop_label:cropLabel,annotation_kind:'image'});setNeighbors(queue);
       if(queue.next_id)setReviewDestination({from:asset.id,to:queue.next_id});
       else {setNavigationReload(value=>value+1);notice.info('已通过，当前筛选已无下一张');}
     }catch(error){fail(error);}finally{writing.current=false;setBusy(false);}
@@ -174,7 +178,7 @@ export default function ImageAnnotationWorkspace({asset,project,routeAssetId,cro
     if(!nextFilters.label&&!nextFilters.crop_label?.length&&!nextFilters.review_status&&!nextFilters.collection_id&&!nextFilters.attribute_key&&nextFilters.image_kind==='all'){setParams(query);return true;}
     const request=++navigationRequest.current;setJumping(true);
     try{
-      const result=await getAssets({project_id:project.id,work_job_id:workJobId,scope:'annotation', annotation_kind:'image',...nextFilters,page:1,page_size:1});
+      const result=await getAssets({...searchFilters,project_id:project.id,work_job_id:workJobId,scope:'annotation', annotation_kind:'image',...nextFilters,page:1,page_size:1});
       if(request!==navigationRequest.current)return false;
       if(!result.items[0]){notice.info('当前筛选没有匹配图片，已保留当前图片和筛选');return false;}
       await go(result.items[0].id,query);
@@ -189,11 +193,11 @@ export default function ImageAnnotationWorkspace({asset,project,routeAssetId,cro
   };
   const jump=async()=>{
     if(loading||!neighbors||busy||jumping)return;
-    if(jumpPosition===null||!Number.isInteger(jumpPosition)||jumpPosition<1||jumpPosition>neighbors.total){notice.warning(`请输入1到${neighbors.total}之间的整数`);return;}
+    if(jumpPosition===null||!Number.isInteger(jumpPosition)||jumpPosition<1||neighbors.total===null||jumpPosition>neighbors.total){notice.warning(`请输入1到${neighbors.total}之间的整数`);return;}
     if(jumpPosition===neighbors.position)return;
     const request=++navigationRequest.current;setJumping(true);
     try{
-      const result=await getAssets({project_id:project.id,work_job_id:workJobId,scope:'annotation', annotation_kind:'image',image_kind:imageKind,label:annotationLabel,crop_label:cropLabel,review_status:reviewStatus,collection_id:collectionId,...attributeFilters,page:jumpPosition,page_size:1});
+      const result=await getAssets({...searchFilters,project_id:project.id,work_job_id:workJobId,scope:'annotation', annotation_kind:'image',image_kind:imageKind,label:annotationLabel,crop_label:cropLabel,review_status:reviewStatus,collection_id:collectionId,...attributeFilters,page:jumpPosition,page_size:1});
       if(request!==navigationRequest.current)return;
       if(!result.items[0]){notice.warning('此序号已不存在，请重试切图读取');return;}
       await go(result.items[0].id);
@@ -266,14 +270,14 @@ export default function ImageAnnotationWorkspace({asset,project,routeAssetId,cro
     <div className="image-annotation-navigation"><Link to={back}>{workJobId&&admin?'返回处理结果':fromAttributes?'返回批量处理':fromAnnotation?'返回人工标注':fromReview?'返回审核列表':project.task_type==='vector'?'返回向量标注':admin?'返回项目图片':'返回标注与审核'}</Link>
       <Space wrap>
         {neighbors?.previous_id&&<Link aria-disabled={busy||jumping} onClick={event=>{if(busy||jumping)event.preventDefault();}} to={`/annotate/${neighbors.previous_id}?${params}`}>上一张</Link>}
-        {neighbors&&<Space size={6}><InputNumber aria-label="跳转图片序号" min={1} max={neighbors.total||1} precision={0} value={jumpPosition} placeholder={neighbors.matched===false?'未匹配':''} style={{width:88}} disabled={loading||busy||jumping||!neighbors.total} onChange={setJumpPosition} onPressEnter={()=>void jump()} title="输入图片序号，按回车跳转"/><Typography.Text aria-live="polite">{neighbors.matched===false?`未匹配 / ${neighbors.total} 张`:`第 ${neighbors.position} / ${neighbors.total} 张`}</Typography.Text></Space>}
+        {deferNavigation||neighbors?.total===null?<Button onClick={()=>setLocatedAsset(asset.id)}>定位并跳转图片</Button>:neighbors&&<Space size={6}><InputNumber aria-label="跳转图片序号" min={1} max={neighbors.total||1} precision={0} value={jumpPosition} placeholder={neighbors.matched===false?'未匹配':''} style={{width:88}} disabled={loading||busy||jumping||!neighbors.total} onChange={setJumpPosition} onPressEnter={()=>void jump()} title="输入图片序号，按回车跳转"/><Typography.Text aria-live="polite">{neighbors.matched===false?`未匹配 / ${neighbors.total} 张`:`第 ${neighbors.position} / ${neighbors.total} 张`}</Typography.Text></Space>}
         {neighbors?.next_id&&<Link aria-disabled={busy||jumping} onClick={event=>{if(busy||jumping)event.preventDefault();}} to={`/annotate/${neighbors.next_id}?${params}`}>下一张</Link>}
       </Space>
     </div>
     <Space wrap className="image-annotation-toolbar">
       <AnnotationImageKindSelect value={imageKind} cropsOnly={project.label_schema?.annotation_scope==='crops'}
         disabled={loading||dirty||busy||jumping} onChange={value=>void filterQueue({image_kind:value==='all'?undefined:value})}/>
-      <Select aria-label="筛选图片集" placeholder="全部图片集" allowClear showSearch optionFilterProp="label" value={collectionId} options={collections.map(row=>({value:row.id,label:row.name}))} style={{minWidth:170}} disabled={loading||dirty||busy||jumping} onChange={value=>void filterQueue({collection_id:value})}/>
+      <Select aria-label="筛选图片集" onOpenChange={open=>{if(open&&!collectionId&&!collectionReload)setCollectionReload(1);}} placeholder="全部图片集" allowClear showSearch optionFilterProp="label" value={collectionId} options={collections.map(row=>({value:row.id,label:row.name}))} style={{minWidth:170}} disabled={loading||dirty||busy||jumping} onChange={value=>void filterQueue({collection_id:value})}/>
       <AnnotationCropLabelSelect labels={cropLabels} value={cropLabel} disabled={loading||dirty||busy||jumping} onChange={crop_label=>void filterQueue({crop_label,...(crop_label.length&&imageKind==='originals'?{image_kind:'crops'}:{})})}/>
       <AnnotationLabelFilter schema={project.label_schema} value={annotationLabel}
         disabled={loading||dirty||busy||jumping} onChange={value=>void filterQueue({label:value})}/>
@@ -291,7 +295,7 @@ export default function ImageAnnotationWorkspace({asset,project,routeAssetId,cro
     {error&&<Alert type="error" showIcon title={error} style={{marginBottom:16}}/>}
     {navigationError&&<Alert type="error" showIcon title={navigationError} action={<Button size="small" onClick={()=>setNavigationReload(value=>value+1)}>重试切图读取</Button>}/>}
     {collectionError&&<Alert type="error" showIcon title={collectionError} action={<Button size="small" onClick={()=>setCollectionReload(value=>value+1)}>重试图片集读取</Button>}/>}
-    {neighbors?.matched===false&&<Alert type="info" showIcon title={neighbors.total?'当前图片已不符合筛选，上一张 / 下一张仍在筛选结果中切换':'当前筛选已无匹配图片，可清除筛选查看全部'} action={<Button size="small" disabled={dirty||busy||jumping} onClick={()=>void filterQueue({label:undefined,crop_label:[],review_status:undefined,collection_id:undefined,attribute_key:undefined,attribute_value:undefined,attribute_state:undefined,image_kind:undefined})}>清除筛选</Button>}/>}
+    {neighbors?.matched===false&&<Alert type="info" showIcon title={neighbors.total||neighbors.next_id||neighbors.previous_id?'当前图片已不符合筛选，上一张 / 下一张仍在筛选结果中切换':'当前筛选已无匹配图片，可清除筛选查看全部'} action={<Button size="small" disabled={dirty||busy||jumping} onClick={()=>void filterQueue({label:undefined,crop_label:[],review_status:undefined,collection_id:undefined,attribute_key:undefined,attribute_value:undefined,attribute_state:undefined,image_kind:undefined})}>清除筛选</Button>}/>}
     <div className="image-annotation-panels" ref={canvasPanels}><section className="image-annotation-picture" aria-label="当前标注图片" onLoadCapture={event=>{if(event.target instanceof SVGImageElement)setReadyImage(asset.id);}}>{!routeAssetId||routeAssetId===asset.id?<AnnotationImageViewer asset={asset} view={imageView} setView={setImageView}/>:<Spin/>}
     </section><div className="image-annotation-sidebar"><section className="image-annotation-fields" aria-label="标注内容" tabIndex={0}><Space orientation="vertical" size={attributeMode?'small':'middle'} style={{width:'100%'}}>
       <Checkbox data-annotation-skip checked={!!draft.skipped} disabled={loading||busy} onChange={e=>setDraft(e.target.checked?{labels:[],description:'',skipped:true}:{...empty})}>无法判断 / 跳过（不作负样本）</Checkbox>

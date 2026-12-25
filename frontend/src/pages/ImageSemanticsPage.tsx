@@ -128,11 +128,11 @@ export default function ImageSemanticsPage() {
       {error && <Alert style={{ marginTop: 12 }} type="error" showIcon title={error} />}
       {info && <Typography.Paragraph role="status">{info}</Typography.Paragraph>}
       <Space wrap style={{ width: '100%' }} styles={{ item: { maxWidth: '100%' } }}>
-        <Select aria-label="图片集筛选" allowClear placeholder="全部图片" value={collection} style={{ width: 220, maxWidth: '100%' }} disabled={working}
+        <Select aria-label="图片集筛选" showSearch={{optionFilterProp:'label'}} allowClear placeholder="全部图片" value={collection} style={{ width: 220, maxWidth: '100%' }} disabled={working}
           options={collections.map(group => ({ value: group.id, label: `${group.name} (${group.image_count})` }))}
           onChange={value => { invalidateSearch(); setCollection(value); setImagePage(1); setSelected([]); setQueryImage(undefined); setJobs([]); setJobsPage(1); setJobId(undefined); }} />
-        <Select aria-label="描述模型" allowClear placeholder="选择描述模型（可选）" value={captionModel} style={{ width: 240, maxWidth: '100%' }} options={modelOptions('caption')} onChange={setCaptionModel} disabled={working} />
-        <Select aria-label="向量模型" allowClear placeholder="选择Embedding模型" value={embeddingModel} style={{ width: 240, maxWidth: '100%' }} options={modelOptions('embedding')}
+        <Select aria-label="描述模型" showSearch={{optionFilterProp:'label'}} allowClear placeholder="选择描述模型（可选）" value={captionModel} style={{ width: 240, maxWidth: '100%' }} options={modelOptions('caption')} onChange={setCaptionModel} disabled={working} />
+        <Select aria-label="向量模型" showSearch={{optionFilterProp:'label'}} allowClear placeholder="选择Embedding模型" value={embeddingModel} style={{ width: 240, maxWidth: '100%' }} options={modelOptions('embedding')}
           onChange={value => { invalidateSearch(); setEmbeddingModel(value); }} disabled={working} />
       </Space>
       <Typography.Paragraph type="secondary" style={{ marginTop: 12 }}>

@@ -67,6 +67,7 @@ async def test_history_reads_saved_workflow_configuration(client,auth_headers,wo
         config=response.json()
         assert config['image_kind']=='originals' and config['source_job_id'] is None
         crop,attributes=config['steps']
+        assert crop['model_id']==str(env.models[0].id)
         assert crop['confidence']==confidence and crop['labels']==['person']
         assert attributes['attribute_prompt']=='读取动作' and attributes['attribute_schema']==schema
         assert 'base_url' not in response.text and 'api_key_env' not in response.text

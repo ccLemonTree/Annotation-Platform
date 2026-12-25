@@ -270,7 +270,7 @@ export default function ImageUploadDialog({open,initialName,collections,onClose,
         action={<Button size="small" onClick={refresh}>刷新记录</Button>}/>}
       {!summaryError&&visibleBatch&&<>
         <Space wrap><strong>上传批次</strong>
-          <Select aria-label="查看上传批次" value={visibleBatch.id} onChange={setViewBatchId}
+          <Select aria-label="查看上传批次" showSearch={{optionFilterProp:'label'}} value={visibleBatch.id} onChange={setViewBatchId}
             options={batches.map(batch=>({value:batch.id,label:batchLabel(batch)}))} style={{minWidth:255}}/>
           {visibleBatch.can_resume&&!visibleBatch.archive_progress&&(visibleBatch.failed>0||visibleBatch.remaining>0)&&<Button size="small" disabled={busy||!!rows.length||batchId===visibleBatch.id}
             onClick={()=>{setBatchId(visibleBatch.id);setName(visibleBatch.collection_name);setImageKind(visibleBatch.image_kind);

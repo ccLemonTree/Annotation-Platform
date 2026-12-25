@@ -58,6 +58,7 @@ export interface AssetUploadResponse {
 export const getAssets = async (params?: {
   project_id?: string;
   annotation_status?: string;
+  annotation_source?: string;
   annotation_filter?: AnnotationFilter;
   review_status?: 'pending'|'approved'|'rejected';
   annotation_kind?: 'detection'|'image';
@@ -80,6 +81,7 @@ export const getAssets = async (params?: {
   const response = await apiClient.get('/api/assets', { params,paramsSerializer:{indexes:null},signal,skipErrorToast:!!signal });
   // Older backends ignore unknown query parameters; never present an unfiltered queue as filtered.
   if(params?.annotation_filter && params.annotation_filter!=='all' && response.headers['x-annotation-input-filter']!=='1')throw Error('后台尚未启用标注筛选');
+  if(params?.annotation_source&&response.headers['x-annotation-source-filter']!=='1')throw Error('后台尚未启用标注来源筛选');
   if(params?.label&&response.headers['x-annotation-label-filter']!=='1')throw Error('后台尚未启用标签筛选');
   if(params?.crop_label?.length&&response.headers['x-asset-crop-label-filter']!=='1')throw Error('后台尚未启用切图标签筛选');
   if(params?.scene&&response.headers['x-asset-scene-filter']!=='1')throw Error('后台尚未启用场景筛选');
@@ -94,6 +96,14 @@ export const getAssets = async (params?: {
   return response.data;
 };
 
+export function queueSearch(params:URLSearchParams) {
+  return {
+    q:params.get('q')?.trim()||undefined,annotation_source:params.get('annotation_source')||undefined,
+    scene:params.get('scene')||undefined,device_name:params.get('device_name')||undefined,
+    platform_name:params.get('platform_name')??undefined,
+  };
+}
+
 export async function firstAnnotationImage(projectId:string,search:URLSearchParams,imageKind:AssetImageKind){
   const status=search.get('review_status');
   const attributeState=search.get('attribute_state');
@@ -101,7 +111,8 @@ export async function firstAnnotationImage(projectId:string,search:URLSearchPara
     attribute_key:search.get('attribute_key')||undefined,attribute_value:search.get('attribute_value')||undefined,
     attribute_state:attributeState as AssetAttributeFilters['attribute_state']||undefined,
   }:{};
-  return (await getAssets({project_id:projectId,scope:'annotation',image_kind:imageKind,work_job_id:search.get('work_job_id')||undefined,
+  return (await getAssets({...queueSearch(search),project_id:projectId,scope:'annotation',
+    ai_pending:search.get('ai_pending')==='1'||undefined,annotation_kind:search.get('kind')==='detection'?'detection':'image',image_kind:imageKind,work_job_id:search.get('work_job_id')||undefined,
     collection_id:search.get('collection_id')||undefined,label:search.get('label')||undefined,crop_label:search.getAll('crop_label'),
     annotation_filter:readAnnotationFilter(search.get('annotation_filter')),keypoint_status:readKeypointStatus(search.get('keypoint_status')),
     review_status:status==='pending'||status==='approved'||status==='rejected'?status:undefined,...attributes,page:1,page_size:1})).items[0];
@@ -158,7 +169,7 @@ const fetchAsset = async (assetId: string, skipErrorToast: boolean): Promise<Ass
 export function preloadAsset(assetId: string) {
   const key = assetCacheKey(assetId);
   if ((prefetchedAssets.get(key)?.expires ?? 0) > Date.now()) return;
-  const entry = {expires:Date.now()+5000, request:fetchAsset(assetId,true)};
+  const entry = {expires:Date.now()+30000, request:fetchAsset(assetId,true)};
   prefetchedAssets.set(key,entry);
   if (prefetchedAssets.size>12) prefetchedAssets.delete(prefetchedAssets.keys().next().value!);
   void entry.request.catch(()=>{if(prefetchedAssets.get(key)===entry)prefetchedAssets.delete(key);});
@@ -174,15 +185,19 @@ export const getAsset = async (assetId: string,skipErrorToast=false): Promise<As
 };
 
 export interface AssetNeighbors {
-  position: number;
-  total: number;
+  position: number|null;
+  total: number|null;
   previous_id: string | null;
   next_id: string | null;
   matched?:boolean;
 }
 
-export const getAssetNeighbors = async (assetId: string,label?:string,review_status?:'pending'|'approved'|'rejected',collection_id?:string,attributes:AssetAttributeFilters&{annotation_filter?:AnnotationFilter;work_job_id?:string;image_kind?:AssetImageKind;annotation_kind?:'detection'|'image';ai_pending?:boolean;crop_label?:string[];keypoint_status?:KeypointStatus}={}): Promise<AssetNeighbors> => {
+export const getAssetNeighbors = async (assetId: string,label?:string,review_status?:'pending'|'approved'|'rejected',collection_id?:string,attributes:AssetAttributeFilters&Partial<ReturnType<typeof queueSearch>>&{quick?:boolean;annotation_filter?:AnnotationFilter;work_job_id?:string;image_kind?:AssetImageKind;annotation_kind?:'detection'|'image';ai_pending?:boolean;crop_label?:string[];keypoint_status?:KeypointStatus}={}): Promise<AssetNeighbors> => {
   const response=await apiClient.get(`/api/assets/${assetId}/neighbors`,{params:{label,review_status,collection_id,...attributes},paramsSerializer:{indexes:null}});
+  if(attributes.q&&response.headers['x-asset-filename-filter']!=='1')throw Error('后台尚未启用文件名搜索');
+  if(attributes.annotation_source&&response.headers['x-annotation-source-filter']!=='1')throw Error('后台尚未启用标注来源筛选');
+  if(attributes.scene&&response.headers['x-asset-scene-filter']!=='1')throw Error('后台尚未启用场景筛选');
+  if((attributes.device_name||attributes.platform_name!==undefined)&&response.headers['x-asset-source-filter']!=='1')throw Error('后台尚未启用平台和设备筛选');
   if(attributes.annotation_filter&&attributes.annotation_filter!=='all'&&response.headers['x-annotation-input-filter']!=='1')throw Error('后台尚未启用标注筛选');
   if(review_status&&response.headers['x-annotation-review-filter']!=='1')throw Error('后台尚未启用审核状态筛选');
   if(collection_id&&response.headers['x-asset-collection-filter']!=='1')throw Error('后台尚未启用图片集筛选');

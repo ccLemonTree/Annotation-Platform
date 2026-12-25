@@ -41,6 +41,11 @@ const { chromium } = require(process.env.PLAYWRIGHT_MODULE || 'playwright');
         pendingProgress = route;
         return;
       }
+      if (pathname.endsWith('/work/workflows/synthetic-run')) return json({
+        name:'新建车牌任务', created_at:source.created_at, image_kind:'originals',
+        steps:[{id:'keypoints',operation:'preannotate_keypoints',model_name:'旧模型',model_revision:3,
+          keypoint_names:['根部'],keypoint_mode:'full_image',keypoint_expansion:.33,overwrite_keypoints:true}]
+      });
       if (pathname === '/api/projects/synthetic')
         return json({ id: 'synthetic', project_name: '隔离项目', task_type: 'detection' });
       if (pathname === '/api/assets') return route.fulfill({
@@ -97,6 +102,14 @@ const { chromium } = require(process.env.PLAYWRIGHT_MODULE || 'playwright');
     await page.getByText(/保留队列 80/).waitFor();
     await page.getByText('执行中', { exact: true }).waitFor();
     await page.getByText(/张.*分钟.*当前队列预计剩余/).first().waitFor();
+    await page.getByText('新建车牌任务',{exact:true}).first().click();
+    const dialog = page.getByRole('dialog');
+    const node = dialog.getByRole('button',{name:/步骤 1/});
+    assert.match(await node.innerText(),/旧模型.*V3/);
+    assert.doesNotMatch(await dialog.innerText(),/待配置模型/);
+    await node.click();
+    await dialog.getByText('根部',{exact:true}).first().waitFor();
+    await dialog.getByText('整图',{exact:true}).first().waitFor();
   } finally {
     await browser.close();
   }

@@ -126,9 +126,34 @@ async def export_rows(db, project, approved_only, lock=True, *, scope=(), exclud
             collect(asset, ann)
     return rows, excluded
 
+async def detection_summary(db,project,scope):
+    state=Annotation.status_for_query('detection')
+    query=select(Asset.width,Asset.height,Annotation.annotation_data,state).join(
+        Annotation,Annotation.asset_id==Asset.id).where(Asset.project_id==project.id,eligible_assets(project),
+        *scope,Annotation.is_latest==true(),state.in_(('pending','approved')))
+    total=approved=0
+    by_label,approved_by_label=Counter(),Counter()
+    async for width,height,data,status in await db.stream(query.execution_options(yield_per=2000)):
+        if 'boxes' not in data or any('yolo_class_id' in box for box in data['boxes']):
+            continue
+        detection_boxes(data,width,height)
+        labels={box['label'] for box in data['boxes']}
+        total+=1
+        by_label.update(labels)
+        if status=='approved':
+            approved+=1
+            approved_by_label.update(labels)
+    return dict(labels=_category_names(project,by_label,None),
+                all=dict(images=total,images_by_label=dict(by_label)),
+                approved=dict(images=approved,images_by_label=dict(approved_by_label)))
+
+
 def category_labels(project, rows, selected):
+    return _category_names(project,{box['label'] for _, ann in rows for box in ann.annotation_data['boxes']},selected)
+
+
+def _category_names(project,found,selected):
     declared = (project.label_schema or {}).get('labels', [])
-    found = {box['label'] for _, ann in rows for box in ann.annotation_data['boxes']}
     if isinstance(declared, list) and any(not isinstance(label, str) or not label.strip() for label in declared):
         raise HTTPException(400, '项目labels必须为非空名称列表')
     labels = list(dict.fromkeys((declared if isinstance(declared, list) else []) + sorted(found))) or ['人']

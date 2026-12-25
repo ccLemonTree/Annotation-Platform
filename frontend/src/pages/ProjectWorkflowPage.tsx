@@ -44,8 +44,8 @@ export default function ProjectWorkflowPage({stage}:{stage:'deliver'|'test'|'cap
   return <>
     <ProjectWorkflow project={project} active={stage==='capture'?'images':stage==='deliver'?'deliver':stage==='review'?'review':'prepare'}/>
     <Suspense fallback={<div role="status"><Spin /> 正在加载项目内容…</div>}>{stage==='capture'?<SmartEyePage embeddedProject={project}/>:stage==='automation'?<AutomationPage embeddedProject={project}/>:stage==='review'?<AutomationReviewQueue projectId={project.id}/>:<Space orientation="vertical" size="middle" style={{width:'100%'}}>
-      <Card title="导出与冻结数据" id="freeze-data"><p className="workspace-help">先确认图片范围和标注版本，再冻结数据。下方训练任务选择已经冻结的版本。</p>
-        <DatasetScopeBar key={project.id} project={project} refresh={snapshotRevision}/>
+      <Card title="导出与冻结数据" id="freeze-data"><p className="workspace-help">先确认图片范围和标注版本，再冻结数据。移出人工队列的图片仍按原有导出规则参与冻结。</p>
+        <DatasetScopeBar forExport key={project.id} project={project} refresh={snapshotRevision}/>
         <Space wrap>{project.task_type==='detection'?<ProjectExport key={scopeKey} projectId={project.id} scope={scope} hasKeypoints={!!project.label_schema?.keypoints?.length} onFrozen={freezeQueued}/>:
           project.task_type!=='segmentation'&&<ImageAnnotationExport key={scopeKey} projectId={project.id} taskType={project.task_type} scope={scope}
             onFrozen={snapshotsChanged} classificationMode={project.label_schema?.classification_mode}

@@ -102,7 +102,7 @@ export default function AutomationJobForm({ projects, models, projectId, fixedPr
           <Form.Item name="preannotation_prompt" label="本次预标注补充要求（可选）" style={{marginBottom:0}}>
             <PromptEditor key={preannotationModel} title="本次范例预标注补充要求" buttonLabel="编辑检测补充要求" ariaLabel="范例预标注补充要求" disabled={busy} defaultValue="" referencePrompt={exampleCore||detectionPromptDefault} referenceLabel="本次范例预标注核心提示词" help="仅补充本次预标注要求；返回结构和坐标规则保持不变，不修改模型配置。"/>
           </Form.Item>
-        </Space>:<><Form.Item label="检测模型" name="detector_id" rules={[{ required: true, message: '请选择已启用的检测模型' }]}><Select aria-label="检测模型" options={options(detectors)} /></Form.Item>
+        </Space>:<><Form.Item label="检测模型" name="detector_id" rules={[{ required: true, message: '请选择已启用的检测模型' }]}><Select aria-label="检测模型" showSearch={{optionFilterProp:'label'}} options={options(detectors)} /></Form.Item>
         <Button disabled={!detectorId || busy} onClick={() => {
           const model = detectors.find(item => item.id === detectorId);
           if (model) form.setFieldsValue({ confidence: model.confidence, iou: model.iou, labels: model.labels, label_mapping: JSON.stringify(model.label_mapping, null, 2) });
@@ -111,7 +111,7 @@ export default function AutomationJobForm({ projects, models, projectId, fixedPr
       </>}
       {(kind === 'review' || autoReview&&!exampleMode) && <><Form.Item label="审核模型" name="reviewer_id" rules={[{ required: true, message: '请选择已启用的 OpenAI Chat 视觉审核模型' }]}
         extra="使用已启用的 caption / OpenAI Chat 服务（可选择当前部署的 Qwen3.8）；按协议筛选，不依赖模型名称。">
-        <Select aria-label="审核模型" options={options(reviewers)} onChange={id=>form.setFieldValue('review_prompt',reviewerPrompt(id))} />
+        <Select aria-label="审核模型" showSearch={{optionFilterProp:'label'}} options={options(reviewers)} onChange={id=>form.setFieldValue('review_prompt',reviewerPrompt(id))} />
       </Form.Item>
       <Form.Item name="review_prompt" label="本次审核核心提示词">
         <PromptEditor key={reviewerId} title="本次审核核心提示词" buttonLabel="编辑审核提示词" ariaLabel="审核核心提示词" disabled={busy||!reviewerId} defaultValue={reviewerPrompt(reviewerId)} help="仅用于本任务；留空使用所选模型默认提示词，不修改全局模型配置。"/>

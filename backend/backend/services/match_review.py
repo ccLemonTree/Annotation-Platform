@@ -14,6 +14,7 @@ from models import Asset,Project,User,LibraryImage
 from models.project_work import MatchQuery,ProjectWorkJob,ProjectWorkItem
 from services.annotation_scope import eligible_assets,require_annotation_asset
 from services.automation_review import picture_content
+from services.image_library import iter_id_conditions
 from services.image_semantics import model_snapshot,validate_snapshots
 from services.model_inference import headers,response_json
 from services.annotations import record_event
@@ -60,15 +61,20 @@ async def create_review_jobs(db,project,request,user_id):
     queries=(await db.scalars(query.limit(1001).with_for_update())).all()
     if request.query_ids and len(queries)!=len(set(request.query_ids)):raise HTTPException(404,'部分查询不属于当前项目')
     if len(queries)>1000:raise HTTPException(400,'单批最多1000条查询，请按查询选择范围')
-    assets={str(a.id):a for a in (await db.scalars(select(Asset).where(Asset.project_id==project.id,eligible_assets(project)))).all()}
+    ids={UUID(h['asset_id']) for q in queries for h in q.hits
+         if h['judgment'] in ('correct','incorrect') and h.get('review_status','pending')=='pending'}
+    hashes={}
+    for cond in iter_id_conditions(db,Asset.id,ids):
+        rows=await db.execute(select(Asset.id,Asset.content_hash).where(Asset.project_id==project.id,eligible_assets(project),cond))
+        hashes.update((str(aid),digest) for aid,digest in rows)
     active={(str(qid),str(aid)) for qid,aid in (await db.execute(select(ProjectWorkJob.options['query_id'].as_string(),ProjectWorkItem.asset_id)
         .join(ProjectWorkItem,ProjectWorkItem.job_id==ProjectWorkJob.id).where(ProjectWorkJob.project_id==project.id,
             ProjectWorkJob.operation=='match_review',ProjectWorkItem.status.in_(('pending','running'))))).all()}
     jobs=[];total=0
     for query in queries:
-        hits=[h for h in query.hits if h['asset_id'] in assets and h['judgment'] in ('correct','incorrect') and
+        hits=[h for h in query.hits if h['asset_id'] in hashes and h['judgment'] in ('correct','incorrect') and
             h.get('review_status','pending')=='pending' and (str(query.id),h['asset_id']) not in active and
-            h.get('content_hash')==assets[h['asset_id']].content_hash]
+            h.get('content_hash')==hashes[h['asset_id']]]
         if not hits:continue
         total+=len(hits)
         if total>5000:raise HTTPException(400,'单批最多5000条匹配关系，请缩小查询范围')

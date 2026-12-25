@@ -39,9 +39,10 @@ def group_name():
 
 def query(tenant,q='',format=None,gpu_model='',group=None):
     result=select(ModelRepositoryItem).where(ModelRepositoryItem.tenant_id==tenant)
-    if q:
-        pattern='%'+q.replace('\\','\\\\').replace('%','\\%').replace('_','\\_')+'%'
-        result=result.where(or_(ModelRepositoryItem.name.ilike(pattern,escape='\\'),ModelRepositoryItem.group_name.ilike(pattern,escape='\\')))
+    keyword=(q or '').strip()
+    if keyword:
+        result=result.where(or_(*(field.icontains(keyword,autoescape=True) for field in
+            (ModelRepositoryItem.name,ModelRepositoryItem.version,ModelRepositoryItem.group_name))))
     if format:result=result.where(ModelRepositoryItem.format==format)
     if gpu_model:result=result.where(ModelRepositoryItem.gpu_model==gpu_model)
     if group is not None:result=result.where(group_name()==group)

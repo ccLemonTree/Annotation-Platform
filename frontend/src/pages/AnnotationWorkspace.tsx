@@ -4,6 +4,7 @@ import { Link,useParams,useSearchParams } from 'react-router-dom';
 import { Alert,Spin } from 'antd';
 import { getAsset,type Asset } from '../api/assets';
 import { getCachedProject,getProject,type Project } from '../api/projects';
+import {readAnnotationHistory} from '../api/annotations';
 import ReviewQueue from '../components/ReviewQueue';
 import DetectionWorkspace from './DetectionWorkspace';
 import type { DetectionTool } from '../components/detectionEditor';
@@ -19,7 +20,7 @@ export default function AnnotationWorkspace(){
   const [params]=useSearchParams();
   const admin=useCurrentUser()?.role==='admin';
   const [imageView,setImageView]=useAnnotationImageView(),[detectionView,setDetectionView]=useAnnotationImageView();
-  const {assetId}=useParams();const [data,setData]=useState<{asset:Asset;project:Project}>(),[error,setError]=useState<{id:string;message:string}>();
+  const {assetId}=useParams();const [data,setData]=useState<{asset:Asset;project:Project;initialHistory?:ReturnType<typeof readAnnotationHistory>}>(),[error,setError]=useState<{id:string;message:string}>();
   const [options,setOptions]=useState<{projectId:string;values:Record<string,string[]>;error?:string}>(),[optionsReload,setOptionsReload]=useState(0);
   const [cropCategories,setCropCategories]=useState<{projectId:string;labels:string[]}>();
   const projectId=data?.project.id,attributeSchema=JSON.stringify(data?.project.label_schema?.object_attributes);
@@ -45,13 +46,18 @@ export default function AnnotationWorkspace(){
       .catch(()=>{if(active)setOptions({projectId,values:{},error:'候选值读取失败，仍可手动填写。请点击更新候选值重试。'});});
     return()=>{active=false;};
   },[projectId,taskType,attributeSchema,optionsReload]);
+  const claiming=params.get('review_status')==='pending';
   useEffect(()=>{let active=true;
     if(!assetId)return;
+    const controller=new AbortController();
+    const initialHistory=claiming?undefined:readAnnotationHistory(assetId,controller.signal);
+    // The editor handles errors once asset metadata is ready.
+    void initialHistory?.catch(()=>{});
     preloadImageBlob(`/api/assets/${assetId}/content?preview=true`);
-    getAsset(assetId).then(async asset=>({asset,project:getCachedProject(asset.project_id)??await getProject(asset.project_id)}))
+    getAsset(assetId).then(async asset=>({asset,initialHistory,project:getCachedProject(asset.project_id)??await getProject(asset.project_id)}))
       .then(result=>{if(active)setData(result);})
-      .catch(()=>{if(active)setError({id:assetId!,message:'图片或项目读取失败，请返回项目重新打开'});});return()=>{active=false;};
-  },[assetId]);
+      .catch(()=>{if(active)setError({id:assetId!,message:'图片或项目读取失败，请返回项目重新打开'});});return()=>{active=false;controller.abort();};
+  },[assetId,claiming]);
   let content:ReactNode;
   if(error&&error.id===assetId)content=<div className="annotation-stage-status"><Alert type="error" title={error.message} action={<Link to="/annotations">返回标注项目</Link>}/><AnnotationFullscreenButton/></div>;
   else if(!data)content=<div className="annotation-stage-status"><Spin/><AnnotationFullscreenButton/></div>;

@@ -54,7 +54,7 @@ export interface AnnotationUpdate extends ReviewGuard {
   kind?: AnnotationKind;
 }
 
-export type Reservation = {asset_id:string; token:string; preview_id?:string|null; history?:Annotation[]};
+export type Reservation = {asset_id:string; verified_job_id?:string; token:string; preview_id?:string|null; history?:Annotation[]};
 export type NextClaim = Reservation | {asset_id:null};
 export interface AnnotationReview extends ReviewGuard {
   next_queue?: Record<string,unknown>;

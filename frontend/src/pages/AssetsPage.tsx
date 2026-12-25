@@ -15,7 +15,8 @@ import ProjectImagePicker from '../components/ProjectImagePicker';
 import ImageFiltersBar from '../components/ImageFilters';
 import ImageSourceFilters from '../components/ImageSourceFilters';
 import ImageSelection from '../components/ImageSelection';
-import { getCachedProject, getProject, getProjects } from '../api/projects';
+import ProjectSearchSelect from '../components/ProjectSearchSelect';
+import { getCachedProject, getProject } from '../api/projects';
 import type { Project } from '../api/projects';
 import AssetImage from '../components/AssetImage';
 import PagedAssetPreview from '../components/PagedAssetPreview';
@@ -57,10 +58,14 @@ function AssetsView({projectId}:{projectId?:string}) {
   const collectionsRevision=useRef(-1),projectCollectionsRevision=useRef(-1);
   const [uploadName,setUploadName] = useState(()=>{const now=new Date();return String(now.getMonth()+1).padStart(2,'0')+String(now.getDate()).padStart(2,'0');});
   const [groupOpen,setGroupOpen] = useState(false), [groupName,setGroupName] = useState('');
-  const [projects,setProjects] = useState<Project[]>([]);
+  const [destination,setDestination]=useState<Project>();
   const [rows,setRows] = useState<Row[]>([]);
   const [filters,setFilters] = useState<ImageFilters & {annotation_filter?:'negative'}>({});
   if(filters.annotation_filter)annotationSearch.set('annotation_filter',filters.annotation_filter);
+  for(const field of ['q','scene','platform_name','device_name'] as const){
+    const value=filters[field];
+    if(value!==undefined)annotationSearch.set(field,value);
+  }
   if(filters.label)annotationSearch.set('label',filters.label);
   const [nameQuery,setNameQuery]=useState('');
   const [page,setPage] = useState(1), [pageSize,setPageSize] = useState(20), [total,setTotal] = useState(0);
@@ -118,19 +123,6 @@ function AssetsView({projectId}:{projectId?:string}) {
     }).catch(()=>{if(!request.signal.aborted)setError('项目图片集读取失败，请重新展开重试');});
     return ()=>request.abort();
   },[reload,projectId,filtersOpen]);
-  useEffect(() => {
-    if(projectId)return;
-    let active=true;
-    (async()=>{
-      const items:Project[]=[];
-      for(let page=1;;page++){
-        const result=await getProjects({page,page_size:100});items.push(...result.items);
-        if(items.length>=result.total||!result.items.length)break;
-      }
-      if(active)setProjects(items);
-    })().catch(()=>{if(active)setError('项目列表读取失败，请刷新重试');});
-    return ()=>{active=false;};
-  },[projectId]);
   useEffect(()=>{
     if(!projectId)return;
     let active=true;
@@ -186,7 +178,7 @@ function AssetsView({projectId}:{projectId?:string}) {
       if(labelMapping)setSelected(ids);
       const result=await associateImages(target,ids,batchCompleted,includeImported,includeImported?{labelMapping,includeEmpty}:undefined);
       notice.success(`已添加 ${result.added_count} 张图片`+(includeImported?`，带入标注 ${result.annotated}，标注跳过 ${result.annotation_skipped}，冲突保留 ${result.conflicts}`:'；项目中已有的图片不会重复添加'));
-      setAddedProject(projects.find(project=>project.id===target));
+      setAddedProject(destination);
       setAssociateOpen(false);setSelected([]);setReload(n=>n+1);
     }catch{setError(includeImported&&!labelMapping?'原始标注预览失败，未添加图片':'添加未全部完成；成功批次已生效，剩余选择已保留，请重试');}finally{setBusy(false);}
   };
@@ -337,15 +329,14 @@ function AssetsView({projectId}:{projectId?:string}) {
       </AutoComplete>
     </Modal>
     {reusePreview&&target&&<ReuseLabelMapping preview={reusePreview} sourceName="原始 YOLO 标注" projectId={target}
-      projectName={projects.find(p=>p.id===target)?.project_name||''} detection total={selected.length}
+      projectName={destination?.project_name||''} detection total={selected.length}
       onCancel={()=>setReusePreview(undefined)} onConfirm={associate}/>}
     <Modal title="添加到标注项目" open={associateOpen&&!reusePreview} onCancel={()=>{if(!busy)setAssociateOpen(false);}} onOk={()=>associate()}
       confirmLoading={busy} okText={includeImported?'下一步 · 映射标签':'添加图片'} cancelText="取消">
       <p>在项目中引用所选 {selected.length} 张原图。</p>
       {error&&<Alert type="error" showIcon title={error}/>}
-      <Select aria-label="图片添加到的项目" placeholder="选择标注项目" value={target} onChange={value=>{setTarget(value);setIncludeImported(false);}} disabled={busy} showSearch optionFilterProp="label"
-        style={{width:'100%'}} options={projects.map(project=>({label:project.project_name,value:project.id}))}/>
-      <Checkbox style={{marginTop:12}} checked={includeImported} disabled={busy||projects.find(project=>project.id===target)?.task_type!=='detection'} onChange={event=>setIncludeImported(event.target.checked)}>带入已有YOLO标注</Checkbox>
+      <ProjectSearchSelect onProject={setDestination} aria-label="图片添加到的项目" placeholder="选择标注项目" value={target} onChange={value=>{setTarget(value);setIncludeImported(false);}} disabled={busy} style={{width:'100%'}}/>
+      <Checkbox style={{marginTop:12}} checked={includeImported} disabled={busy||destination?.task_type!=='detection'} onChange={event=>setIncludeImported(event.target.checked)}>带入已有YOLO标注</Checkbox>
       {includeImported&&<p className="workspace-help">下一步预览原始 YOLO 标签并选择目标类别，已有项目标注保留。</p>}
     </Modal>
   </Card></>;

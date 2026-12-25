@@ -4,7 +4,7 @@ import { Link, useSearchParams } from 'react-router-dom';
 import { datasetScope, getAnnotationScopes, getAnnotationStats, type AnnotationStats, type Project, type ScopeStep } from '../api/projects';
 import { useCurrentUser } from './currentUser';
 
-export default function DatasetScopeBar({project,refresh=0}: {project:Project; refresh?:number}) {
+export default function DatasetScopeBar({project,refresh=0,forExport=false}: {project:Project; forExport?:boolean; refresh?:number}) {
   const [params,setParams]=useSearchParams();
   const {work_job_id:job,image_kind:kind}=datasetScope(params);
   const admin=useCurrentUser()?.role==='admin';
@@ -12,7 +12,7 @@ export default function DatasetScopeBar({project,refresh=0}: {project:Project; r
   const [steps,setSteps]=useState<ScopeStep[]>([]);
   const [failed,setFailed]=useState(false);
   const [retry,setRetry]=useState(0);
-  const key=JSON.stringify([project.id,job,kind,crops,refresh,retry]);
+  const key=JSON.stringify([project.id,job,kind,crops,refresh,retry,forExport]);
   const [loaded,setLoaded]=useState<{key:string;stats?:AnnotationStats}>();
   const stats=loaded?.key===key?loaded.stats:undefined;
   useEffect(()=>{
@@ -25,11 +25,11 @@ export default function DatasetScopeBar({project,refresh=0}: {project:Project; r
   },[project.id,admin,refresh,retry]);
   useEffect(()=>{
     const controller=new AbortController();
-    getAnnotationStats(project.id,{work_job_id:job,image_kind:kind},controller.signal)
+    getAnnotationStats(project.id,{work_job_id:job,image_kind:kind},controller.signal,forExport)
       .then(stats=>{if(!controller.signal.aborted)setLoaded({key,stats});})
       .catch(()=>{if(!controller.signal.aborted)setLoaded({key});});
     return ()=>controller.abort();
-  },[key,job,kind,project.id]);
+  },[key,job,kind,project.id,forExport]);
   const change=(id?:string,imageKind=kind)=>{
     const next=new URLSearchParams(params);
     if(id)next.set('work_job_id',id);else next.delete('work_job_id');
@@ -61,7 +61,7 @@ export default function DatasetScopeBar({project,refresh=0}: {project:Project; r
         action={<Button size="small" onClick={()=>setRetry(n=>n+1)}>重试</Button>}/>:
       <Row gutter={[12,12]}>
         {[
-          ['可标注图片',stats.total_assets],[vector?'待描述 / 分类':'待标注',stats.total_assets-stats.annotated_count],
+          [forExport?'范围内图片':'可标注图片',stats.total_assets],[vector?'待描述 / 分类':'待标注',stats.total_assets-stats.annotated_count],
           [vector?'已描述 / 分类':'已标注',stats.annotated_count],['待审核',stats.pending_count],
           [vector?'描述 / 分类已通过':'已通过',stats.reviewed_count],['已驳回',stats.rejected_count],
         ].map(([title,value])=><Col xs={8} lg={4} key={title}><Statistic title={title} value={value??'—'} styles={{content:{fontSize:22}}}/></Col>)}

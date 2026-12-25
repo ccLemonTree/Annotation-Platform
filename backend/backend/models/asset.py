@@ -3,7 +3,7 @@
 """
 
 from datetime import datetime
-from sqlalchemy import String, Integer, DateTime, func, ForeignKey, Text, Index, UniqueConstraint, text
+from sqlalchemy import BigInteger, String, Integer, DateTime, func, ForeignKey, Text, Index, UniqueConstraint, text
 from sqlalchemy.dialects.postgresql import UUID, JSONB
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 from typing import Optional
@@ -93,3 +93,19 @@ class Asset(Base):
 
     def __repr__(self):
         return f"<Asset(id={self.id}, name={self.original_name}, source={self.source_type})>"
+
+
+class QueueExclusion(Base):
+    __tablename__ = 'queue_exclusions'
+    batch_id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True)
+    asset_id: Mapped[uuid.UUID] = mapped_column(ForeignKey('assets.id', ondelete='CASCADE'), primary_key=True)
+    reason: Mapped[str] = mapped_column(String(200))
+    user_id: Mapped[int] = mapped_column(BigInteger)
+    created_at: Mapped[datetime] = mapped_column(DateTime, server_default=func.now())
+    restored_by: Mapped[int | None] = mapped_column(BigInteger)
+    restored_at: Mapped[datetime | None] = mapped_column(DateTime)
+    __table_args__ = (
+        Index('ix_queue_exclusions_asset', 'asset_id'),
+        Index('uq_queue_exclusions_active', 'asset_id', unique=True,
+              postgresql_where=text('restored_at IS NULL'), sqlite_where=text('restored_at IS NULL')),
+    )

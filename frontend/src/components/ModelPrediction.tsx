@@ -117,7 +117,7 @@ export default function ModelPrediction({ assetId, projectId, labels, disabled, 
       options={[{value:'standard',label:'检测 / 描述'},{value:'keypoints',label:'关键点预标注'}]} />}
     {isKeypoint && <Select aria-label="关键点定位方式" value={mode} onChange={setMode} disabled={disabled || busy}
       options={[{value:'crop_first',label:'先裁剪框再标注关键点'},{value:'full_image',label:'原图直接标注关键点'}]} />}
-    <Select aria-label="预测模型" placeholder={loading ? '正在读取模型…' : isKeypoint ? '选择视觉对话模型' : '选择检测 / 描述模型'} loading={loading} disabled={disabled || loading || busy}
+    <Select aria-label="预测模型" showSearch={{optionFilterProp:'label'}} placeholder={loading ? '正在读取模型…' : isKeypoint ? '选择视觉对话模型' : '选择检测 / 描述模型'} loading={loading} disabled={disabled || loading || busy}
       value={model?.id} onChange={setModelId} style={{ width: '100%' }} options={available.map(item => ({ value: item.id, disabled:isModelOffline(item), label:item.name+(isModelOffline(item)?' · 离线':'') }))} />
     <PromptEditor key={modelId??'none'} title="预测提示词" buttonLabel="编辑提示词" ariaLabel="预测提示词" help={isKeypoint ? '可补充关键点的位置和判断标准' : model?.kind === 'detection' ? '检测类别，用分号分隔；留空使用模型配置类别' : '本次描述提示词（可选）；留空使用模型配置中的描述核心提示词'}
       defaultValue={!isKeypoint&&model?.kind==='caption'?model.chat_prompts?.caption:undefined} referencePrompt={model?.kind==='detection'?model.labels?.join('；'):undefined}

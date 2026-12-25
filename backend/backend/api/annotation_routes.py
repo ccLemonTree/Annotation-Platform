@@ -15,7 +15,7 @@ from api.review_claim_routes import router as claims_router, reserve
 from schemas.annotation import ReviewResult
 from services.project_work import prioritize_review
 from services.annotations import check_claim, locked_annotation, save_annotation, review, remove
-from services.annotation_scope import eligible_assets
+from services.annotation_scope import in_manual_queue, eligible_assets
 from services.project_read_counts import project_counts
 from services.project_access import project_condition
 from typing import Literal
@@ -122,6 +122,7 @@ async def list_annotations(asset_id: UUID | None = None, project_id: UUID | None
     if asset_id:await scoped_asset(db,asset_id,current_user.tenant_id)
     if asset_id: conditions.append(Annotation.asset_id == asset_id)
     if project_id: conditions.append(Annotation.project_id == project_id)
+    if scope=='annotation':conditions.append(in_manual_queue(Annotation.asset_id))
     if project is not None and scope=='annotation':
         project_format=Annotation.has_project_format(project.task_type)
         if label and label.strip() and kind=='all':

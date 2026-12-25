@@ -25,7 +25,7 @@ from models import (
     ValidationRun,
     ValidationSet,
 )
-from services.annotation_scope import eligible_assets
+from services.annotation_scope import in_manual_queue, eligible_assets
 from services.project_read_counts import project_counts
 from services.project_workflow import dataset_scope
 
@@ -45,7 +45,8 @@ from services.project_labels import (
 )
 from services.project_access import project_condition
 from services.storage import LocalStorage, get_storage
-from api.asset_routes import scoped_project
+from api.asset_routes import scoped_project, asset_conditions
+from services.annotation_queue import QueueFilter, manage
 from models import ProjectMember, ModelService
 from schemas.project import ProjectAssignments, ProjectLabelsAdd, YoloClassMapping
 
@@ -103,18 +104,31 @@ async def set_assignments(project_id:UUID,request:ProjectAssignments,db:AsyncSes
     return {'user_ids':ids}
 
 
+@router.post('/{project_id}/annotation-queue/{action}')
+async def manage_queue(project_id:UUID,action:Literal['list','preview','apply'],data:QueueFilter,
+                       db:AsyncSession=Depends(get_db),user:User=Depends(get_current_superuser)):
+    project=await scoped_project(db,project_id,user.tenant_id)
+    conditions=await asset_conditions(db,project,'all',data.image_kind,q=data.q,label=data.label,
+        collection_id=data.collection_id,include_source_collections=True,annotation_filter=data.status,
+        keypoint_status=data.keypoint_status)
+    return await manage(db,project,user,action,data,conditions)
+
+
 @router.get('/{project_id}/annotation-scopes')
 async def annotation_scopes(project_id: UUID, db: AsyncSession = Depends(get_db), user: User = Depends(get_current_superuser)):
     project = await scoped_project(db, project_id, user.tenant_id)
     job = ProjectWorkJob
     rows = await db.execute(select(job.id, job.operation, job.options['workflow_name'].as_string(),
-        job.options['title'].as_string(), job.options['workflow_step'].as_integer(), job.created_at)
+        job.options['title'].as_string(), job.options['workflow_step'].as_integer(), job.created_at,
+        job.options['workflow_id'].as_string(), job.options['workflow_routes'].as_string(),
+        job.options['workflow_next'].as_string(), job.model['config']['name'].as_string())
         .where(job.project_id==project.id, job.options['workflow_id'].as_string().is_not(None),
                job.options['batch_root'].as_string().is_(None),
-               job.options['queue_deleted'].as_boolean().is_not(True))
+               job.options['queue_deleted'].as_boolean().is_not(True), job.options['workflow_hidden'].as_boolean().is_not(True))
         .order_by(job.created_at.desc(), job.id.desc()))
-    return [dict(id=id, operation=op, name=name, title=title, step=step, created_at=created)
-            for id,op,name,title,step,created in rows]
+    return [dict(id=id, operation=op, name=name, title=title, step=step, created_at=created,
+                 workflow_id=wid, model_name=model, intermediate=bool(next_id or routes and routes!='[]'))
+            for id,op,name,title,step,created,wid,routes,next_id,model in rows]
 
 
 @router.get('/{project_id}/preannotation-batches')
@@ -125,7 +139,7 @@ async def preannotation_batches(project_id: UUID, db: AsyncSession = Depends(get
     rows = await db.execute(select(job.id, job.operation, job.options['workflow_name'].as_string(), job.created_at)
         .where(job.project_id == project.id, job.operation.in_(operations),
                job.options['workflow_id'].as_string().is_not(None), job.options['batch_root'].as_string().is_(None),
-               job.options['queue_deleted'].as_boolean().is_not(True))
+               job.options['queue_deleted'].as_boolean().is_not(True), job.options['workflow_hidden'].as_boolean().is_not(True))
         .order_by(job.created_at.desc(), job.id.desc()))
     return [dict(id=id, operation=operation, name=name, created_at=created) for id, operation, name, created in rows]
 
@@ -499,7 +513,7 @@ async def delete_project(
 @router.get("/{project_id}/stats", response_model=ProjectStats, response_model_exclude_unset=True)
 async def get_project_stats(
     project_id: UUID,
-    scope:Literal['all','annotation']='all',
+    scope:Literal['all','annotation','export']='all',
     work_job_id: UUID | None = None,
     image_kind: Literal['all','originals','crops'] = 'all',
     tenant_id: int = Depends(get_tenant_id),
@@ -522,8 +536,10 @@ async def get_project_stats(
             detail="无权访问此项目"
         )
 
-    if scope=='annotation' or work_job_id or image_kind!='all':
+    if scope in ('annotation','export') or work_job_id or image_kind!='all':
         conditions=await dataset_scope(db,project,work_job_id,image_kind)
+        if scope=='annotation':
+            conditions.append(in_manual_queue())
         kind='detection' if project.task_type=='detection' else 'image'
         state=Annotation.status_for_query(kind)
         # Count the latest version for this task, even when the asset summary is stale.
@@ -539,7 +555,7 @@ async def get_project_stats(
             unmapped=state.in_(('pending','approved')) & unresolved
             extra=[func.count().filter(unmapped),func.min(cast(Asset.id,String)).filter(unmapped)]
         total,annotated,reviewed,pending,rejected,*mapping=await project_counts(
-            db, project, ('stats', current_user.role, work_job_id, image_kind),
+            db, project, ('stats', current_user.role, work_job_id, image_kind, scope),
             select(func.count(Asset.id),func.count(Annotation.id),
                    func.count().filter(state=='approved'),func.count().filter(state=='pending'),
                    func.count().filter(state=='rejected'),*extra)

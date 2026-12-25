@@ -18,6 +18,7 @@ import ProjectWorkflow from '../components/ProjectWorkflow';
 import DatasetScopeBar from '../components/DatasetScopeBar';
 import ProjectAnnotationTools from '../components/ProjectAnnotationTools';
 import ProjectAnnotationScope from '../components/ProjectAnnotationScope';
+const AnnotationQueueManager=lazy(()=>import('../components/AnnotationQueueManager'));
 const ProjectProcessingWorkflow = lazy(() => import('../components/ProjectProcessingWorkflow'));
 import { ProjectAttributeConfigDialog } from '../components/ObjectAttributes';
 import MatchReviews from '../components/MatchReviews';
@@ -249,6 +250,10 @@ export default function AnnotationsPage() {
       {project&&<>
         <div className="page-toolbar">
           <Space wrap>
+            {admin&&<Button onClick={()=>{const next=new URLSearchParams(params);next.set('manage_queue','1');setParams(next);}}>标注数据管理</Button>}
+            {admin&&params.get('manage_queue')==='1'&&<Suspense fallback={<Spin/>}><AnnotationQueueManager key={project.id} project={project}
+              jobId={params.get('queue_step')||workJobId} onChange={()=>setReload(n=>n+1)}
+              onClose={()=>{const next=new URLSearchParams(params);next.delete('manage_queue');next.delete('queue_step');setParams(next);}}/></Suspense>}
             {reviewing && status === 'pending'
               ? rows.length > 0 && <Link to={reviewUrl(rows[0])}><Button type="primary">{selectedBatch?'开始审核本批':'开始协同审核'}</Button></Link>
               : <ContinueAnnotation projectId={project.id} taskType={project.task_type} reviewSearch={annotationSearch.toString()}/>}
