@@ -57,6 +57,7 @@ def upgrade():
         'ix_ann_events_project_created',
         'annotation_events',
         ['project_id', sa.text('created_at DESC'), sa.text('id DESC')],
+        if_not_exists=True,
     )
 
     if is_pg:

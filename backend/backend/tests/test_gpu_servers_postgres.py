@@ -7,7 +7,11 @@ from alembic import command
 from sqlalchemy import inspect, text
 from sqlalchemy.ext.asyncio import create_async_engine
 from sqlalchemy.pool import NullPool
-from tests.test_database_closeout_postgres import isolated_pg, pre_013, bootstrap_module
+from tests.test_database_closeout_postgres import assert_historical_table, isolated_pg, pre_013, bootstrap_module
+
+
+GPU_COLUMNS_017 = 'id tenant_id name host port username password_encrypted enabled revision created_at updated_at'
+JUMP_COLUMNS_028 = 'jump_host jump_port jump_username jump_password_encrypted'
 
 
 @pytest_asyncio.fixture
@@ -42,12 +46,10 @@ def test_017_preserves_rows_and_matches_gpu_model(isolated_pg):
         inspector = inspect(conn)
         expected = GpuServer.__table__
         columns = inspector.get_columns('gpu_servers')
-        assert {column['name'] for column in columns} == {name for name in expected.c.keys() if not name.startswith('jump_')}
+        assert_historical_table(inspector, 'gpu_servers', GPU_COLUMNS_017, indexes=(), foreign_keys=1)
         for column in columns:
             assert column['type'].compile(dialect=conn.dialect) == expected.c[column['name']].type.compile(dialect=conn.dialect)
             assert column['nullable'] == expected.c[column['name']].nullable
-        assert {item['name'] for item in inspector.get_indexes('gpu_servers') if not item.get('duplicates_constraint')} == {index.name for index in expected.indexes}
-        assert len(inspector.get_foreign_keys('gpu_servers')) == len(expected.foreign_key_constraints)
         assert conn.scalar(text('SELECT tenant_name FROM tenants WHERE id=1')) == before
         assert conn.scalar(text('SELECT version_num FROM alembic_version')) == '017'
     with pytest.raises(RuntimeError, match='禁止|refus'):
@@ -55,7 +57,6 @@ def test_017_preserves_rows_and_matches_gpu_model(isolated_pg):
 
 
 def test_028_preserves_existing_server_and_adds_only_nullable_jump_columns(isolated_pg):
-    from models.gpu_server import GpuServer
     engine,config=isolated_pg
     pre_013(engine,config);command.upgrade(config,'027')
     with engine.begin() as conn:
@@ -65,7 +66,29 @@ def test_028_preserves_existing_server_and_adds_only_nullable_jump_columns(isola
     with engine.connect() as conn:
         assert conn.execute(text('SELECT id,tenant_id,name,host,password_encrypted,revision FROM gpu_servers')).all()==before
         assert conn.execute(text('SELECT jump_host,jump_port,jump_username,jump_password_encrypted FROM gpu_servers')).one()==(None,None,None,None)
-        assert {c['name'] for c in inspect(conn).get_columns('gpu_servers')}==set(GpuServer.__table__.c.keys())
+        inspector = inspect(conn)
+        assert_historical_table(inspector, 'gpu_servers', GPU_COLUMNS_017 + ' ' + JUMP_COLUMNS_028,
+                                indexes=(), foreign_keys=1)
+        columns = {c['name']: c for c in inspector.get_columns('gpu_servers')}
+        assert all(columns[name]['nullable'] for name in JUMP_COLUMNS_028.split())
+
+
+def test_040_preserves_gpu_server_and_defaults_training_to_disabled(isolated_pg):
+    engine, config = isolated_pg
+    pre_013(engine, config)
+    command.upgrade(config, '039')
+    with engine.begin() as conn:
+        assert 'training_enabled' not in {c['name'] for c in inspect(conn).get_columns('gpu_servers')}
+        conn.execute(text("""INSERT INTO gpu_servers (id, tenant_id, name, host, jump_host, revision)
+            VALUES ('77777777-7777-4777-8777-777777777777', 1, 'existing', '192.0.2.1', '192.0.2.2', 3)"""))
+        before = conn.execute(text('SELECT to_jsonb(g) FROM gpu_servers g')).scalar_one()
+    command.upgrade(config, '040')
+    with engine.connect() as conn:
+        columns = {c['name']: c for c in inspect(conn).get_columns('gpu_servers')}
+        assert not columns['training_enabled']['nullable']
+        assert columns['training_enabled']['default'] == 'false'
+        after = conn.execute(text('SELECT to_jsonb(g) FROM gpu_servers g')).scalar_one()
+        assert after == {**before, 'training_enabled': False}
 
 
 def test_017_refuses_existing_table_without_overwriting(isolated_pg):

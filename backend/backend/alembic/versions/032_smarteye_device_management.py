@@ -10,18 +10,18 @@ depends_on = None
 
 def upgrade():
     op.add_column('platforms', sa.Column('managed', sa.Boolean(), nullable=False,
-                                       server_default=sa.false()), schema='smarteye')
+                                       server_default=sa.false()), schema='smarteye', if_not_exists=True)
     for name, keys in (
         ('smarteye_platform_status', [('tenant_id', sa.Integer()), ('plat_id', sa.String(160))]),
         ('smarteye_device_registry', [('tenant_id', sa.Integer()), ('plat_id', sa.String(160)),
                                       ('device_id', sa.String(160))]),
     ):
         op.create_table(name, *(sa.Column(key, kind, primary_key=True) for key, kind in keys),
-                        sa.Column('payload', sa.JSON(), nullable=False))
+                        sa.Column('payload', sa.JSON(), nullable=False), if_not_exists=True)
     op.create_table('smarteye_capture_schedules',
                     sa.Column('sched_id', sa.String(160), primary_key=True),
                     sa.Column('tenant_id', sa.Integer(), nullable=False),
-                    sa.Column('payload', sa.JSON(), nullable=False))
+                    sa.Column('payload', sa.JSON(), nullable=False), if_not_exists=True)
 
 
 def downgrade():

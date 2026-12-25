@@ -7,7 +7,7 @@ from alembic import command
 from sqlalchemy import inspect,text,insert,select
 from sqlalchemy.ext.asyncio import create_async_engine
 from models import Annotation,Asset,Base,Project,ProjectWorkItem
-from tests.test_database_closeout_postgres import isolated_pg,pre_013,PROJECT_WORK_TABLES
+from tests.test_database_closeout_postgres import assert_historical_table, isolated_pg, pre_013
 from tests.test_project_work import work_env
 
 
@@ -30,11 +30,13 @@ def test_021_adds_project_work_and_keeps_existing_data(isolated_pg):
     command.upgrade(config,'021')
     with engine.begin() as db:
         inspector=inspect(db)
-        for name in PROJECT_WORK_TABLES:
-            expected=Base.metadata.tables[name]
-            assert {c['name'] for c in inspector.get_columns(name)}==set(expected.c.keys())
-            assert {i['name'] for i in inspector.get_indexes(name) if not i.get('duplicates_constraint')}=={i.name for i in expected.indexes}
-            assert len(inspector.get_foreign_keys(name))==len(expected.foreign_key_constraints)
+        assert_historical_table(inspector, 'project_work_jobs',
+            'id project_id user_id operation model options created_at', {'ix_project_work_jobs_project_id'}, 2)
+        assert_historical_table(inspector, 'project_work_items',
+            'id job_id asset_id content_hash base_version status attempt result error',
+            {'ix_project_work_items_job_id', 'ix_project_work_claim'}, 2, {'uq_project_work_asset'})
+        assert_historical_table(inspector, 'match_queries',
+            'id project_id query space hits version created_at', {'ix_match_queries_project_id'}, 1)
         assert db.execute(text('SELECT id,project_name,task_type FROM projects')).all()==before
         for task in ['caption','vector']:
             db.execute(insert(Project).values(id=uuid4(),tenant_id=1,project_name=task,task_type=task))

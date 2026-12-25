@@ -12,7 +12,7 @@ import pytest
 from alembic import command
 from alembic.config import Config
 from alembic.script import ScriptDirectory
-from sqlalchemy import create_engine, inspect, insert, select, text, UniqueConstraint, func
+from sqlalchemy import create_engine, inspect, insert, select, text, func
 from sqlalchemy.dialects.postgresql import JSONB, UUID
 from sqlalchemy.engine import make_url
 from sqlalchemy.pool import NullPool
@@ -24,16 +24,7 @@ from models.model_service import ModelService
 ROOT = Path(__file__).resolve().parents[1]
 TRAINING = ('training_tasks', 'training_metrics', 'models')
 P3_TABLES = ('automation_jobs','automation_items','image_semantic_jobs','image_semantic_items','image_semantic_vectors','work_activity_intervals')
-VALIDATION_TABLES = ('validation_sets', 'validation_runs', 'validation_items')
-GPU_TABLES = ('gpu_servers',)
-DOCKER_TRAINING_TABLES = ('training_runs','training_gpu_holds')
 PROJECT_WORK_TABLES = ('project_work_jobs','project_work_items','match_queries')
-CORE = (
-    'tenants', 'users', 'projects', 'images', 'image_collections',
-    'image_collection_members', 'image_ingest_settings', 'image_uploads',
-    'image_upload_items', 'assets', 'annotations', 'annotation_events',
-    'export_snapshots', 'model_services', *TRAINING, *P3_TABLES, *VALIDATION_TABLES, *GPU_TABLES, *DOCKER_TRAINING_TABLES, *PROJECT_WORK_TABLES,
-)
 
 
 def bootstrap_module():
@@ -103,14 +94,16 @@ def isolated_pg(monkeypatch, request):
 
 
 def pre_013(engine, config):
+    assert engine.url.database.startswith('codex_p0_db_') and settings.DB_NAME == engine.url.database
+    command.upgrade(config, '012')
+    project = uuid4()
     with engine.begin() as conn:
-        Base.metadata.create_all(conn, tables=[Base.metadata.tables[t] for t in CORE if t not in (*TRAINING, 'model_services', *P3_TABLES, *VALIDATION_TABLES, *GPU_TABLES, *DOCKER_TRAINING_TABLES,*PROJECT_WORK_TABLES)])
-        conn.execute(text('ALTER TABLE image_uploads DROP COLUMN annotation_format, DROP COLUMN trust_annotations'))
-        conn.execute(text('ALTER TABLE images DROP COLUMN imported_annotation'))
-        conn.execute(insert(Tenant).values(id=1, tenant_name='preserve me'))
-        project = uuid4()
-        conn.execute(insert(Project).values(id=project, tenant_id=1, project_name='preserve project', task_type='detection'))
-    command.stamp(config, '012')
+        # 006 and 008 import current definitions. Exercise the pre-020/pre-032 upgrade path too.
+        conn.execute(text('ALTER TABLE images DROP COLUMN IF EXISTS imported_annotation'))
+        conn.execute(text('ALTER TABLE smarteye.platforms DROP COLUMN IF EXISTS managed'))
+        conn.execute(text("INSERT INTO tenants (id, tenant_name) VALUES (1, 'preserve me')"))
+        conn.execute(text("INSERT INTO projects (id, tenant_id, project_name, task_type) "
+                          "VALUES (:id, 1, 'preserve project', 'detection')"), {'id': project})
     return project
 
 
@@ -168,13 +161,35 @@ def test_013_fills_partial_compatible_schema(isolated_pg):
         assert set(TRAINING) <= set(inspect(conn).get_table_names())
 
 
+def assert_historical_table(inspector, name, columns, indexes, foreign_keys, unique=()):
+    # Later migrations add columns and indexes to these same tables.
+    assert {c['name'] for c in inspector.get_columns(name)} == set(columns.split()), name
+    assert {i['name'] for i in inspector.get_indexes(name) if not i.get('duplicates_constraint')} == set(indexes), name
+    assert {u['name'] for u in inspector.get_unique_constraints(name)} == set(unique), name
+    assert len(inspector.get_foreign_keys(name)) == foreign_keys, name
+
+
 def test_012_through_current_migration_chain(isolated_pg):
     engine, config = isolated_pg
-    pre_013(engine, config)
+    project = pre_013(engine, config)
+    with engine.begin() as conn:
+        assert conn.scalar(text('SELECT version_num FROM alembic_version')) == '012'
+        conn.execute(text("INSERT INTO smarteye.platforms (platform_name, plat_id) VALUES ('legacy', 'old')"))
     command.upgrade(config, 'head')
     with engine.connect() as conn:
-        assert conn.scalar(text('SELECT version_num FROM alembic_version')) == ScriptDirectory.from_config(config).get_current_head() == '022'
-        assert set((*TRAINING, 'model_services')) <= set(inspect(conn).get_table_names())
+        assert conn.scalar(text('SELECT version_num FROM alembic_version')) == ScriptDirectory.from_config(config).get_current_head()
+        assert conn.scalar(select(Project.project_name).where(Project.id == project)) == 'preserve project'
+        assert conn.scalar(select(Tenant.tenant_name).where(Tenant.id == 1)) == 'preserve me'
+        inspector = inspect(conn)
+        assert set((*TRAINING, 'model_services')) <= set(inspector.get_table_names())
+        assert conn.execute(text("SELECT platform_name, managed FROM smarteye.platforms WHERE plat_id='old'")).one() == ('legacy', False)
+        for name in ('automation_jobs', 'project_work_jobs'):
+            columns = {c['name']: c for c in inspector.get_columns(name)}
+            assert not columns['follow_uploads']['nullable'] and columns['follow_uploads']['default'] == 'false'
+        for name in (*P3_TABLES, *PROJECT_WORK_TABLES):
+            expected = Base.metadata.tables[name]
+            assert {c['name'] for c in inspector.get_columns(name)} == set(expected.c.keys()), name
+            assert {i.name for i in expected.indexes} <= {i['name'] for i in inspector.get_indexes(name)}, name
 
 
 def test_022_detaches_legacy_crops_without_losing_annotations(isolated_pg):
@@ -187,13 +202,19 @@ def test_022_detaches_legacy_crops_without_losing_annotations(isolated_pg):
             content_hash='crop-hash',source_type='model_crop',file_size=1))
         conn.execute(insert(Asset).values(id=crop,project_id=project,image_id=image,original_name='legacy.png',blob_path='keep/legacy.png',
             content_hash='crop-hash',source_type='model_crop',file_size=1))
-        conn.execute(insert(Annotation).values(id=annotation,asset_id=crop,annotation_data={'boxes':[]},version=3,is_latest=True,review_status='approved',reviewer_id=1))
+        conn.execute(text("INSERT INTO users (id, tenant_id, username, email, password_hash, role) "
+                          "VALUES (1, 1, 'reviewer', 'reviewer@example.test', 'unused', 'reviewer')"))
+        # annotations.project_id is introduced only in 044.
+        conn.execute(text('''INSERT INTO annotations
+            (id, asset_id, annotation_data, version, is_latest, review_status, reviewer_id)
+            VALUES (:id, :asset, '{"boxes":[]}', 3, true, 'approved', 1)'''), {'id':annotation, 'asset':crop})
     command.upgrade(config,'022')
     with engine.connect() as conn:
-        row=conn.execute(select(Asset.__table__).where(Asset.id==crop)).mappings().one()
+        row=conn.execute(select(Asset.image_id, Asset.blob_path, Asset.content_hash).where(Asset.id==crop)).mappings().one()
         assert row['image_id'] is None and row['blob_path']=='keep/legacy.png' and row['content_hash']=='crop-hash'
         assert conn.scalar(select(Project.label_schema).where(Project.id==project))['annotation_scope']=='crops'
-        assert conn.scalar(select(Annotation.version).where(Annotation.id==annotation))==3
+        assert conn.execute(select(Annotation.version, Annotation.review_status, Annotation.reviewer_id)
+                            .where(Annotation.id == annotation)).one() == (3, 'approved', 1)
         assert conn.scalar(select(LibraryImage.id).where(LibraryImage.id==image))==image
 
 
@@ -204,12 +225,26 @@ def test_015_additive_tables_match_models_and_preserve_rows(isolated_pg):
     command.upgrade(config,'015')
     with engine.begin() as conn:
         inspector=inspect(conn)
-        for name in P3_TABLES:
-            expected=Base.metadata.tables[name]
-            assert {c['name'] for c in inspector.get_columns(name)}==set(expected.c.keys())
-            assert {i['name'] for i in inspector.get_indexes(name) if not i.get('duplicates_constraint')}=={i.name for i in expected.indexes}
-            assert {i['name'] for i in inspector.get_unique_constraints(name)}=={c.name for c in expected.constraints if isinstance(c,UniqueConstraint)}
-            assert len(inspector.get_foreign_keys(name))==len(expected.foreign_key_constraints)
+        assert_historical_table(inspector, 'automation_jobs',
+            'id tenant_id project_id user_id kind status config models label_schema total processed '
+            'approved_count needs_review_count failed_count error created_at updated_at',
+            {'idx_automation_job_tenant_created'}, 2)
+        assert_historical_table(inspector, 'automation_items',
+            'id job_id asset_id content_hash annotation_id annotation_version review_baseline status '
+            'attempt reason evidence result created_at updated_at',
+            {'idx_automation_item_claim', 'idx_automation_item_job'}, 1)
+        assert_historical_table(inspector, 'image_semantic_jobs',
+            'id tenant_id collection_id caption_model embedding_model dimensions preprocessing prompt created_at',
+            {'ix_image_semantic_jobs_tenant_id'}, 1)
+        assert_historical_table(inspector, 'image_semantic_items',
+            'id job_id image_id original_name content_hash status attempt caption error',
+            {'ix_image_semantic_items_job_id', 'ix_semantic_item_claim'}, 2, {'uq_semantic_job_image'})
+        assert_historical_table(inspector, 'image_semantic_vectors',
+            'id tenant_id image_id content_hash model_id revision dimensions preprocessing vector caption updated_at',
+            {'ix_semantic_vector_space'}, 3, {'uq_semantic_vector_space'})
+        assert_historical_table(inspector, 'work_activity_intervals',
+            'id project_id asset_id user_id session_id sequence activity started_at ended_at received_at',
+            {'idx_work_activity_project_user_time'}, 3, {'uq_work_activity_heartbeat'})
         assert conn.scalar(select(Tenant.tenant_name))=='preserve me'
     with pytest.raises(RuntimeError,match='禁止|refus'):
         command.downgrade(config,'014')
@@ -336,6 +371,23 @@ def test_013_refuses_incompatible_existing_tables_without_repair_or_stamp(isolat
             assert conn.scalar(text('SELECT note FROM training_tasks')) == 'keep legacy row'
 
 
+def test_fresh_migration_chain_with_current_models(isolated_pg):
+    engine, config = isolated_pg
+    assert engine.url.database.startswith('codex_p0_db_') and settings.DB_NAME == engine.url.database
+    command.upgrade(config, 'head')
+    command.upgrade(config, 'head')
+    with engine.connect() as conn:
+        inspector = inspect(conn)
+        images = {c['name']: c for c in inspector.get_columns('images')}
+        assert isinstance(images['imported_annotation']['type'], JSONB)
+        assert images['imported_annotation']['nullable']
+        columns = {c['name']: c for c in inspector.get_columns('platforms', schema='smarteye')}
+        assert not columns['managed']['nullable']
+        assert {'smarteye_platform_status', 'smarteye_device_registry', 'smarteye_capture_schedules'} <= set(inspector.get_table_names())
+        assert conn.scalar(text("SELECT to_regclass('public.ix_ann_events_project_created')")) is not None
+        assert conn.scalar(text('SELECT version_num FROM alembic_version')) == ScriptDirectory.from_config(config).get_current_head()
+
+
 def test_bootstrap_empty_database_cli_and_exact_stamp(isolated_pg, tmp_path):
     module = bootstrap_module()
     engine, config = isolated_pg
@@ -346,12 +398,14 @@ def test_bootstrap_empty_database_cli_and_exact_stamp(isolated_pg, tmp_path):
     with engine.begin() as conn:
         inspector = inspect(conn)
         from integrations.smarteye.runtime import metadata
-        assert set(inspector.get_table_names()) == set(CORE) | set(metadata.tables) | {'alembic_version'}
+        tables = set(inspector.get_table_names())
+        assert tables == (set(Base.metadata.tables) - module.LEGACY_TABLES) | set(metadata.tables) | {'alembic_version'}
+        assert {'smarteye_platform_status','smarteye_device_registry','smarteye_capture_schedules'} <= tables
         assert set(inspector.get_table_names(schema='smarteye')) == {
             'platforms', 'alarm_types', 'ai_image_tasks', 'ai_image_task_items',
             'devices', 'ledger_watermarks', 'ledger_watch_jobs', 'ledger_watch_watermarks'}
-        assert conn.scalar(text('SELECT version_num FROM alembic_version')) == ScriptDirectory.from_config(config).get_current_head() == '022'
-        assert not {'smarteye_tasks', 'smarteye_downloads'} & set(inspector.get_table_names())
+        assert conn.scalar(text('SELECT version_num FROM alembic_version')) == ScriptDirectory.from_config(config).get_current_head()
+        assert not module.LEGACY_TABLES & tables
         conn.execute(insert(Tenant).values(id=1, tenant_name='bootstrap'))
         project = uuid4()
         conn.execute(insert(Project).values(id=project, tenant_id=1, project_name='bootstrapped', task_type='detection'))

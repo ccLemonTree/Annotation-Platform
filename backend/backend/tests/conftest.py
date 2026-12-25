@@ -85,6 +85,8 @@ def sqlite_bigint(type_, compiler, **kwargs):
 
 @compiles(CreateTable, "sqlite")
 def sqlite_create_table_idempotent(element, compiler, **kwargs):
+    if element.if_not_exists:
+        return compiler.visit_create_table(element, **kwargs)
     return compiler.visit_create_table(element, **kwargs).replace(
         "CREATE TABLE ", "CREATE TABLE IF NOT EXISTS ", 1
     )
@@ -92,6 +94,8 @@ def sqlite_create_table_idempotent(element, compiler, **kwargs):
 @compiles(CreateIndex, "sqlite")
 def sqlite_create_index_idempotent(element, compiler, **kwargs):
     sql = compiler.visit_create_index(element, **kwargs)
+    if element.if_not_exists:
+        return sql
     return sql.replace("CREATE UNIQUE INDEX ", "CREATE UNIQUE INDEX IF NOT EXISTS ", 1).replace(
         "CREATE INDEX ", "CREATE INDEX IF NOT EXISTS ", 1
     )

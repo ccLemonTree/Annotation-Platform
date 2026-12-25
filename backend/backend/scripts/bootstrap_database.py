@@ -22,6 +22,7 @@ from config.settings import settings
 from schemas.user import UserCreate
 from services.auth import get_password_hash
 from integrations.smarteye.runtime import metadata as smarteye_metadata
+from integrations.smarteye import management_schema  # noqa: F401 - register management tables before create_all
 from integrations.smarteye.schema import upgrade_schema
 
 # These unused legacy ORM tables disagree with the embedded SmartEye schema.

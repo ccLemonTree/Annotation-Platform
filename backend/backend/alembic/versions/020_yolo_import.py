@@ -12,7 +12,8 @@ depends_on=None
 def upgrade():
     op.add_column('image_uploads',sa.Column('annotation_format',sa.String(20),nullable=True))
     op.add_column('image_uploads',sa.Column('trust_annotations',sa.Boolean(),nullable=False,server_default=sa.false()))
-    op.add_column('images',sa.Column('imported_annotation',postgresql.JSONB(),nullable=True))
+    # 008 creates images from the current model on a fresh install.
+    op.add_column('images',sa.Column('imported_annotation',postgresql.JSONB(),nullable=True),if_not_exists=True)
 
 
 def downgrade():
