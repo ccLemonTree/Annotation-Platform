@@ -58,7 +58,9 @@ def prepare(data, width, height, options):
         raise ValueError('Image size mismatch')
     boxes, lines = [], []
     for p in result.plates:
-        if p.status == 'accepted' and not p.plate.strip():
+        # Pre-fill the best available text without changing the model's review decision.
+        p.plate = p.plate.strip() or next((s.strip() for s in p.candidate_texts if s.strip()), '')
+        if p.status == 'accepted' and not p.plate:
             raise ValueError('Missing accepted text')
         x, y, right, bottom = box = tuple(_clip(v, limit) for v, limit in zip(p.box, (width, height, width, height)))
         corners = [(_clip(u, width), _clip(v, height)) for u, v in p.corners]
@@ -70,10 +72,7 @@ def prepare(data, width, height, options):
                 p.candidate_texts = list(dict.fromkeys([p.plate, *p.candidate_texts]))[:8]
             p.status = 'review'
             p.review_reason = 'boundary_clipped'
-        if p.status == 'review':
-            p.plate = ''
-        text = p.plate or '待复核候选：' + ('、'.join(p.candidate_texts[:3]) or '无法辨认')
-        lines.append(text)
+        lines.append(p.plate or '待复核候选：无法辨认')
         boxes.append(dict(label=options.get('plate_label', '车牌'), x=x, y=y, width=right-x, height=bottom-y,
                               description=p.plate, keypoints=[
                                   dict(name=name, x=u, y=v, visibility=2)

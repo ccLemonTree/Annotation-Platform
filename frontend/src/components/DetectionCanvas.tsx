@@ -2,7 +2,7 @@ import { useCallback, useEffect, useEffectEvent, useLayoutEffect, useRef, useSta
 import type { PointerEvent as ReactPointerEvent,ReactNode } from 'react';
 import { Button, Space, Tag } from 'antd';
 import { DetectionKeypoint } from './DetectionBoxOverlay';
-import { hitBoxes, zoomView, detectionLabel, labelColor, translateKeypoints } from './detectionEditor';
+import { hitBoxes, zoomView, boxCaption, labelColor, translateKeypoints } from './detectionEditor';
 import type { Box, View, DetectionTool } from './detectionEditor';
 
 type Props = {
@@ -174,7 +174,8 @@ export default function DetectionCanvas({ image, width, height, boxes, selected,
         <rect x={b.x} y={b.y} width={b.width} height={b.height} fill="none" stroke="#000" strokeWidth={(i === selected ? 2 : 1) * stroke + 4 * stroke} />
         <rect x={b.x} y={b.y} width={b.width} height={b.height} fill="none" stroke="#fff" strokeWidth={(i === selected ? 2 : 1) * stroke + 2 * stroke} />
         <rect x={b.x} y={b.y} width={b.width} height={b.height} fill="rgba(22,119,255,.08)" stroke={labelColor(b.label, labels)} strokeWidth={i === selected ? stroke * 2 : stroke} />
-        <text x={b.x + stroke * 2} y={Math.max(stroke * 10, b.y - stroke * 3)} fill="#fff" stroke="#000" strokeWidth={stroke * 1.6} paintOrder="stroke" strokeLinejoin="round" fontSize={stroke * 8} pointerEvents="none">{i + 1} · {detectionLabel(b.label)}</text>
+        <text x={b.x + stroke * 2}
+          textAnchor={(b.plate_review || (b.keypoints?.length === 4 && b.description)) && b.x > view.x + view.width * .6 ? 'end' : 'start'} y={Math.max(stroke * 10, b.y - stroke * 3)} fill="#fff" stroke="#000" strokeWidth={stroke * 1.6} paintOrder="stroke" strokeLinejoin="round" fontSize={stroke * 8} pointerEvents="none">{i + 1} · {boxCaption(b)}</text>
       </g>)}
       {displayed.map((box, i) => box.keypoints?.map(point => <DetectionKeypoint key={i + ':' + point.name}
         point={point} radius={stroke * (i === selected ? 4 : 3)} interactive={i === selected && tool === 'keypoint' && !disabled && (!keypointNames || keypointNames.includes(point.name))} />))}

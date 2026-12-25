@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { draftHistory, changeDraft, undoDraft, redoDraft, hitBoxes, duplicatePairs, zoomView, detectionLabel, labelColor, nextMissingKeypoint } from '../src/components/detectionEditor.ts';
+import { draftHistory, changeDraft, undoDraft, redoDraft, hitBoxes, duplicatePairs, zoomView, prefillPlate, boxCaption, detectionLabel, labelColor, nextMissingKeypoint } from '../src/components/detectionEditor.ts';
 
 test('helmet head labels display wearing status without renaming unrelated classes', () => {
   assert.equal(detectionLabel('yolov5head'), '已戴安全帽');
@@ -9,6 +9,18 @@ test('helmet head labels display wearing status without renaming unrelated class
 });
 
 const b = { x: 10, y: 10, width: 30, height: 40, label: '车' };
+test('plate captions distinguish candidates from reviewed text without changing the box', () => {
+  const box = { ...b, label: 'plate', keypoints: Array(4), description: '' };
+  assert.equal(boxCaption({ ...box, description: '浙A12345' }), 'plate · 浙A12345');
+  const plate_review = { reason: 'low_confidence', candidates: ['浙B12345', '浙B12346'] };
+  assert.equal(boxCaption(prefillPlate({ ...box, plate_review })), 'plate · 浙B12345（待复核）');
+  const manual = { ...box, plate_review, description: '浙A12345' };
+  assert.equal(prefillPlate(manual), manual);
+  assert.equal(boxCaption(manual), 'plate · 浙A12345（待复核）');
+  assert.equal(boxCaption({ ...box, plate_review: { ...plate_review, candidates: [] } }), 'plate · 未识别（待复核）');
+  assert.equal(boxCaption({ ...b, description: '车辆描述' }), '车');
+});
+
 test('continuous focus completes the current box, skips marked points and wraps once', () => {
   const names = ['根部', '顶部'];
   const root = { name: '根部', x: 12, y: 20, visibility: 2 };

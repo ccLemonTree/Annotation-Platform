@@ -63,6 +63,20 @@ export function detectionLabel(label: string): string {
   return label;
 }
 
+export function prefillPlate(box: Box): Box {
+  if (box.description || !box.plate_review) return box;
+  const number = box.plate_review.candidates.find(text => text.trim())?.trim();
+  return number ? { ...box, description: number } : box;
+}
+
+export function boxCaption(box: Box): string {
+  const label = detectionLabel(box.label);
+  if (box.plate_review) {
+    return label + ' · ' + (box.description || '未识别') + '（待复核）';
+  }
+  return box.keypoints?.length === 4 && box.description ? label + ' · ' + box.description : label;
+}
+
 export function labelColor(label: string, labels: string[] = []) {
   const index = labels.indexOf(label);
   if (index >= 0) return `hsl(${index * 137.508 % 360} 90% 60%)`;

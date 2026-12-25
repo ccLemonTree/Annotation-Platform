@@ -63,12 +63,20 @@ def prediction():
         box=[2, 3, 12, 8], corners=[[2, 3], [12, 3], [12, 8], [2, 8]], candidate_texts=['浙A12345'])])
 
 
-def test_review_is_not_accepted():
+@pytest.mark.parametrize('reason', ['low_confidence', 'format_invalid', 'ambiguous_character'])
+def test_review_prefills_text_without_accepting(reason):
     data = prediction()
-    data['plates'][0]['status'] = 'review'
+    data['plates'][0].update(status='review', plate='', confidence=0, review_reason=reason,
+                             candidate_texts=[' ', '浙A12345', '浙A12346'])
     result = plate_ocr.prepare(data, 64, 48, {'plate_kind': 'image'})
-    assert result['plates'][0]['plate'] == ''
-    assert result['annotation']['description'].startswith('待复核候选')
+    assert result['plates'][0]['status'] == 'review'
+    assert result['annotation']['description'] == '浙A12345'
+    assert result['boxes'][0]['description'] == '浙A12345'
+    assert result['boxes'][0]['plate_review']['reason'] == reason
+    data['plates'][0].update(plate='浙A12347')
+    assert plate_ocr.prepare(data, 64, 48, {'plate_kind': 'image'})['annotation']['description'] == '浙A12347'
+    data['plates'][0].update(plate='', candidate_texts=[])
+    assert plate_ocr.prepare(data, 64, 48, {'plate_kind': 'detection'})['boxes'][0]['description'] == ''
     data['plates'][0]['corners'][0][0] = -5.1
     with pytest.raises(ValueError):
         plate_ocr.prepare(data, 64, 48, {})
@@ -84,7 +92,7 @@ def test_edge_plate_review():
     result = plate_ocr.prepare(data, 64, 48, {'plate_kind': 'detection'})
     normal, edge = result['annotation']['boxes']
     assert normal['description'] == '浙A12345' and 'plate_review' not in normal
-    assert edge['description'] == ''
+    assert edge['description'] == '浙A12345'
     assert edge['plate_review'] == {'reason': 'boundary_clipped', 'candidates': ['浙A12345']}
     assert result['plates'][1]['box'] == [0, 30, 64, 48]
     assert result['plates'][1]['status'] == 'review'
@@ -121,7 +129,7 @@ async def test_plate_workflow(client, auth_headers, work_env, monkeypatch, kind,
     dry = client.post(url + '/dry-run', headers=auth_headers, json=payload)
     assert dry.status_code == 200, dry.text
     assert not dry.json()['nodes'][0].get('error'), dry.text
-    assert dry.json()['nodes'][0]['items'][0]['reason'] == ('待复核候选：浙A12345' if edge else '浙A12345')
+    assert dry.json()['nodes'][0]['items'][0]['reason'] == '浙A12345'
     assert not await env.db.scalar(select(Annotation.id))
     await env.db.rollback()
     for i in range(2):
@@ -140,7 +148,7 @@ async def test_plate_workflow(client, auth_headers, work_env, monkeypatch, kind,
         else:
             box = ann.annotation_data['boxes'][0]
             assert [p['name'] for p in box['keypoints']] == points
-            assert box['description'] == ('' if edge else '浙A12345')
+            assert box['description'] == '浙A12345'
             if edge:
                 assert box['keypoints'][0]['x'] == 0
                 assert box['plate_review']['reason'] == 'boundary_clipped'
@@ -163,7 +171,7 @@ async def test_plate_conversion(client, auth_headers, work_env, monkeypatch, man
 
     async def fake(content, width, height, options):
         data = dict(prediction(), width=width, height=height)
-        data['plates'][0].update(status='review', candidate_texts=['BJTL757'])
+        data['plates'][0].update(status='review', plate='', candidate_texts=['BJTL757'])
         return plate_ocr.prepare(data, width, height, options)
 
     monkeypatch.setattr(plate_ocr, 'recognize', fake)
@@ -182,7 +190,7 @@ async def test_plate_conversion(client, auth_headers, work_env, monkeypatch, man
     assert response.status_code == (409 if manual else 200), response.text
     async with env.sessions() as db:
         versions = (await db.scalars(select(Annotation).order_by(Annotation.version))).all()
-        assert versions[0].annotation_data['description'].startswith('待复核候选')
+        assert versions[0].annotation_data['description'] == 'BJTL757'
         if manual:
             assert len(versions) == 1 and versions[0].is_latest
             return
@@ -191,7 +199,7 @@ async def test_plate_conversion(client, auth_headers, work_env, monkeypatch, man
         assert new.is_latest and new.review_status == 'pending'
         box = new.annotation_data['boxes'][0]
         assert box['label'] == 'plate' and len(box['keypoints']) == 4
-        assert not box['description'] and box['plate_review']['candidates'] == ['BJTL757']
+        assert box['description'] == 'BJTL757' and box['plate_review']['candidates'] == ['BJTL757']
         item = await db.scalar(select(ProjectWorkItem))
         assert item.result['annotation_id'] == str(new.id)
         assert response.json()['task_type'] == 'detection'
