@@ -279,6 +279,9 @@ export default function ProjectProcessingWorkflow({
   const [moreSources,setMoreSources]=useState(false);
   const [sourceLoading,setSourceLoading]=useState(false);
   const [sourceError,setSourceError]=useState('');
+  const [menuError,setMenuError]=useState('');
+  type SourcePage=Awaited<ReturnType<typeof getWorkflowSources>>;
+  const sourceCache=useRef(new Map<string,{expires:number;result:SourcePage;counts?:Promise<SourcePage>}>());
   const needsSource = !!sourceJobId && pinned?.id!==sourceJobId;
   const [runs, setRuns] = useState<WorkflowRun[]>([]);
   const [page, setPage] = useState(1);
@@ -414,26 +417,66 @@ export default function ProjectProcessingWorkflow({
   }
 
   useEffect(() => {
-    if (history || (!sourceOpen && !needsSource)) return;
+    if (history || !sourceJobId || !needsSource) return;
     const controller=new AbortController();
+    setSourceError('');
+    getWorkflowSources(projectId,1,'',sourceJobId,controller.signal)
+      .then(({selected})=>{
+        if(controller.signal.aborted)return;
+        setPinned(selected);
+        if(!selected)setSourceError('来源任务已删除或不可用，请重新选择输入图片。');
+      })
+      .catch(cause=>{if(!controller.signal.aborted)setSourceError(errorText(cause));});
+    return ()=>controller.abort();
+  },[history,projectId,sourceJobId,needsSource,revision]);
+
+  useEffect(() => {
+    if (history || !sourceOpen) return;
+    const controller=new AbortController();
+    const query=sourceQuery.trim();
+    const key=JSON.stringify([projectId,revision,query,sourcePage]);
+    const cache=sourceCache.current;
+    let statsTimer:ReturnType<typeof setTimeout>|undefined;
+    setMenuError('');
     const timer=setTimeout(async ()=>{
       setSourceLoading(true);
       try {
-        const result=await getWorkflowSources(projectId,sourcePage,sourceQuery.trim(),sourceJobId,controller.signal);
+        const cached=cache.get(key);
+        const result=cached && cached.expires>Date.now()?cached.result:
+          await getWorkflowSources(projectId,sourcePage,query,undefined,controller.signal);
         if (controller.signal.aborted) return;
+        if(result!==cached?.result){
+          if(cache.size>=20)cache.clear();
+          cache.set(key,{result,expires:Date.now()+60000});
+        }
         setSources(prev=>sourcePage===1?result.items:
           [...new Map([...prev,...result.items].map(row=>[row.id,row])).values()]);
-        setPinned(result.selected);
         setMoreSources(result.has_more);
-        setSourceError(sourceJobId&&!result.selected?'来源任务已删除或不可用，请重新选择输入图片。':'');
+        // Share the slow count across reopens. It must never block or replace a selected source.
+        const entry=cache.get(key);
+        if(entry && result.items.some(row=>row.output_count==null)){
+          statsTimer=setTimeout(async ()=>{
+            try {
+              entry.counts??=getWorkflowSources(projectId,sourcePage,query,undefined,undefined,false);
+              const stats=await entry.counts;
+              const byId=new Map(stats.items.map(row=>[row.id,row]));
+              const enrich=(rows:WorkflowSource[])=>rows.map(row=>byId.get(row.id)??row);
+              entry.result={...result,items:enrich(result.items)};
+              if(!controller.signal.aborted)setSources(enrich);
+            } catch {
+              // Keep the lightweight menu usable. The selected scope has its own count.
+              entry.counts=undefined;
+            }
+          },800);
+        }
       } catch (cause) {
-        if(!controller.signal.aborted)setSourceError(errorText(cause));
+        if(!controller.signal.aborted)setMenuError(errorText(cause));
       } finally {
         if(!controller.signal.aborted)setSourceLoading(false);
       }
     },sourceQuery && sourcePage===1?250:0);
-    return ()=>{clearTimeout(timer);controller.abort();};
-  },[projectId,sourceOpen,needsSource,sourceJobId,sourcePage,sourceQuery,history,revision]);
+    return ()=>{clearTimeout(timer);clearTimeout(statsTimer);controller.abort();};
+  },[projectId,sourceOpen,sourcePage,sourceQuery,history,revision]);
 
   useEffect(() => { if (history && visible) setPage(1); }, [history, visible]);
 
@@ -635,6 +678,8 @@ export default function ProjectProcessingWorkflow({
   const sourceOptions=[...(projectImages.length?[{label:'项目图片',options:projectImages}]:[]),...sourceGroups.values()];
   const refreshSources=()=>{
     setPinned(null);
+    setMenuError('');
+    sourceCache.current.clear();
     setSourcePage(1);
     setSourceError('');
     setRevision(v=>v+1);
@@ -643,6 +688,7 @@ export default function ProjectProcessingWorkflow({
     : selectedOutput ? [selectedOutput.workflow_name,stepName(selectedOutput)].filter(Boolean).join(' · ')
     : `任务输出 · ${source.slice(0,8)}`;
   const searchSources=(q:string)=>{
+    if(q===sourceQuery && sourcePage===1)return;
     setSourceLoading(true);
     setSourceQuery(q);
     setSourcePage(1);
@@ -728,12 +774,14 @@ export default function ProjectProcessingWorkflow({
                 listHeight={490}
                 disabled={busy}
                 open={sourceOpen}
-                loading={sourceLoading}
+                loading={sourceLoading||(needsSource&&!sourceError)}
                 value={source}
                 options={sourceOptions}
                 labelRender={()=>selectedOutput?
                   `${currentSourceLabel} · ${workflowTime(selectedOutput.created_at)}`:currentSourceLabel}
-                notFoundContent={sourceLoading?'正在加载…':sourceError||'未找到匹配的工作流或步骤'}
+                notFoundContent={sourceLoading||menuError?null:'未找到匹配的工作流或步骤'}
+                popupRender={menu=><>{menu}{(sourceLoading||menuError)&&
+                  <div style={{padding:8}}>{sourceLoading?'正在读取历史工作流…':menuError}</div>}</>}
                 onOpenChange={open=>{
                   setSourceOpen(open);
                   if(open)setSourceLoading(true);
@@ -753,7 +801,7 @@ export default function ProjectProcessingWorkflow({
                   return <div style={{whiteSpace:'normal'}}>
                     <div style={{display:'flex',gap:12,justifyContent:'space-between'}}>
                       <strong>{stepName(job)}</strong>
-                      <span style={{whiteSpace:'nowrap'}}>输出 {job.output_count.toLocaleString('zh-CN')} 张</span>
+                      {job.output_count!=null&&<span style={{whiteSpace:'nowrap'}}>输出 {job.output_count.toLocaleString('zh-CN')} 张</span>}
                     </div>
                     {detail&&<Typography.Text type="secondary" style={{fontSize:12}}>{detail}</Typography.Text>}
                   </div>;
@@ -766,7 +814,7 @@ export default function ProjectProcessingWorkflow({
                   if (val==='uploads'||!canFollow(val))setFollowUploads(val==='uploads');
                 }}
               />
-              <div className="workspace-help">可搜索工作流名称、步骤名称或目标类别</div>
+              <div className="workspace-help">{needsSource&&!sourceError?'正在核对所选步骤…':'可搜索工作流名称、步骤名称或目标类别'}</div>
             </div>
             <div style={{paddingTop:24}}>
               <Button onClick={refreshSources} disabled={busy}>

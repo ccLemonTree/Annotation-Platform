@@ -206,9 +206,9 @@ async def cancel_workflow(workflow_id:UUID,ctx=Depends(context)):
 
 @router.get('/{project_id}/work/input-sources')
 async def input_sources(page:int=Query(1,ge=1), q:str=Query('',max_length=150),
-                        selected_id:UUID|None=None, ctx=Depends(context)):
+                        selected_id:UUID|None=None, lightweight:bool=False, ctx=Depends(context)):
     db,_,project=ctx
-    return await project_workflow.input_sources(db,project,page,q.strip(),selected_id)
+    return await project_workflow.input_sources(db,project,page,q.strip(),selected_id,lightweight=lightweight)
 
 
 @router.get('/{project_id}/work/jobs')

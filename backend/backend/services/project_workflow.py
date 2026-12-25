@@ -136,7 +136,7 @@ async def workflow_input_scope(db, project, request):
     return conditions
 
 
-async def input_sources(db, project, page, q, selected_id):
+async def input_sources(db, project, page, q, selected_id, *, lightweight=False):
     job = ProjectWorkJob
     workflow = job.options['workflow_id'].as_string()
     batch = job.options['batch_root'].as_string()
@@ -161,7 +161,8 @@ async def input_sources(db, project, page, q, selected_id):
             cast(job.options['labels'], String).icontains(q, autoescape=True),
             cast(job.model['config']['labels'], String).icontains(q, autoescape=True),
             job.options['attribute_schema']['target_label'].as_string().icontains(q, autoescape=True)))
-    rows = (await db.execute(search.order_by(job.created_at.desc(),workflow,
+    # A history link only needs its own source, independent of the menu page.
+    rows = [] if lightweight and selected_id else (await db.execute(search.order_by(job.created_at.desc(),workflow,
         job.options['workflow_step'].as_integer(),job.id).offset((page-1)*SOURCE_PAGE_SIZE).limit(SOURCE_PAGE_SIZE+1))).all()
     jobs = rows[:SOURCE_PAGE_SIZE]
     page_length = len(jobs)
@@ -172,7 +173,7 @@ async def input_sources(db, project, page, q, selected_id):
     # Count live, distinct project assets with the same projection used by launch and trial runs.
     queries = []
     for j in jobs:
-        count = select(func.count(Asset.id)).where(Asset.project_id==project.id,
+        count = literal(None) if lightweight else select(func.count(Asset.id)).where(Asset.project_id==project.id,
             Asset.id.in_(output_ids(db,j))).scalar_subquery()
         partial = select(1).where(ProjectWorkItem.job_id.in_(batch_jobs(j)),
                                   ProjectWorkItem.status.in_(('failed','cancelled'))).exists()
@@ -191,7 +192,7 @@ async def input_sources(db, project, page, q, selected_id):
             operation=j.operation, title=options.get('title') or titles.get(j.operation,j.operation),
             created_at=j.created_at.replace(tzinfo=timezone.utc) if j.created_at.tzinfo is None else j.created_at,
             target_labels=labels, output_count=count, partial=partial,
-            disabled_reason=_source_blocker(j, active) or (None if count else '无可用输出图片')))
+            disabled_reason=_source_blocker(j, active) or ('无可用输出图片' if count == 0 else None)))
     return dict(items=items[:page_length],has_more=len(rows)>SOURCE_PAGE_SIZE,
                 selected=next((item for item in items if item['id']==str(selected_id)),None))
 

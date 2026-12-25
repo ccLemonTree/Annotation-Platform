@@ -294,13 +294,14 @@ export interface WorkflowSource {
   title:string;
   created_at:string;
   target_labels:string[];
-  output_count:number;
+  output_count:number|null;
   partial:boolean;
   disabled_reason:string|null;
 }
-export async function getWorkflowSources(id:string,page:number,q:string,selected_id:string|undefined,signal:AbortSignal) {
+export async function getWorkflowSources(id:string,page:number,q:string,selected_id:string|undefined,signal?:AbortSignal,lightweight=true) {
   return (await apiClient.get<{items:WorkflowSource[];has_more:boolean;selected:WorkflowSource|null}>(
-    base(id)+'/work/input-sources',{params:{page,q,selected_id},signal,skipErrorToast:true})).data;
+    base(id)+'/work/input-sources',{params:{page,q,selected_id,lightweight},signal,
+      timeout:lightweight?30000:90000,skipErrorToast:true})).data;
 }
 export const getWorkJobs = async (id: string, page = 1, crops_only = false): Promise<WorkJob[]> => (await apiClient.get(base(id) + '/work/jobs', { params: { page, roots_only: true, crops_only } })).data;
 export const getWorkflows = async (id: string, page = 1): Promise<WorkflowRun[]> => (await apiClient.get(base(id) + '/work/workflows', { params: { page }, skipErrorToast: true })).data;

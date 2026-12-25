@@ -256,7 +256,7 @@ async def test_reusable_sources_match_result_images_and_filters(client, auth_hea
 
 
 @pytest.mark.asyncio
-async def test_source_paging_and_legacy_batches(client,auth_headers,work_env):
+async def test_source_paging_and_legacy_batches(client,auth_headers,work_env,monkeypatch):
     from datetime import datetime,timedelta
     from models import Project
     env=work_env
@@ -304,3 +304,13 @@ async def test_source_paging_and_legacy_batches(client,auth_headers,work_env):
     assert not fetch(q='%')['items']
     assert client.get(base,headers=auth_headers,params={'page':0}).status_code==422
     assert client.get(base,headers=auth_headers,params={'q':'x'*151}).status_code==422
+    # Opening the menu and resolving a deep link must never enumerate output images.
+    from services import project_workflow
+    monkeypatch.setattr(project_workflow, 'output_ids', lambda *_: pytest.fail('unexpected output scan'))
+    quick=fetch(lightweight=True)
+    assert quick['has_more'] and len(quick['items'])==20
+    assert quick['items'][0]['disabled_reason']=='请先关闭自动接收新图'
+    assert all(row['output_count'] is None for row in quick['items'])
+    selected=fetch(lightweight=True,selected_id=str(batch.id))
+    assert selected['selected']['id']==str(batch.id) and not selected['items']
+    assert fetch(lightweight=True,selected_id=str(outside.id))['selected'] is None
