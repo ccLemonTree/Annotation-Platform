@@ -325,6 +325,7 @@ export default function DetectionWorkspace({initial,cropLabels,imageView,setImag
       : key === 'y' && typeof value === 'number'
         ? translateKeypoints(box, box.x, Math.min(height - box.height, Math.max(0, value)), width, height, keypoints)
         : {...box, [key]: value};
+    if (key === 'description' && typeof value === 'string' && value.trim()) delete edited.plate_review;
     if (key === 'label' && typeof value === 'string') {
       delete edited.yolo_class_id;
       if (edited.labels) edited.labels = [value, ...edited.labels.slice(1).filter(label => label !== value)];
@@ -666,7 +667,7 @@ export default function DetectionWorkspace({initial,cropLabels,imageView,setImag
           change({...draft.present,boxes:[...boxes,{x:0,y:0,width:Math.min(100,width),height:Math.min(100,height),label}],negative:false});
           setSelected(boxes.length);requestAnimationFrame(()=>document.getElementById('box-coordinate-x')?.focus());
         }} style={{marginBottom:8}}>新增框</Button>
-        {boxes.map((b, i) => <Button key={i} block style={{ marginBottom: 6 }} type={i === selected ? 'primary' : 'default'} onClick={() => selectBox(i)}><span aria-hidden="true" style={{display:'inline-block',width:12,height:12,background:labelColor(b.label, labels),border:'1px solid #333',marginRight:8}}/>{i + 1} · {detectionLabel(b.label)}{!!keypoints.length && ` · ${b.keypoints?.filter(point => point.visibility && keypoints.includes(point.name)).length ?? 0}/${keypoints.length} 关键点`}</Button>)}
+        {boxes.map((b, i) => <Button key={i} block style={{ marginBottom: 6 }} type={i === selected ? 'primary' : 'default'} onClick={() => selectBox(i)}><span aria-hidden="true" style={{display:'inline-block',width:12,height:12,background:labelColor(b.label, labels),border:'1px solid #333',marginRight:8}}/>{i + 1} · {detectionLabel(b.label)}{b.plate_review ? ' · 号码待复核' : b.keypoints?.length===4 && b.description ? ' · '+b.description : ''}{!!keypoints.length && ` · ${b.keypoints?.filter(point => point.visibility && keypoints.includes(point.name)).length ?? 0}/${keypoints.length} 关键点`}</Button>)}
         {selected >= 0 && boxes[selected] && <Space orientation="vertical">
           <Select aria-label="选中框类别" disabled={readonly} value={boxes[selected].yolo_class_id===undefined?boxes[selected].label:undefined} placeholder={boxes[selected].label} onChange={v => edit('label', v)} options={[...new Set([...labels, ...(boxes[selected].yolo_class_id===undefined?[boxes[selected].label]:[])])].map(l => ({ value: l, label: detectionLabel(l), disabled: !labels.includes(l) }))} />
           {(['x', 'y', 'width', 'height'] as const).map(k => <label key={k}>{{x:'X',y:'Y',width:'宽',height:'高'}[k]}（px） <InputNumber id={k==='x'?'box-coordinate-x':undefined} aria-label={`框${k}`} disabled={readonly}
@@ -674,9 +675,12 @@ export default function DetectionWorkspace({initial,cropLabels,imageView,setImag
           {(boxes[selected].labels?.length ?? 0) > 1 && <div>标签 {boxes[selected].labels?.join('、')}</div>}
           {Object.entries(boxes[selected].attributes ?? {}).map(([name,value]) =>
             <div key={name} style={{overflowWrap:'anywhere'}}>{name} · {value || '未提供'}</div>)}
-          {boxes[selected].description !== undefined && boxes[selected].keypoints?.length === 4 ?
-            <Input aria-label="车牌识别文本" placeholder="核对车牌号" disabled={readonly || busy || drawing}
-              value={boxes[selected].description} onChange={event => edit('description',event.target.value)}/> :
+          {(boxes[selected].description !== undefined || boxes[selected].label==='plate') && boxes[selected].keypoints?.length === 4 ?
+            <>
+            {boxes[selected].plate_review && <Alert type="warning" showIcon title="号码待复核"
+              description={'候选号码仅供参考，请对照图片填写。候选值为 '+(boxes[selected].plate_review?.candidates.join('、') || '无法辨认')}/>}
+            <label>车牌号码<Input aria-label="车牌识别文本" placeholder="核对车牌号" disabled={readonly || busy || drawing}
+              value={boxes[selected].description ?? ''} onChange={event => edit('description',event.target.value)}/></label></> :
             boxes[selected].description && <div style={{whiteSpace:'pre-wrap',overflowWrap:'anywhere'}}>{boxes[selected].description}</div>}
           {boxes[selected].keypoints?.map(point => <Space key={point.name} wrap>
             <span>{point.name} · {point.visibility ? `(${point.x.toFixed(1)}, ${point.y.toFixed(1)})` : '未标注'}</span>

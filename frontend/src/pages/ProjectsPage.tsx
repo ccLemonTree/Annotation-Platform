@@ -2,6 +2,7 @@ import { useState, useEffect, useRef } from 'react';
 import { Link, useNavigate, useParams, useSearchParams } from 'react-router-dom';
 import {
   App,
+  Checkbox,
   Card,
   Button,
   Pagination,
@@ -214,7 +215,7 @@ export default function ProjectsPage() {
       setSaveError('');
 
       const { task_type, ...changes } = payload;
-      await updateProject(editingProject.id, changingTaskType ? { ...changes, task_type } : changes);
+      await updateProject(editingProject.id, changingTaskType ? { ...changes, task_type } : changes, validated.convert_plate_ocr ? {timeout:180000} : undefined);
       message.success('更新成功');
 
       setModalVisible(false);
@@ -359,6 +360,11 @@ export default function ProjectsPage() {
           </Form.Item>
 
           {taskType==='classification'&&<Form.Item name="classification_mode" label="分类方式"><Select options={[{value:'single',label:'单选分类'},{value:'multi',label:'多标签分类'}]}/></Form.Item>}
+          {editingProject?.task_type==='caption' && taskType==='detection' &&
+            <Form.Item name="convert_plate_ocr" valuePropName="checked" preserve={false}
+              extra="仅限车牌识别项目。保留历史描述，按左上、右上、右下、左下生成待审核标注，后续识别同步切换。存在人工或已审核标注时停止转换。">
+              <Checkbox onChange={e=>{if(e.target.checked) form.setFieldValue('labels',['plate']);}}>将车牌识别结果转换为 plate 框、四角点和号码</Checkbox>
+            </Form.Item>}
           {(taskType==='classification'||editingProject&&taskType==='detection')&&<Form.Item name="labels" label="标注类别" extra="按回车添加类别"
             rules={[{ type: 'array', required: true, min: 1, message: '请至少设置一个类别' },
               { validator: (_, labels: string[]=[]) => labels.every(label => label.trim()) && new Set(labels.map(label => label.trim())).size === labels.length

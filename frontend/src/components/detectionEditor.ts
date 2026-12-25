@@ -1,7 +1,7 @@
 export type Keypoint = { name: string; x: number; y: number; visibility: 0 | 1 | 2 };
 export type DetectionTool = 'draw' | 'select' | 'keypoint';
 export type Box = { x: number; y: number; width: number; height: number; label: string; yolo_class_id?: number; keypoints?: Keypoint[];
-  labels?: string[]; attributes?: Record<string,string|null>; description?: string };
+  labels?: string[]; attributes?: Record<string,string|null>; description?: string; plate_review?: {reason:string; candidates:string[]} };
 export function translateKeypoints(box: Box, x: number, y: number, width: number, height: number, names?: string[]): Box {
   if (!box.keypoints) return { ...box, x, y };
   return { ...box, x, y, keypoints: box.keypoints.map(point => point.visibility && (!names || names.includes(point.name)) ? {

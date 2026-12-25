@@ -38,6 +38,7 @@ export interface ProjectCreate {
   label_schema?: ProjectLabelSchema;
 }
 export interface ProjectUpdate {
+  convert_plate_ocr?: boolean;
   project_name?: string;
   task_type?: TaskType;
   description?: string;

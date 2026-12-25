@@ -84,6 +84,7 @@ class YoloClassMapping(BaseModel):
 
 class ProjectUpdate(BaseModel):
     """更新项目请求"""
+    convert_plate_ocr: bool = False
     project_name: Optional[str] = Field(None, min_length=1, max_length=200)
     task_type: Optional[TaskType] = None
     description: Optional[str] = None

@@ -37,7 +37,7 @@ def plate_options(project, labels):
     if project.task_type != 'detection':
         raise HTTPException(400, '车牌识别仅支持检测、描述或向量项目')
     names = schema.get('keypoints') or []
-    label = labels[0].strip() if labels else '车牌'
+    label = labels[0].strip() if labels else ('plate' if schema.get('labels') == ['plate'] else '车牌')
     if len(names) != 4 or label not in (schema.get('labels') or []):
         raise HTTPException(400, '请设置车牌类别和四个项目关键点，顺序为左上、右上、右下、左下')
     return {'plate_kind': 'detection', 'plate_label': label, 'plate_points': names}
@@ -60,9 +60,11 @@ def prepare(data, width, height, options):
         text = p.plate or '待复核候选：' + ('、'.join(p.candidate_texts[:3]) or '无法辨认')
         lines.append(text)
         boxes.append(dict(label=options.get('plate_label', '车牌'), x=x, y=y, width=right-x, height=bottom-y,
-                              description=text, keypoints=[
+                              description=p.plate, keypoints=[
                                   dict(name=name, x=u, y=v, visibility=2)
                                   for name, (u, v) in zip(options.get('plate_points', ['左上', '右上', '右下', '左下']), p.corners, strict=True)]))
+        if p.status == 'review':
+            boxes[-1]['plate_review'] = dict(reason=p.review_reason or 'uncertain', candidates=p.candidate_texts[:3])
     annotation = {}
     if lines:
         annotation = dict(boxes=boxes, negative=False) if options['plate_kind'] == 'detection' else dict(description='\n'.join(lines))
@@ -83,6 +85,15 @@ async def recognize(content, width, height, options):
 
 
 async def save_plates(db, project, asset, work, result):
+    # An in-flight request may have started before the project was converted.
+    if project.task_type == 'detection' and work['options'].get('plate_kind') == 'image':
+        from models import ProjectWorkJob
+        options = await db.scalar(select(ProjectWorkJob.options).where(
+            ProjectWorkJob.id == work['job_id'], ProjectWorkJob.project_id == project.id))
+        if options and options.get('plate_kind') == 'detection':
+            work['options'] = options
+            result.update(prepare(dict(width=asset.width, height=asset.height, plates=result['plates']),
+                                  asset.width, asset.height, options))
     data = result.pop('annotation')
     result.pop('boxes')
     if not data:

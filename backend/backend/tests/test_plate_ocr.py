@@ -5,7 +5,7 @@ import httpx
 import pytest
 from sqlalchemy import select
 
-from models import Annotation, ProjectWorkItem
+from models import Annotation, ProjectWorkItem, ProjectWorkJob
 from services import plate_ocr, project_work
 from tests.test_project_work import work_env  # noqa: F401
 
@@ -122,3 +122,49 @@ async def test_plate_workflow(client, auth_headers, work_env, monkeypatch, kind)
             ann.annotation_source = 'manual'
             await env.db.commit()
     assert any(item.result.get('kept_existing') for item in items)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('manual', [False, True])
+async def test_plate_conversion(client, auth_headers, work_env, monkeypatch, manual):
+    env = work_env
+    env.project.task_type = 'caption'
+    env.project.label_schema = {}
+    await env.db.commit()
+
+    async def fake(content, width, height, options):
+        data = dict(prediction(), width=width, height=height)
+        data['plates'][0].update(status='review', candidate_texts=['BJTL757'])
+        return plate_ocr.prepare(data, width, height, options)
+
+    monkeypatch.setattr(plate_ocr, 'recognize', fake)
+    url = f'/api/projects/{env.project.id}'
+    launched = client.post(url+'/work/workflows', headers=auth_headers, json=dict(
+        name='车牌', image_kind='originals', steps=[dict(operation='plate_ocr')]))
+    assert launched.status_code == 201, launched.text
+    async with httpx.AsyncClient() as http:
+        assert await project_work.process_one(env.sessions, http)
+    old = await env.db.scalar(select(Annotation))
+    if manual:
+        old.annotation_source = 'manual'
+    await env.db.commit()
+    response = client.put(url, headers=auth_headers, json=dict(
+        convert_plate_ocr=True, task_type='detection', label_schema={'labels':['plate']}))
+    assert response.status_code == (409 if manual else 200), response.text
+    async with env.sessions() as db:
+        versions = (await db.scalars(select(Annotation).order_by(Annotation.version))).all()
+        assert versions[0].annotation_data['description'].startswith('待复核候选')
+        if manual:
+            assert len(versions) == 1 and versions[0].is_latest
+            return
+        assert len(versions) == 2 and not versions[0].is_latest
+        new = versions[1]
+        assert new.is_latest and new.review_status == 'pending'
+        box = new.annotation_data['boxes'][0]
+        assert box['label'] == 'plate' and len(box['keypoints']) == 4
+        assert not box['description'] and box['plate_review']['candidates'] == ['BJTL757']
+        item = await db.scalar(select(ProjectWorkItem))
+        assert item.result['annotation_id'] == str(new.id)
+        assert response.json()['task_type'] == 'detection'
+        job = await db.get(ProjectWorkJob, item.job_id)
+        assert job.options['plate_kind'] == 'detection' and job.options['plate_label'] == 'plate'

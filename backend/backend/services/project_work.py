@@ -902,8 +902,10 @@ async def _finish(sessions,work,result,error):
                     if route.get('target_job_id'):
                         job_ids.add(UUID(route['target_job_id']))
                 # Cancel locks the job before touching items. Take compatible worker locks in that order too.
-                await db.execute(select(ProjectWorkJob.id).where(ProjectWorkJob.id.in_(job_ids))
-                    .order_by(ProjectWorkJob.id).with_for_update(read=True,key_share=True))
+                locks = await db.execute(select(ProjectWorkJob.id, ProjectWorkJob.options['plate_result_only'].as_boolean())
+                    .where(ProjectWorkJob.id.in_(job_ids)).order_by(ProjectWorkJob.id).with_for_update(read=True,key_share=True))
+                if dict(locks.all()).get(work['job_id']):
+                    work['options']['plate_result_only'] = True
             if work['options'].get('inherit_boxes'):
                 from services.project_labels import guard_crop_mapping
                 await guard_crop_mapping(db,work['project_id'],shared=True)
@@ -954,7 +956,7 @@ async def _finish(sessions,work,result,error):
                         annotated_count=Project.annotated_count-int(asset.annotation_status in ('completed','reviewed')),
                         reviewed_count=Project.reviewed_count-int(asset.annotation_status=='reviewed')))
             elif work['operation'] in ('preannotate','preannotate_keypoints','ai_review'):
-                if project.task_type=='detection':
+                if project.task_type=='detection' and not work['options'].get('plate_result_only'):
                     result=await finish_detection_annotation(db,work,project,asset,result)
             elif work['operation']=='classify':
                 require_annotation_asset(project,asset)
@@ -996,7 +998,7 @@ async def _finish(sessions,work,result,error):
                     source_annotation.update(await inherit_crop_boxes(db, asset, derived_assets, work))
                 if project.task_type=='detection' and work['options'].get('save_input_boxes') and result.get('source_boxes'):
                     source_annotation.update(await save_crop_source_boxes(db,asset,result['source_boxes'],work['user_id']))
-                elif project.task_type=='detection' and work['options'].get('workflow_id') and crop_boxes and not work['options'].get('inherit_boxes'):
+                elif project.task_type=='detection' and not work['options'].get('plate_result_only') and work['options'].get('workflow_id') and crop_boxes and not work['options'].get('inherit_boxes'):
                     project=await db.scalar(select(Project).where(Project.id==project.id).with_for_update().execution_options(populate_existing=True))
                     await register_detection_labels(db,project,crop_boxes)
                 result=dict(asset_ids=ids,detected_count=len(ids),**source_annotation,

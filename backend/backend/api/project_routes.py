@@ -326,7 +326,13 @@ async def update_project(
             detail="无权访问此项目"
         )
 
-    if project_data.task_type is not None and project_data.task_type != project.task_type:
+    if project_data.convert_plate_ocr:
+        from services.plate_conversion import convert_plates
+        if (project_data.task_type != TaskType.DETECTION or project_data.label_renames
+                or (project_data.label_schema or {}).get('labels') != ['plate']):
+            raise HTTPException(400, '车牌转换需要选择目标检测，类别仅填写 plate')
+        await convert_plates(db, project.id, current_user)
+    elif project_data.task_type is not None and project_data.task_type != project.task_type:
         old_type = project.task_type
         project = await scoped_project(db, project_id, tenant_id, for_update=True)
         if project.task_type != old_type:
