@@ -11,7 +11,7 @@ import { AnnotationCropLabelSelect, AnnotationImageKindSelect, AnnotationSourceV
 import useAnnotationImage from '../components/useAnnotationImage';
 import type {ImageView} from '../components/useAnnotationImageView';
 import useFittedImageColumn from '../components/useFittedImageColumn';
-import { draftHistory, changeDraft, undoDraft, redoDraft, duplicatePairs, prefillPlate, boxCaption, detectionLabel, labelColor, translateKeypoints, nextMissingKeypoint } from '../components/detectionEditor';
+import { draftHistory, changeDraft, undoDraft, redoDraft, duplicatePairs, prefillPlate, detectionLabel, labelColor, translateKeypoints, nextMissingKeypoint } from '../components/detectionEditor';
 import type { Box, Draft, DetectionTool } from '../components/detectionEditor';
 import apiClient from '../api/client';
 import { getAssetNeighbors, getAssets, getProjectAssetCollections, readAssetImageKind, readKeypointStatus } from '../api/assets';
@@ -30,6 +30,9 @@ import { useCurrentUser } from '../components/currentUser';
 type Event = { id: string; action: string; user_id: number; created_at: string; detail: { version?: number; source?: string; comment?: string } };
 
 type ToolMode = DetectionTool | 'focus';
+const hasPlateNumber = (box: Box) => !!box.plate_review || box.label === 'plate' || box.label === '车牌'
+  || (box.description !== undefined && box.keypoints?.length === 4);
+
 export default function DetectionWorkspace({initial,cropLabels,imageView,setImageView,mode,setTool,pointName,setPointName}:{
   initial:{asset:Asset;project:Project};cropLabels:string[];imageView:ImageView;setImageView:(view:ImageView)=>void;
   mode:ToolMode;setTool:(mode:ToolMode)=>void;pointName?:string;setPointName:(name:string|undefined)=>void;
@@ -317,9 +320,9 @@ export default function DetectionWorkspace({initial,cropLabels,imageView,setImag
     if (readonly || busy || drawing) return;
     setDraft(previous => changeDraft(previous, next));
   };
-  const edit = (key: 'description'|'label'|'x'|'y'|'width'|'height', value: number | string | null) => {
-    if (value === null || selected < 0) return;
-    const box = boxes[selected];
+  const edit = (key: 'description'|'label'|'x'|'y'|'width'|'height', value: number | string | null, index = selected) => {
+    if (value === null || index < 0) return;
+    const box = boxes[index];
     if (!box) return;
     const edited = key === 'x' && typeof value === 'number'
       ? translateKeypoints(box, Math.min(width - box.width, Math.max(0, value)), box.y, width, height, keypoints)
@@ -331,7 +334,7 @@ export default function DetectionWorkspace({initial,cropLabels,imageView,setImag
       delete edited.yolo_class_id;
       if (edited.labels) edited.labels = [value, ...edited.labels.slice(1).filter(label => label !== value)];
     }
-    change({ ...draft.present, boxes: boxes.map((b, i) => i === selected ? edited : b) });
+    change({ ...draft.present, boxes: boxes.map((b, i) => i === index ? edited : b) });
   };
   const editPoint = (name: string, visibility?: 1 | 2) => {
     change({...draft.present, boxes: boxes.map((box, index) => index === selected ? {
@@ -671,7 +674,23 @@ export default function DetectionWorkspace({initial,cropLabels,imageView,setImag
           change({...draft.present,boxes:[...boxes,{x:0,y:0,width:Math.min(100,width),height:Math.min(100,height),label}],negative:false});
           setSelected(boxes.length);requestAnimationFrame(()=>document.getElementById('box-coordinate-x')?.focus());
         }} style={{marginBottom:8}}>新增框</Button>
-        {boxes.map((b, i) => <Button key={i} block style={{ marginBottom: 6, whiteSpace: 'normal', height: 'auto', minHeight: 36, overflowWrap: 'anywhere' }} type={i === selected ? 'primary' : 'default'} onClick={() => selectBox(i)}><span aria-hidden="true" style={{display:'inline-block',width:12,height:12,background:labelColor(b.label, labels),border:'1px solid #333',marginRight:8}}/>{i + 1} · {boxCaption(b)}{!!keypoints.length && ` · ${b.keypoints?.filter(point => point.visibility && keypoints.includes(point.name)).length ?? 0}/${keypoints.length} 关键点`}</Button>)}
+        {boxes.map((b, i) => {
+          const plate = hasPlateNumber(b);
+          const marked = b.keypoints?.filter(point => point.visibility && keypoints.includes(point.name)).length ?? 0;
+          return <div key={i} style={{display:'flex', alignItems:'center', gap:6, marginBottom:6}}>
+            <Button style={{flex:plate ? '0 1 auto' : 1, whiteSpace:'normal', height:'auto', minHeight:36, overflowWrap:'anywhere'}}
+              type={i === selected ? 'primary' : 'default'} onClick={() => selectBox(i)}>
+              <span aria-hidden="true" style={{width:12,height:12,background:labelColor(b.label, labels),border:'1px solid #333'}}/>
+              {i + 1} · {detectionLabel(b.label)}{!!keypoints.length && ` · ${marked}/${keypoints.length}${plate ? '' : ' 关键点'}`}
+            </Button>
+            {plate && <Input aria-label={`第${i + 1}框车牌号码`} placeholder="输入车牌号码" style={{flex:1,minWidth:140}}
+              disabled={readonly || busy || drawing || jumping || showingSource}
+              value={b.description ?? ''} onFocus={() => selectBox(i)}
+              onChange={event => edit('description', event.target.value, i)}
+              onPressEnter={event => { if (!event.nativeEvent.isComposing) event.currentTarget.blur(); }}
+              suffix={<span style={{color:'#ffc46b',fontSize:12}}>{b.plate_review && '待复核'}</span>}/>}
+          </div>;
+        })}
         {selected >= 0 && boxes[selected] && <Space orientation="vertical">
           <Select aria-label="选中框类别" disabled={readonly} value={boxes[selected].yolo_class_id===undefined?boxes[selected].label:undefined} placeholder={boxes[selected].label} onChange={v => edit('label', v)} options={[...new Set([...labels, ...(boxes[selected].yolo_class_id===undefined?[boxes[selected].label]:[])])].map(l => ({ value: l, label: detectionLabel(l), disabled: !labels.includes(l) }))} />
           {(['x', 'y', 'width', 'height'] as const).map(k => <label key={k}>{{x:'X',y:'Y',width:'宽',height:'高'}[k]}（px） <InputNumber id={k==='x'?'box-coordinate-x':undefined} aria-label={`框${k}`} disabled={readonly}
@@ -679,14 +698,11 @@ export default function DetectionWorkspace({initial,cropLabels,imageView,setImag
           {(boxes[selected].labels?.length ?? 0) > 1 && <div>标签 {boxes[selected].labels?.join('、')}</div>}
           {Object.entries(boxes[selected].attributes ?? {}).map(([name,value]) =>
             <div key={name} style={{overflowWrap:'anywhere'}}>{name} · {value || '未提供'}</div>)}
-          {(boxes[selected].description !== undefined || boxes[selected].label==='plate') && boxes[selected].keypoints?.length === 4 ?
-            <>
-            {boxes[selected].plate_review && <Alert type="warning" showIcon
-              title={boxes[selected].plate_review?.reason === 'boundary_clipped' ? '坐标已修正到图片边界，请复核车牌框、四角点和号码' : '号码待复核'}
-              description={'请对照图片核对。候选号码为 '+(boxes[selected].plate_review?.candidates.join('、') || '无法辨认')}/>}
-            <label>车牌号码<Input aria-label="车牌识别文本" placeholder="核对车牌号" disabled={readonly || busy || drawing}
-              value={boxes[selected].description ?? ''} onChange={event => edit('description',event.target.value)}/></label></> :
-            boxes[selected].description && <div style={{whiteSpace:'pre-wrap',overflowWrap:'anywhere'}}>{boxes[selected].description}</div>}
+          {boxes[selected].plate_review && <Alert type="warning" showIcon
+            title={boxes[selected].plate_review?.reason === 'boundary_clipped' ? '坐标已修正到图片边界，请复核车牌框、四角点和号码' : '号码待复核'}
+            description={'请对照图片核对。候选号码为 '+(boxes[selected].plate_review?.candidates.join('、') || '无法辨认')}/>}
+          {!hasPlateNumber(boxes[selected]) && boxes[selected].description &&
+            <div style={{whiteSpace:'pre-wrap',overflowWrap:'anywhere'}}>{boxes[selected].description}</div>}
           {boxes[selected].keypoints?.map(point => <Space key={point.name} wrap>
             <span>{point.name} · {point.visibility ? `(${point.x.toFixed(1)}, ${point.y.toFixed(1)})` : '未标注'}</span>
             <Select aria-label={`${point.name} 可见性`} size="small" value={point.visibility} disabled={readonly||busy||drawing||!point.visibility||!keypoints.includes(point.name)}
