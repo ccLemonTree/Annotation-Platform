@@ -16,10 +16,13 @@ async page => {
     if(req.method()!=='GET'){
       writes.push({path,data:req.postDataJSON()});
       if(path==='/api/annotations')return json({...req.postDataJSON(),id:'annotation',version:1,is_latest:true,review_status:'pending'},201);
-      return json({});
+      if(path==='/api/analytics/activity')return json({duplicate:false,accepted_seconds:1});
+      return route.fulfill({status:599,json:{detail:'未配置的隔离接口'}});
     }
     if(path==='/api/projects')return json({items:[project()],total:1});
+    if(path==='/api/projects/missing')return json({detail:'项目不存在'},404);
     if(path==='/api/projects/'+pid)return json(project());
+    if(path.endsWith('/preannotation-batches')||path.endsWith('/crop-labels')||path.endsWith('/annotation-scopes'))return json([]);
     if(path.endsWith('/stats'))return json(project());
     if(path==='/api/assets')return json({items:[asset],total:1});
     if(path==='/api/assets/'+aid)return json(asset);
@@ -27,7 +30,8 @@ async page => {
     if(path.endsWith('/content'))return route.fulfill({contentType:'image/png',body:png});
     if(path==='/api/annotations')return json({items:[],total:0});
     if(path==='/api/model-services'||path.endsWith('/events')||path.endsWith('/matches')||path.endsWith('/work/jobs')||path.endsWith('/smart-search/platforms'))return json([]);
-    return json({items:[],total:0});
+    if(path==='/api/auth/public-config')return json({allow_public_register:false});
+    return route.fulfill({status:599,json:{detail:'未配置的隔离接口'}});
   });
   const open=path=>page.goto('http://localhost:3000'+path);
   await open('/login');await page.evaluate(()=>{localStorage.clear();localStorage.setItem('token','isolated-access');localStorage.setItem('user',JSON.stringify({role:'admin',username:'伪造缓存'}));});
@@ -43,9 +47,9 @@ async page => {
   }
   ensure(!calls.some(path=>/^\/api\/(training|gpu-|model-deployments|validation)/.test(path)),'blocked pages never mount or request their APIs');
   await open('/annotations?project_id='+pid);await page.getByRole('navigation',{name:'项目导航',exact:true}).waitFor();await allowedLinks();
-  await page.getByRole('navigation',{name:'项目导航',exact:true}).getByRole('button',{name:/^(开始|继续)标注$/}).click();await page.waitForURL(url=>url.pathname==='/annotate/'+aid);await page.getByRole('img',{name:'检测画框区域',exact:true}).waitFor();await allowedLinks();
+  await page.getByRole('button',{name:/^(开始|继续)标注$/}).click();await page.waitForURL(url=>url.pathname==='/annotate/'+aid);await page.getByRole('img',{name:'检测画框区域',exact:true}).waitFor();await allowedLinks();
   for(const type of ['classification','caption']){
-    taskType=type;await open('/annotate/'+aid);await page.locator('#image-annotation-description').waitFor();await allowedLinks();
+    taskType=type;await open('/annotate/'+aid);if(type==='classification')await page.getByRole('radio',{name:/person/}).waitFor();else await page.locator('#image-annotation-description').waitFor();await allowedLinks();
   }
   await page.getByLabel('图片描述',{exact:true}).fill('普通用户可以继续人工标注');await page.keyboard.press('Control+s');
   await page.waitForFunction(()=>document.body.textContent.includes('v1'));
@@ -57,11 +61,15 @@ async page => {
   role='annotator';await open('/training');await page.waitForURL('**/annotations');checks.push('annotator role also redirects to annotations');
   role='admin';await page.setViewportSize({width:1440,height:1000});await open('/projects');await page.getByRole('heading',{name:'项目管理',exact:true}).waitFor();
   ensure(await page.getByRole('navigation',{name:'平台主导航',exact:true}).getByRole('menuitem').count()>10,'admin keeps full navigation');
-  await open('/annotations?project_id='+pid);await page.getByRole('link',{name:'5 导出与训练',exact:true}).waitFor();checks.push('admin keeps project management workflow');
-  role='user';authFails=true;await open('/training');await page.getByRole('alert').filter({hasText:'读取账户信息失败'}).waitFor();
+  await open('/annotations?project_id='+pid);await page.getByRole('link',{name:'导出与训练',exact:true}).waitFor();checks.push('admin keeps project management workflow');
+  role='user';
+  await open('/annotations?project_id=missing');
+  await page.getByRole('link',{name:'标注项目',exact:true}).click();
+  await page.waitForURL(url=>url.pathname==='/annotations'&&!url.search);checks.push('invalid link returns to assigned projects');
+  authFails=true;await open('/training');await page.getByRole('alert').filter({hasText:'读取账户信息失败'}).waitFor();
   ensure(!await page.locator('.platform-shell').count(),'account lookup failure does not render protected pages');authFails=false;
-  await page.evaluate(()=>localStorage.clear());await open('/training');await page.waitForURL('**/login');checks.push('unauthenticated access redirects to login');
-  await page.getByPlaceholder('用户名',{exact:true}).fill('isolated');await page.getByPlaceholder('密码',{exact:true}).fill('isolated');await page.getByRole('button',{name:/登\s*录/}).click();await page.waitForURL('**/annotations');checks.push('non-admin login lands on annotations');
+  await page.evaluate(()=>localStorage.clear());await open('/training');await page.waitForURL(url=>url.pathname==='/login'&&url.searchParams.get('next')==='/training');checks.push('unauthenticated access redirects to login');
+  await page.getByLabel('用户名',{exact:true}).fill('isolated');await page.getByLabel('密码',{exact:true}).fill('isolated');await page.getByRole('button',{name:/登\s*录/}).click();await page.waitForURL('**/annotations');checks.push('non-admin login lands on annotations');
   await page.getByRole('region',{name:'标注项目 权限验收项目',exact:true}).waitFor();
   ensure(errors.length===0,'no browser page errors: '+errors.join(';'));
   await page.screenshot({path:'output/playwright/annotation-access-user.png'});

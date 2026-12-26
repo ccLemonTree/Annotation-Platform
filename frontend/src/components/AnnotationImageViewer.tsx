@@ -1,4 +1,4 @@
-import {useEffect,useState} from 'react';
+import {memo,useEffect,useState} from 'react';
 import type {ReactNode} from 'react';
 import {Alert,Button,Radio,Select,Spin} from 'antd';
 import {isAxiosError} from 'axios';
@@ -56,7 +56,7 @@ export function AnnotationImageKindSelect({value,cropsOnly,disabled,onChange}:{
     options={[{value:'all',label:cropsOnly?'全部裁剪图':'全部图片'},{value:'originals',label:'仅原图',disabled:cropsOnly},{value:'crops',label:'仅裁剪图'}]}/>;
 }
 
-export default function AnnotationImageViewer({asset,view,setView}:{asset:Asset;view:ImageView;setView:(view:ImageView)=>void}){
+export default memo(function AnnotationImageViewer({asset,view,setView}:{asset:Asset;view:ImageView;setView:(view:ImageView)=>void}){
   const isCrop=asset.source_type==='model_crop'&&!asset.device_info?.uploaded_crop;
   const switcher=isCrop&&<Radio.Group aria-label="图片视图" data-annotation-view value={view} onChange={event=>setView(event.target.value)}>
       <Radio.Button value="crop">标注切图</Radio.Button><Radio.Button value="source">来源原图</Radio.Button>
@@ -65,4 +65,4 @@ export default function AnnotationImageViewer({asset,view,setView}:{asset:Asset;
     {isCrop&&view==='source'?<AnnotationSourceViewer asset={asset} toolbarExtra={switcher}/>:
       <ImageCanvas url={`/api/assets/${asset.id}/content`} width={asset.width||1} height={asset.height||1} name="当前标注图片缩放区域" toolbarExtra={switcher}/>}
   </div>;
-}
+});

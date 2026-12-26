@@ -31,6 +31,18 @@ export interface Project {
   created_at: string;
   updated_at: string;
 }
+export const missingLabels = (project: Project) => ['detection', 'classification'].includes(project.task_type)
+  && !(Array.isArray(project.label_schema?.labels) && project.label_schema.labels.some(Boolean));
+
+// Background refreshes return JSON. Compare the whole row because actions also read the label schema.
+export function reuseProjectRows(previous: Project[], incoming: Project[]) {
+  const rows = incoming.map((item, i) => {
+    const old = previous[i];
+    return old?.id === item.id && JSON.stringify(old) === JSON.stringify(item) ? old : item;
+  });
+  return rows.length === previous.length && rows.every((row, i) => row === previous[i]) ? previous : rows;
+}
+
 export interface ProjectCreate {
   project_name: string;
   task_type?: TaskType;
@@ -94,6 +106,13 @@ export type DatasetScope = {work_job_id?:string; image_kind:'all'|'originals'|'c
 export function datasetScope(params:URLSearchParams):DatasetScope {
   const kind=params.get('image_kind');
   return {work_job_id:params.get('work_job_id')||undefined,image_kind:kind==='originals'||kind==='crops'?kind:'all'};
+}
+export function datasetScopeParams(params:URLSearchParams) {
+  const scope=new URLSearchParams();
+  const {work_job_id,image_kind}=datasetScope(params);
+  if(work_job_id)scope.set('work_job_id',work_job_id);
+  if(image_kind!=='all')scope.set('image_kind',image_kind);
+  return scope;
 }
 export function scopeDescription(scope:DatasetScope) {
   const source=scope.work_job_id?`工作流结果 · ${scope.work_job_id.slice(0,8)}`:'全部项目图片';

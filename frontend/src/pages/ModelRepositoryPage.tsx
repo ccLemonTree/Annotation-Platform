@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import { Link,useSearchParams } from 'react-router-dom';
 import { Alert, Badge, Button, Card, Checkbox, Descriptions, Drawer, Dropdown, Empty, Form, Input, InputNumber, Modal, Pagination, Popover, Progress, Select, Space, Spin, Table, Tag, Typography, Upload } from 'antd';
 import { CopyOutlined, DownloadOutlined, EllipsisOutlined, RightOutlined, UploadOutlined } from '@ant-design/icons';
@@ -52,6 +52,10 @@ export default function ModelRepositoryPage() {
   const [loading, setLoading] = useState(true), [error, setError] = useState(''), [notice, setNotice] = useState(''), [reload, setReload] = useState(0);
   const [mode, setMode] = useState<'upload' | 'training'>(), [saving, setSaving] = useState(false), [saveError, setSaveError] = useState(''), [progress, setProgress] = useState(0);
   const [files, setFiles] = useState<File[]>([]), [sources, setSources] = useState<RepositorySource[]>([]), [sourcePage, setSourcePage] = useState(1), [sourceMore, setSourceMore] = useState(false), [sourceLoading, setSourceLoading] = useState(false);
+  const entries=useMemo(()=>files.map(filePath).filter(path=>selectedFormat && extensions[selectedFormat].test(path)),[files,selectedFormat]);
+  useEffect(()=>{
+    if(mode==='upload' && entries.length===1) form.setFieldValue('entry_file',entries[0]);
+  },[entries,form,mode]);
   const [artifacts, setArtifacts] = useState<RepositoryArtifact[]>([]), [artifactLoading, setArtifactLoading] = useState(false), [truncated, setTruncated] = useState(false);
   const [openGroup,setOpenGroup]=useState<string>();
   const versionDrawer = useRef<HTMLDivElement>(null);
@@ -318,7 +322,7 @@ export default function ModelRepositoryPage() {
               <Upload directory multiple showUploadList={false} beforeUpload={file => { setFiles(values => [...values, file]); return false; }}><Button>选择文件夹</Button></Upload></Space>
             {files.length > 0 && <ul style={{ paddingLeft: 20, maxHeight: 180, overflow: 'auto' }}>{files.map((file, index) => <li key={`${filePath(file)}-${index}`} style={{ overflowWrap: 'anywhere' }}>{filePath(file)} · {bytes(file.size)} <Button size="small" type="link" disabled={saving} onClick={() => { setFiles(values => values.filter((_, i) => i !== index)); if (form.getFieldValue('entry_file') === filePath(file)) form.setFieldValue('entry_file', undefined); }}>移除</Button></li>)}</ul>}
           </Form.Item>
-          <Form.Item name="entry_file" label="主模型文件" rules={[{ required: true, message: '请选择主模型文件' }]}><Select placeholder="从已选文件中选择模型入口" options={files.filter(file => selectedFormat && extensions[selectedFormat].test(filePath(file))).map(file => ({ value: filePath(file), label: filePath(file) }))} /></Form.Item>
+          <Form.Item name="entry_file" label="主模型文件" rules={[{ required: true, message: '请选择主模型文件' }]}><Select showSearch optionFilterProp="label" placeholder="从已选文件中选择模型入口" options={entries.map(path=>({value:path,label:path}))} /></Form.Item>
         </>}
         {saving && mode === 'upload' && <Progress percent={progress} status="active" format={value => value === 100 ? '正在校验' : `${value}%`} />}
         {saving && mode === 'training' && <Typography.Paragraph type="secondary">正在核对来源文件，完成后后台复制。</Typography.Paragraph>}

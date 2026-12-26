@@ -24,7 +24,8 @@ async def test_builtin_defaults_are_validated_and_apply_only_to_new_runs(
     assert result.status_code == 200, result.text
     assert result.json()['defaults']['epochs'] == 20
     entries = client.get(catalog, headers=auth_headers).json()
-    assert set(entries) == {'yolo26','yolo11','damo_yolo','rfdetr_medium','rfdetr_2xlarge','swift_sft','wemm','dinov3_vits16_ltdetr'}
+    assert set(entries) == {'yolo26','yolo11','yolo_classify','yolo_pose','damo_yolo','rfdetr_medium',
+                            'rfdetr_large','rfdetr_2xlarge','swift_sft','wemm','dinov3_vits16_ltdetr'}
     assert entries['yolo26']['defaults']['batch'] == 42
     new = client.post(runs, headers=auth_headers, json={
         **payload, 'gpu_uuids': [f'GPU-test-{i}' for i in range(7)], 'parameters': {'epochs': 12},

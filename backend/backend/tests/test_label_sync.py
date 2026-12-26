@@ -8,6 +8,16 @@ def rename(client, headers, asset, labels, mapping, base=None):
     return client.put('/api/projects/' + str(asset.project_id), headers=headers, json={
         'label_schema': {'labels': labels}, 'base_label_schema': original, 'label_renames': mapping})
 
+def test_large_mapping_locks_only_matching_annotations(client,auth_headers,test_asset):
+    assert save(client,auth_headers,test_asset).status_code == 201
+    old = ['人', *(f'原类别{i}' for i in range(1050))]
+    assert rename(client,auth_headers,test_asset,old,{}).status_code == 200
+    mapping = {label:f'新类别{i}' for i,label in enumerate(old)}
+    response = rename(client,auth_headers,test_asset,list(mapping.values()),mapping)
+    assert response.status_code == 200, response.text
+    latest = client.get('/api/annotations', headers=auth_headers, params={'asset_id':str(test_asset.id)}).json()['items'][0]
+    assert latest['annotation_data']['boxes'][0]['label']=='新类别0'
+
 def test_rename_versions_latest_boxes_and_resets_review(client, auth_headers, test_asset):
     first = save(client, auth_headers, test_asset).json()
     client.post('/api/annotations/' + first['id'] + '/review', headers=auth_headers, json={'approved': True})

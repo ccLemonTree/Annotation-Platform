@@ -2,8 +2,9 @@ import { useEffect,useRef,useState } from 'react';
 import { useSearchParams } from 'react-router-dom';
 import { Alert,Button,Card,Empty,Form,Input,InputNumber,Modal,Pagination,Popconfirm,Progress,Select,Space,Table,Tag,Typography } from 'antd';
 import api from '../../api/client';
-import { getCurrentUser } from '../../api/auth';
-import { getProjects,type Project } from '../../api/projects';
+import { useCurrentUser } from '../currentUser';
+import ProjectSearchSelect from '../ProjectSearchSelect';
+import type { Project } from '../../api/projects';
 import { getModelServices,isModelOffline,type ModelService } from '../../api/modelServices';
 import { getTrainingCatalog } from '../../api/training';
 import PromptEditor from '../PromptEditor';
@@ -35,7 +36,8 @@ export default function MultimodalWorkspace({kind,preview=false,embeddedProject}
   const [form]=Form.useForm<Values>(),[setForm]=Form.useForm();const [params,setParams]=useSearchParams();
   const projectId=embeddedProject?.id;
   const [imageSource,setImageSource]=useState(embeddedProject?'project':'upload'),[projectImages,setProjectImages]=useState<ProjectTestImage[]>([]);
-  const [admin,setAdmin]=useState(false),[ready,setReady]=useState(false),[models,setModels]=useState<ModelService[]>([]),[projects,setProjects]=useState<Project[]>([]);
+  const admin=useCurrentUser()?.role==='admin';
+  const [ready,setReady]=useState(false),[models,setModels]=useState<ModelService[]>([]);
   const [sets,setSets]=useState<ValidationSet[]>([]),[setCount,setSetCount]=useState(0),[setListPage,setSetPage]=useState(1);
   const [runs,setRuns]=useState<MultimodalRun[]>([]),[runCount,setRunCount]=useState(0),[runPage,setRunPage]=useState(1);
   const [setModal,setSetModal]=useState(false),[launch,setLaunch]=useState<ValidationSet>(),[files,setFiles]=useState<File[]>([]);
@@ -57,12 +59,9 @@ export default function MultimodalWorkspace({kind,preview=false,embeddedProject}
   const open=(id:string)=>{setPage(1);setDetail(undefined);setHitItem(undefined);setQueryId('');setParams(previous=>{const next=new URLSearchParams(previous);next.set('semantic_run_id',id);return next;},{preventScrollReset:true});};
   useEffect(()=>{
     let alive=true;
-    Promise.all([getCurrentUser(),getModelServices({kind,enabled:true}),getTrainingCatalog()]).then(async([user,rows,catalog])=>{
-      const all:Project[]=embeddedProject?[embeddedProject]:[];
-      if(!preview&&!embeddedProject&&user.role==='admin')for(let n=1;;n++){
-        const data=await getProjects({page:n,page_size:100,task_type:kind==='caption'?'caption':'vector'});all.push(...data.items);if(all.length>=data.total||!data.items.length)break;
-      }
-      if(!alive)return;setAdmin(user.role==='admin');setModels(rows.filter(m=>m.kind===kind&&m.enabled&&m.protocol!=='jev_decide'));setProjects(all);setReady(true);
+    Promise.all([getModelServices({kind,enabled:true}),getTrainingCatalog()]).then(([rows,catalog])=>{
+      if(!alive)return;
+      setModels(rows.filter(m=>m.kind===kind&&m.enabled&&m.protocol!=='jev_decide'));setReady(true);
       if(!form.isFieldTouched(['checkpoint','image']))form.setFieldValue(['checkpoint','image'],catalog[kind==='caption'?'swift_sft':'wemm']?.image||'');
     }).catch(e=>{if(alive)setError(validationError(e,'读取模型或项目失败'));});
     return()=>{alive=false;};
@@ -173,7 +172,7 @@ export default function MultimodalWorkspace({kind,preview=false,embeddedProject}
     {setModal&&<Modal open title={`创建${title}验证集`} footer={null} onCancel={()=>{if(!busy)setSetModal(false);}}>
       <Form form={setForm} layout="vertical" disabled={busy} initialValues={{project_id:projectId||params.get('project_id')||undefined}} onFinish={values=>act(()=>createValidationSet({...values,split:'val'}),()=>{setSetModal(false);setForm.resetFields();})}>
         <Form.Item name="name" label="验证集名称" rules={[{required:true,whitespace:true}]}><Input maxLength={200}/></Form.Item>
-        <Form.Item name="project_id" label="标注项目" rules={[{required:true}]}><Select aria-label="语义验证项目" disabled={!!embeddedProject} showSearch optionFilterProp="label" options={projects.map(p=>({value:p.id,label:p.project_name}))}/></Form.Item>
+        <Form.Item name="project_id" label="标注项目" rules={[{required:true}]}><ProjectSearchSelect aria-label="语义验证项目" locked={embeddedProject} taskType={kind==='caption'?'caption':'vector'}/></Form.Item>
         <Alert type="info" showIcon title={preview?'快速测试仅查看模型输出':kind==='caption'?'固定当前已人工审核的图片描述':'固定当前候选图片与已审核文搜图 / 图搜图匹配关系'} description="创建时间不能证明与训练集独立，请使用独立验证项目。"/>
         {busy&&<Typography.Paragraph style={{marginTop:12}}>正在保存，已等待 {elapsed} 秒</Typography.Paragraph>}
         <div style={{display:'flex',justifyContent:'flex-end',marginTop:16}}>

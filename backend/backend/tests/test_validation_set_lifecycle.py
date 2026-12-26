@@ -5,6 +5,17 @@ from sqlalchemy import select
 from tests.test_validation import validation_tables,vclient,ready,create_set,create_run
 
 
+def test_validation_lists_project_name_and_paginated_total(vclient,auth_headers,ready):
+    created=create_set(vclient,auth_headers,ready)
+    url='/api/validation/sets'
+    data=vclient.get(url,headers=auth_headers).json()
+    assert data['total']==1 and data['items'][0]['id']==created['id']
+    assert data['items'][0]['project_name']==ready['project'].project_name
+    assert 'samples' not in data['items'][0]
+    empty=vclient.get(url,params={'page':2},headers=auth_headers).json()
+    assert empty['total']==1 and not empty['items']
+
+
 @pytest.mark.asyncio
 async def test_refresh_pins_latest_reviewed_truth_without_changing_old_set_or_run(vclient,auth_headers,ready,test_db):
     from models import Annotation

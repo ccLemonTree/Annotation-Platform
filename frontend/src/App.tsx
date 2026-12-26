@@ -1,5 +1,5 @@
 // 路由配置和应用入口
-import { lazy, Suspense } from 'react';
+import { lazy, type ComponentType } from 'react';
 import { Alert, Button, Space, Spin } from 'antd';
 import { createBrowserRouter, createRoutesFromElements, RouterProvider, Route, Navigate, NavLink, Outlet, useSearchParams, useParams } from 'react-router-dom';
 import PlatformProvider from './ui/PlatformProvider';
@@ -7,28 +7,16 @@ import LoginPage from './pages/LoginPage';
 import MainLayout from './layouts/MainLayout';
 import ProjectsPage from './pages/ProjectsPage';
 import PrivateRoute from './components/PrivateRoute';
+import { startSessionCheck } from './api/auth';
+import { authWindow, loginUrl } from './utils/authNavigation';
 import { useCurrentUser } from './components/currentUser';
 import {routeLoaders} from './routePreload';
 const WorkflowTemplatesPage = lazy(routeLoaders.WorkflowTemplatesPage);
 const ProjectWorkflowPage = lazy(routeLoaders.ProjectWorkflowPage);
-const DashboardPage = lazy(routeLoaders.DashboardPage);
-const AssetsPage = lazy(routeLoaders.AssetsPage);
-const AnnotationsPage = lazy(routeLoaders.AnnotationsPage);
-const SmartEyePage = lazy(routeLoaders.SmartEyePage);
-const AnnotationWorkspace = lazy(() => import('./pages/AnnotationWorkspace'));
-const VectorAnnotationWorkspace = lazy(() => import('./pages/VectorAnnotationWorkspace'));
-const ModelServicesPage = lazy(routeLoaders.ModelServicesPage);
-const ModelPreviewPage = lazy(routeLoaders.ModelPreviewPage);
-const StorageMaintenancePage = lazy(routeLoaders.StorageMaintenancePage);
-const AutomationPage = lazy(routeLoaders.AutomationPage);
-const ReviewQueuePage = lazy(routeLoaders.ReviewQueuePage);
-const ImageSemanticsPage = lazy(routeLoaders.ImageSemanticsPage);
-const AnalyticsPage = lazy(routeLoaders.AnalyticsPage);
-const GpuResourcesPage = lazy(routeLoaders.GpuResourcesPage);
-const ModelDeploymentsPage = lazy(routeLoaders.ModelDeploymentsPage);
-const ModelRepositoryPage = lazy(routeLoaders.ModelRepositoryPage);
-const GpuTerminalPage = lazy(routeLoaders.GpuTerminalPage);
-const GpuServersPage = lazy(routeLoaders.GpuServersPage);
+
+function page(load: () => Promise<{ default: ComponentType }>) {
+  return async () => ({ Component: (await load()).default });
+}
 
 function LegacyValidationRoute(){
   const [params]=useSearchParams();const next=new URLSearchParams(params);next.set('view','validation');
@@ -71,6 +59,11 @@ function WorkflowTemplateManagementRoute() {
   return useCurrentUser()?.role==='admin'?<WorkflowTemplatesPage/>:<Navigate replace to="/annotations"/>;
 }
 
+// Anonymous deep links should not download the protected page before login.
+if (!/^\/login\/?$/i.test(location.pathname) && authWindow() === window && !localStorage.getItem('token')) {
+  window.history.replaceState(window.history.state, '', loginUrl());
+}
+
 const router = createBrowserRouter(createRoutesFromElements(
 <>
           {/* 登录页 */}
@@ -79,6 +72,9 @@ const router = createBrowserRouter(createRoutesFromElements(
           {/* 主应用路由 */}
           <Route
             path="/"
+            loader={startSessionCheck}
+            shouldRevalidate={() => false}
+            hydrateFallbackElement={<div role="status"><Spin /> 正在加载页面…</div>}
             errorElement={<div style={{padding:24}}><Alert type="error" showIcon title="页面加载失败" description="请重新加载页面；仍无法打开时，可以返回项目列表。" action={<Space wrap><Button onClick={()=>window.location.reload()}>重新加载页面</Button><Button href="/projects">返回项目列表</Button></Space>}/></div>}
             element={
               <PrivateRoute>
@@ -86,15 +82,15 @@ const router = createBrowserRouter(createRoutesFromElements(
               </PrivateRoute>
             }
           >
-            <Route index element={<DashboardPage />} />
-            <Route path="detection-query" element={<SmartEyePage />} />
+            <Route index lazy={page(routeLoaders.DashboardPage)} />
+            <Route path="detection-query" lazy={page(routeLoaders.SmartEyePage)} />
             <Route path="projects" element={<ProjectManagementRoute />}>
               <Route index element={<ProjectsPage />} />
-              <Route path="data-sources" element={<AssetsPage />} />
+              <Route path="data-sources" lazy={page(routeLoaders.AssetsPage)} />
               <Route path="workflow-templates" element={<WorkflowTemplateManagementRoute />} />
             </Route>
             <Route path="assets" element={<ImageLibraryRoute />} />
-            <Route path="projects/:projectId/images" element={<AssetsPage />} />
+            <Route path="projects/:projectId/images" lazy={page(routeLoaders.AssetsPage)} />
             <Route path="projects/:projectId/capture" element={<ProjectWorkflowPage stage="capture" />} />
             <Route path="projects/:projectId/automation" element={<ProjectWorkflowPage stage="automation" />} />
             <Route path="projects/:projectId/review" element={<ProjectWorkflowPage stage="review" />} />
@@ -103,26 +99,26 @@ const router = createBrowserRouter(createRoutesFromElements(
             <Route path="projects/:projectId/attributes" element={<ProjectPreparationRoute />} />
             <Route path="projects/:projectId/deliver" element={<ProjectWorkflowPage stage="deliver" />} />
             <Route path="projects/:projectId/test" element={<ProjectWorkflowPage stage="test" />} />
-            <Route path="annotations" element={<AnnotationsPage />} />
-            <Route path="annotate/:assetId" element={<AnnotationWorkspace />} />
-            <Route path="annotate/project/:projectId" element={<VectorAnnotationWorkspace />} />
-            <Route path="models" element={<ModelServicesPage />} />
-            <Route path="model-preview" element={<ModelPreviewPage />} />
+            <Route path="annotations" lazy={page(routeLoaders.AnnotationsPage)} />
+            <Route path="annotate/:assetId" lazy={page(routeLoaders.AnnotationWorkspace)} />
+            <Route path="annotate/project/:projectId" lazy={page(routeLoaders.VectorAnnotationWorkspace)} />
+            <Route path="models" lazy={page(routeLoaders.ModelServicesPage)} />
+            <Route path="model-preview" lazy={page(routeLoaders.ModelPreviewPage)} />
             <Route path="vector-test" element={<Navigate replace to="/model-preview?view=vector-test" />} />
-            <Route path="automation" element={<AutomationPage />} />
-            <Route path="review-queue" element={<ReviewQueuePage />} />
+            <Route path="automation" lazy={page(routeLoaders.AutomationPage)} />
+            <Route path="review-queue" lazy={page(routeLoaders.ReviewQueuePage)} />
             <Route path="image-semantics" element={<Navigate to="/annotations" replace />} />
-            <Route path="image-semantics/history" element={<ImageSemanticsPage />} />
-            <Route path="analytics" element={<AnalyticsPage />} />
+            <Route path="image-semantics/history" lazy={page(routeLoaders.ImageSemanticsPage)} />
+            <Route path="analytics" lazy={page(routeLoaders.AnalyticsPage)} />
             <Route path="validation" element={<LegacyValidationRoute />} />
-            <Route path="storage-maintenance" element={<StorageMaintenancePage />} />
-            <Route path="gpu-resources" element={<GpuResourcesPage />} />
-            <Route path="gpu-servers" element={<Suspense fallback={<Spin />}><GpuServersPage /></Suspense>} />
+            <Route path="storage-maintenance" lazy={page(routeLoaders.StorageMaintenancePage)} />
+            <Route path="gpu-resources" lazy={page(routeLoaders.GpuResourcesPage)} />
+            <Route path="gpu-servers" lazy={page(routeLoaders.GpuServersPage)} />
             <Route path="training" element={<LegacyTrainingRoute />} />
-            <Route path="model-deployments" element={<Suspense fallback={<Spin />}><ModelDeploymentsPage /></Suspense>} />
-            <Route path="model-repository" element={<Suspense fallback={<Spin />}><ModelRepositoryPage /></Suspense>} />
-            <Route path="gpu-terminal" element={<Suspense fallback={<Spin />}><GpuTerminalPage /></Suspense>} />
-            <Route path="smarteye" element={<SmartEyePage />} />
+            <Route path="model-deployments" lazy={page(routeLoaders.ModelDeploymentsPage)} />
+            <Route path="model-repository" lazy={page(routeLoaders.ModelRepositoryPage)} />
+            <Route path="gpu-terminal" lazy={page(routeLoaders.GpuTerminalPage)} />
+            <Route path="smarteye" lazy={page(routeLoaders.SmartEyePage)} />
           </Route>
 
           {/* 404 重定向 */}

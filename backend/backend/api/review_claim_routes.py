@@ -45,7 +45,8 @@ async def reserve(db, user, data: Queue, *, with_history=False):
             review_status='pending', annotation_kind=kind, work_job_id=data.work_job_id, ai_pending=data.ai_pending,
             collection_id=data.collection_id, include_source_collections=True, attributes=attrs,
             scene=data.scene, platform_name=data.platform_name, device_name=data.device_name,
-            annotation_source=data.annotation_source, crop_label=data.crop_label, keypoint_status=data.keypoint_status, seek=seek)
+            annotation_source=data.annotation_source, annotation_filter=data.annotation_filter,
+            crop_label=data.crop_label, keypoint_status=data.keypoint_status, seek=seek)
         # For detection the pending filter already requires a latest detection version.
         if kind != 'detection':
             current = select(1).where(Annotation.asset_id == Asset.id, Annotation.is_latest.is_(True),

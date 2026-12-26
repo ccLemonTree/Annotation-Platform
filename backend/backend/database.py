@@ -12,6 +12,8 @@ from config.settings import settings
 from models import Base
 
 PG_SERVER_SETTINGS = {
+    # Naive timestamps use UTC in the API, including columns populated by now().
+    "timezone": "UTC",
     "idle_in_transaction_session_timeout": "60000",
     "lock_timeout": "15000",
 }

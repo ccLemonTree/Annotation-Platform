@@ -11,6 +11,8 @@ async page=>{
     const req=route.request(),path=new URL(req.url()).pathname,method=req.method(),json=(value,status=200)=>route.fulfill({json:value,status});
     if(method!=='GET')writes.push({path,method,input:req.postDataJSON()});
     if(path==='/api/auth/me')return json({role:'admin',username:'隔离验收'});
+    if(path==='/api/auth/public-config')return json({allow_public_register:false});
+    if(path==='/api/training/trainers'||path.endsWith('/annotation-scopes')||path.endsWith('/preannotation-batches')||path.endsWith('/snapshot-jobs')||path.endsWith('/crop-labels'))return json([]);
     if(path==='/api/projects')return json({items:[project],total:1});
     if(path==='/api/projects/'+projectId)return json(project);
     if(path.endsWith('/stats'))return json({total_assets:6,annotated_count:0,reviewed_count:0});
@@ -28,10 +30,15 @@ async page=>{
     if(path==='/api/training/defaults')return json({model_path:'/data/base-model',output_root:'/data/runs'});
     if(path==='/api/gpu-resources')return json({gpus:[{uuid:'GPU-test-1',index:0,name:'测试GPU',memory_free_mib:24000}]});
     if(path.endsWith('/snapshots'))return json(frozen);
-    if(path.endsWith('/annotation-snapshots')){
+    if(path.endsWith('/annotation-snapshots/preview')){
       if(freezeFails){freezeFails=false;return json({detail:'同一查询对同一图片存在正确/错误冲突'},400);}
-      const data=req.postDataJSON(),snapshot={id:'66666666-6666-4666-8666-'+String(frozen.length).padStart(12,'0'),format:data.dataset_format,created_at:new Date().toISOString(),manifest:{training:{format:data.dataset_format,source:data.sample_source,samples:2}}};
-      frozen.unshift(snapshot);return json(snapshot,201);
+      return json({preview_token:'preview-'+req.postDataJSON().dataset_format,asset_count:2,sample_count:2});
+    }
+    if(path.endsWith('/annotation-snapshots/jobs')){
+      const data=req.postDataJSON();
+      if(data.preview_token!=='preview-'+data.dataset_format)throw Error('冻结请求未沿用预览凭据');
+      const snapshot={id:'66666666-6666-4666-8666-'+String(frozen.length).padStart(12,'0'),format:data.dataset_format,created_at:new Date().toISOString(),manifest:{training:{format:data.dataset_format,source:data.sample_source,samples:2}}};
+      frozen.unshift(snapshot);return json({id:'freeze-'+snapshot.id,status:'queued'},202);
     }
     if(path==='/api/training/runs'){
       if(method==='GET')return json({items:run?[run]:[],total:run?1:0});
@@ -54,34 +61,54 @@ async page=>{
   await page.setViewportSize({width:390,height:844});await reviews.scrollIntoViewIfNeeded();
   if(await page.evaluate(()=>document.documentElement.scrollWidth>innerWidth))throw Error('Review mobile overflow');
   await page.screenshot({path:'output/playwright/matching-review-mobile.png'});checks.push('Saved judgments visible without image annotations; approval/rejection, conflict retry and 390px');
-  const select=async(locator,text)=>{await locator.click();await page.locator('.ant-select-dropdown:visible').getByText(text,{exact:true}).click();};
-  await page.setViewportSize({width:1440,height:1100});await page.goto('http://localhost:3000/training');await page.getByRole('button',{name:'创建训练任务',exact:true}).click();
+  const select=async(locator,text)=>{await locator.click();await page.locator('.ant-select-dropdown:visible .ant-select-item-option-content').getByText(text,{exact:true}).click();};
+  await page.setViewportSize({width:1440,height:1100});await page.goto('http://localhost:3000/training?project_id='+projectId);
+  const freeze=async matches=>{
+    await page.getByRole('button',{name:'导出 / 冻结描述与属性'}).click();
+    const form=page.getByRole('dialog',{name:'描述与属性数据'});
+    await select(form.getByRole('combobox',{name:'训练数据格式'}),matches?'向量 InfoNCE':'大模型 SFT · messages + images');
+    const preview=form.getByRole('button',{name:'预览冻结范围'});
+    if(matches){
+      await select(form.getByRole('combobox',{name:'训练数据来源'}),'检索匹配判定（正确 / 错误）');
+      await preview.click();
+      await form.getByText('同一查询对同一图片存在正确/错误冲突',{exact:true}).waitFor();
+      if(!await form.getByRole('button',{name:'冻结数据'}).isDisabled())throw Error('冲突后冻结按钮未禁用');
+    }else await form.getByRole('textbox',{name:'SFT训练指令'}).fill('描述<image>中的衣服');
+    await preview.click();await form.getByText(/本次冻结范围 2 张图片/).waitFor();
+    await form.getByRole('button',{name:'冻结数据'}).click();await form.waitFor({state:'hidden'});
+  };
+  const chooseSnapshot=async (form,format)=>{
+    await form.getByRole('combobox',{name:'平台数据冻结版本'}).click();
+    await page.locator('.ant-select-dropdown:visible .ant-select-item-option-content').filter({hasText:format+' ·'}).click();
+    await form.getByText('已选择固定版本：2 条训练样本。保存任务不会启动训练。',{exact:true}).waitFor();
+  };
+  await freeze(true);
+  await page.getByRole('button',{name:'创建训练任务',exact:true}).click();
   let dialog=page.getByRole('dialog',{name:'创建训练任务',exact:true});
-  await select(dialog.locator('#kind'),'WeMM 向量微调');await dialog.locator('#name').fill('平台向量训练');
+  await dialog.getByText('WeMM 向量微调',{exact:true}).waitFor();await dialog.locator('#name').fill('平台向量训练');
   await select(dialog.locator('#gpu_uuids'),'0 · 测试GPU · 空闲23GiB');
-  await select(dialog.getByRole('combobox',{name:'训练数据来源',exact:true}),'平台标注数据（冻结版本）');
-  await select(dialog.getByRole('combobox',{name:'平台标注项目',exact:true}),project.project_name);
-  await dialog.getByRole('button',{name:'冻结当前标注',exact:true}).click();await dialog.getByText('同一查询对同一图片存在正确/错误冲突',{exact:true}).waitFor();
-  await dialog.getByRole('button',{name:'冻结当前标注',exact:true}).click();await dialog.getByText('已选择固定版本：2 条训练样本。保存任务不会启动训练。',{exact:true}).waitFor();
+  await dialog.getByText('使用平台冻结数据训练',{exact:true}).waitFor();
+  if(!await dialog.getByRole('combobox',{name:'平台标注项目',exact:true}).isDisabled())throw Error('平台标注项目未锁定');
+  await page.keyboard.press('Escape');
+  await chooseSnapshot(dialog,'infonce');
   await page.setViewportSize({width:390,height:844});
   await page.waitForFunction(()=>document.documentElement.scrollWidth<=innerWidth);
-  await dialog.getByRole('button',{name:'冻结当前标注',exact:true}).scrollIntoViewIfNeeded();await page.screenshot({path:'output/playwright/platform-training-mobile.png'});
+  await dialog.getByRole('button',{name:'保存任务配置',exact:true}).scrollIntoViewIfNeeded();await page.screenshot({path:'output/playwright/platform-training-mobile.png'});
   await dialog.getByRole('button',{name:'保存任务配置',exact:true}).click();await dialog.waitFor({state:'hidden'});
   const created=writes.find(r=>r.path==='/api/training/runs'&&r.method==='POST').input;
-  if(!created.snapshot_id||created.dataset_path||created.selected_labels||created.project_id)throw Error('Invalid snapshot training contract');
-  if(writes.find(r=>r.path.endsWith('/annotation-snapshots')).input.sample_source!=='matches')throw Error('Missing matches source');
+  if(created.snapshot_id!==frozen[0].id||created.dataset_path||created.selected_labels||created.project_id)throw Error('Invalid snapshot training contract');
+  if(writes.find(r=>r.path.endsWith('/annotation-snapshots/jobs')).input.sample_source!=='matches')throw Error('Missing matches source');
   checks.push('WeMM platform option, matches freeze failure/retry, selected immutable version and draft save');
   await page.setViewportSize({width:1440,height:1100});await page.getByRole('button',{name:'编辑配置',exact:true}).click();
   dialog=page.getByRole('dialog',{name:'编辑训练任务配置',exact:true});await dialog.getByText('已选择固定版本：2 条训练样本。保存任务不会启动训练。',{exact:true}).waitFor();
   await dialog.locator('#name').fill('修改平台向量训练');await dialog.getByRole('button',{name:'保存任务配置',exact:true}).click();await dialog.waitFor({state:'hidden'});
   checks.push('Editing restores project and existing frozen version without server dataset path');
-  await page.getByRole('button',{name:'Close',exact:true}).click().catch(()=>{});
-  await page.reload();await page.getByRole('button',{name:'创建训练任务',exact:true}).click();dialog=page.getByRole('dialog',{name:'创建训练任务',exact:true});
-  await select(dialog.locator('#kind'),'Swift 大模型SFT');await select(dialog.getByRole('combobox',{name:'训练数据来源',exact:true}),'平台标注数据（冻结版本）');
-  await select(dialog.getByRole('combobox',{name:'平台标注项目',exact:true}),project.project_name);
-  await dialog.getByRole('textbox',{name:'平台SFT训练指令',exact:true}).fill('描述<image>中的衣服');
-  await dialog.getByRole('button',{name:'冻结当前标注',exact:true}).click();await dialog.getByText('已选择固定版本：2 条训练样本。保存任务不会启动训练。',{exact:true}).waitFor();
-  const sft=writes.filter(r=>r.path.endsWith('/annotation-snapshots')).at(-1).input;
+  await page.reload();await freeze(false);
+  await page.getByRole('button',{name:'创建训练任务',exact:true}).click();dialog=page.getByRole('dialog',{name:'创建训练任务',exact:true});
+  await select(dialog.locator('#kind'),'Swift 大模型SFT');await dialog.getByText('使用平台冻结数据训练',{exact:true}).waitFor();
+  if(!await dialog.getByRole('combobox',{name:'平台标注项目',exact:true}).isDisabled())throw Error('平台标注项目未锁定');
+  await chooseSnapshot(dialog,'swift_sft');
+  const sft=writes.filter(r=>r.path.endsWith('/annotation-snapshots/jobs')).at(-1).input;
   if(sft.dataset_format!=='swift_sft'||sft.sample_source!=='descriptions'||sft.instruction!=='描述<image>中的衣服')throw Error('Wrong SFT source');
   checks.push('Swift SFT uses description source and editable instruction');
   if(writes.some(r=>/\/(start|stop|precheck)$/.test(r.path)))throw Error('Unexpected GPU action');

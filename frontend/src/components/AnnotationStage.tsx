@@ -1,10 +1,23 @@
 import {createContext,useContext,useEffect,useState} from 'react';
 import type {ReactNode} from 'react';
-import {Button} from 'antd';
+import {Button,Grid,Space} from 'antd';
 import {FullscreenExitOutlined,FullscreenOutlined} from '@ant-design/icons';
 import './AnnotationStage.css';
 
 const FullscreenContext=createContext({fullscreen:false,toggle:()=>{}});
+
+export function AnnotationToolbar({className,filtered,filters,children}:{
+  className:string;filtered:boolean;filters:ReactNode;children?:ReactNode;
+}){
+  const narrow=Grid.useBreakpoint().xs;
+  return <Space className={className} wrap size={8} style={{marginBottom:12}}>
+    {narrow?<details className="annotation-filter-fold">
+      <summary>队列筛选{filtered?' · 已筛选':''}</summary>
+      <Space wrap>{filters}</Space>
+    </details>:filters}
+    {children}
+  </Space>;
+}
 
 export function AnnotationFullscreenButton(){
   const {fullscreen,toggle}=useContext(FullscreenContext);

@@ -3,6 +3,7 @@ import { Alert, App, Button, Drawer, Input, Modal, Segmented, Select, Space, Tab
 import { isAxiosError } from 'axios';
 import apiClient from '../api/client';
 import { getAnnotationScopes, type Project, type ScopeStep } from '../api/projects';
+import { workflowTime } from '../utils/workflowTime';
 import { getProjectAssetCollections } from '../api/assets';
 import type { WorkflowInputFilter } from '../api/projectWork';
 import WorkflowInputFields from './workflow/WorkflowInputFields';
@@ -93,7 +94,7 @@ export default function AnnotationQueueManager({project,jobId,onClose,onChange}:
       <Space wrap>
         <Select aria-label="工作流与步骤" placeholder="全部工作流与步骤" allowClear showSearch optionFilterProp="label" disabled={busy}
           style={{width:'min(520px,75vw)'}} value={filters.job_id} onChange={job_id=>change({job_id,outcome:job_id?'output':'all'})}
-          options={steps.map(s=>({value:s.id,label:[s.name,new Date(s.created_at).toLocaleString('zh-CN'),s.intermediate?'中间步骤':'最终步骤',
+          options={steps.map(s=>({value:s.id,label:[s.name,workflowTime(s.created_at),s.intermediate?'中间步骤':'最终步骤',
             '第 '+((s.step??0)+1)+' 步',s.title||s.operation,s.model_name,s.id.slice(0,8)].filter(Boolean).join(' · ')}))}/>
         {filters.job_id&&<Select aria-label="步骤结果" style={{width:202}} disabled={busy} value={filters.outcome}
           options={outcomes.map(value=>({value,label:op==='plate_ocr'&&value==='miss'?'未检测到车牌':names[value]}))}
@@ -128,7 +129,7 @@ export default function AnnotationQueueManager({project,jobId,onClose,onChange}:
           {title:'文件名',dataIndex:'original_name',ellipsis:true},
           {title:'类型',width:95,render:(_,r)=>r.source_type==='model_crop'?'裁剪图':'原图'},
           {title:'排除记录',width:275,render:(_,r)=>r.batch_id?<Space wrap>
-            <Tag>{r.reason}</Tag>{r.created_at&&new Date(r.created_at+'Z').toLocaleString('zh-CN')}
+            <Tag>{r.reason}</Tag>{r.created_at&&workflowTime(r.created_at+'Z')}
             <Button size="small" disabled={busy} onClick={()=>{setSearch('');change({state:'excluded',batch_id:r.batch_id,
               input:undefined,job_id:undefined,outcome:'all',image_kind:'all',q:'',collection_id:undefined});}}>整批查看 · {r.batch_id.slice(0,8)}</Button>
           </Space>:'—'},

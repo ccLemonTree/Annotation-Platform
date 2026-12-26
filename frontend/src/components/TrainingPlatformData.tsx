@@ -17,7 +17,7 @@ export default function TrainingPlatformData({form,project,format,projectLocked=
   const rows=result&&result.projectId===projectId?result.rows:[],loading=!!projectId&&result?.projectId!==projectId;
   const selected=Form.useWatch('snapshot_id',form) as string|undefined;
   useEffect(()=>{if(!projectId)return;const controller=new AbortController();
-    getTrainingSnapshots(projectId,true,controller.signal).then(rows=>{if(!controller.signal.aborted)setResult({projectId,rows});}).catch(()=>{if(!controller.signal.aborted)setResult({projectId,rows:[],error:'读取冻结版本失败，请点击“重新读取冻结版本”重试'});});
+    getTrainingSnapshots(projectId,controller.signal).then(rows=>{if(!controller.signal.aborted)setResult({projectId,rows});}).catch(()=>{if(!controller.signal.aborted)setResult({projectId,rows:[],error:'读取冻结版本失败，请点击“重新读取冻结版本”重试'});});
     return()=>controller.abort();
   },[projectId,reload]);
   const snapshot=rows.find(row=>row.id===selected);

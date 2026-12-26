@@ -28,6 +28,7 @@ function harness() {
     exports, window, document, crypto: webcrypto,
     Date: class extends Date { static now() { return now; } },
     require(name) {
+      if (name === 'react') return { memo: component => component };
       if (name.includes('api/analytics')) return { postActivity: async data => {
         requests.push(structuredClone(data)); if (fail) throw Error('offline');
         return { accepted_seconds: 15, duplicate: false };

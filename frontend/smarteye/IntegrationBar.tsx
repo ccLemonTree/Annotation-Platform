@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from 'react';
+import { useEffect, useState } from 'react';
 import { Alert, Button, Drawer, Empty, InputNumber, Select, Space, Table, Tag } from 'antd';
 import { ReloadOutlined, UnorderedListOutlined } from '@ant-design/icons';
 import ImageIngestSettings from '../src/components/ImageIngestSettings';
@@ -6,12 +6,13 @@ import { getImageCollections } from '../src/api/images';
 import { apiFetch, setDestination } from './network';
 import type { ImageCollection } from '../src/api/images';
 import type { Destination } from './network';
-import { allProjects, taskKinds } from './managementApi';
+import { taskKinds } from './managementApi';
 import type {Project} from '../src/api/projects';
 import CreateProjectDialog from './components/CreateProjectDialog';
-import {openProjectAutomation,withCreatedProjects} from './projectActions';
+import {openProjectAutomation} from './projectActions';
+import ProjectSearchSelect from '../src/components/ProjectSearchSelect';
 
-type Task = { filtered_count?: number; task_id: string; status: string; kind: string; message?: string; project_id?:string };
+type Task = { filtered_count?: number; task_id: string; status: string; kind: string; message?: string; project_id?:string; project_name?:string | null };
 const statuses: Record<string, { label: string; color: string }> = {
   pending: { label: '等待中', color: 'default' }, running: { label: '运行中', color: 'processing' },
   processing: { label: '处理中', color: 'processing' }, completed: { label: '已完成', color: 'success' },
@@ -22,8 +23,7 @@ const kinds: Record<string, string> = { detection: '检测下载', ledger: '台�
 
 export default function IntegrationBar() {
   const [collections,setCollections]=useState<ImageCollection[]>([]);
-  const [projects, setProjects] = useState<Project[]>([]);
-  const createdProjects=useRef<Project[]>([]);
+  const [selectedProject,setSelectedProject] = useState<Project>();
   const [choice, setChoice] = useState<Destination>(() => {
     const projectId = new URLSearchParams(location.search).get('project_id') || '';
     return { purpose: projectId ? 'annotation' : 'download', projectId };
@@ -48,7 +48,6 @@ export default function IntegrationBar() {
   useEffect(() => {
     let active = true;
     getImageCollections().then(items=>{if(active)setCollections(items);}).catch(()=>{if(active)setError('图片集读取失败，请刷新页面');});
-    allProjects().then(items => { if (active) setProjects(withCreatedProjects(items,createdProjects.current)); }).catch(() => { if (active) setError('项目读取失败，请刷新页面'); });
     return () => { active = false; };
   }, []);
   useEffect(() => {
@@ -58,12 +57,9 @@ export default function IntegrationBar() {
     return () => clearInterval(timer);
   }, [showTasks]);
   const change = (value: Destination) => { setChoice(value); setDestination(value); };
-  const selectedProject=projects.find(project=>project.id===choice.projectId);
   const created=(project:Project)=>{
-    createdProjects.current=[project,...createdProjects.current];
-    setProjects(previous=>[project,...previous.filter(item=>item.id!==project.id)]);
+    setSelectedProject(project);
     change({...choice,purpose:'annotation',projectId:project.id});setCreating(false);
-    window.dispatchEvent(new CustomEvent('smarteye:projects-updated',{detail:project}));
   };
   const openAutomation=()=>{
     if(choice.purpose!=='annotation'||selectedProject?.task_type!=='detection')return;
@@ -89,10 +85,9 @@ export default function IntegrationBar() {
       </div>
       {choice.purpose === 'annotation' && <div>
         <label htmlFor="smarteye-project">标注项目</label>
-        <Select id="smarteye-project" aria-label="标注项目" placeholder="选择项目" showSearch
-          optionFilterProp="label" value={choice.projectId || undefined}
-          onChange={projectId => change({ ...choice, projectId })}
-          options={projects.map(p => ({ value: p.id, label: p.project_name }))} />
+        <ProjectSearchSelect id="smarteye-project" aria-label="标注项目" placeholder="选择项目"
+          value={choice.projectId || undefined} onProject={setSelectedProject}
+          onChange={projectId => change({ ...choice, projectId })}/>
       </div>}
       <div>
         <label htmlFor="smarteye-collection">目标图片集</label>
@@ -121,7 +116,7 @@ export default function IntegrationBar() {
         pagination={{ pageSize: 8, showTotal: total => `共 ${total} 个任务` }}
         columns={[
           { title: '任务类型', dataIndex: 'kind', width: 110, render: (kind: string) => taskKinds[kind] || kinds[kind] || kind },
-          { title: '关联项目', dataIndex: 'project_id', render: (id?:string) => id ? projects.find(project=>project.id===id)?.project_name || id : '仅入图片库' },
+          { title: '关联项目', dataIndex: 'project_id', render: (id:string | undefined, row:Task) => id ? row.project_name || id : '仅入图片库' },
           { title: '状态', dataIndex: 'status', width: 100, render: (status: string) => <Tag color={statuses[status]?.color}>{statuses[status]?.label || status}</Tag> },
           { title: '任务信息', render: (_: unknown, task: Task) => <div><span>{task.message || '—'}</span>{!!task.filtered_count&&<div>按分辨率规则跳过 {task.filtered_count} 张</div>}<div className="smarteye-task-id">{task.task_id}</div></div> },
           { title: '操作', width: 90, render: (_: unknown, task: Task) => <Space>

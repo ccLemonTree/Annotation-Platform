@@ -87,6 +87,9 @@
 .workspace-canvas + .ant-checkbox-wrapper { margin-top: 12px; }
 .smarteye-frame { width: 100%; height: clamp(520px, calc(100dvh - 240px), 900px); display: block; border: 1px solid var(--ui-border); border-radius: var(--ui-radius); background: var(--ui-background); }
 @media (max-width: 991px) {
+  .platform-sidebar { display: none; }
+  .platform-main { margin-left: 0 !important; transition: none; }
+  .platform-shell .ant-select { transition-property: border-color, box-shadow; }
   .workspace-grid { grid-template-columns: minmax(0, 1fr); }
   .workspace-inspector { padding: 16px 0 0; border-left: none; border-top: 1px solid var(--ui-border); }
 }
@@ -107,6 +110,8 @@
   .ant-card .ant-card-body { padding: 16px; }
   .page-toolbar-fields { width: 100%; }
   .page-toolbar-fields .ant-select { flex: 1; width: auto; min-width: 0; }
+  .page-toolbar-fields.project-review-filters .ant-select { flex-basis: 150px; }
+  .project-review-filters .ant-input-search { flex: 1 1 230px; }
 }
 @media (prefers-reduced-motion: reduce) {
   .platform-content:not(.platform-content-workspace) > * { animation: none; }

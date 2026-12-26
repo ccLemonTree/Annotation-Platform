@@ -5,6 +5,7 @@ import { isAxiosError } from 'axios';
 import { createAutomationJob } from '../../api/automation';
 import type { AutomationKind } from '../../api/automation';
 import type { Project } from '../../api/projects';
+import ProjectSearchSelect from '../ProjectSearchSelect';
 import {DEFAULT_DETECTION_CONFIDENCE,getPromptDefaults,isModelOffline,type ModelService} from '../../api/modelServices';
 import PreannotationExamplePicker from '../PreannotationExamplePicker';
 import type {PreannotationExample} from '../../api/objectAttributes';
@@ -23,11 +24,12 @@ function parseMapping(text: string): Record<string, string> {
   return mapping;
 }
 
-export default function AutomationJobForm({ projects, models, projectId, fixedProject=false, onClose, onCreated }: {
-  projects: Project[]; models: ModelService[]; projectId?: string; fixedProject?:boolean; onClose: () => void; onCreated: () => void;
+export default function AutomationJobForm({ models, projectId, locked, onClose, onCreated }: {
+  models: ModelService[]; projectId?: string; locked?: Project; onClose: () => void; onCreated: () => void;
 }) {
   const [form] = Form.useForm<Values>();
   const kind = Form.useWatch('kind', form) || 'preannotate';
+  const [selectedProject,setSelectedProject]=useState<Project|undefined>(locked);
   const selectedProjectId = Form.useWatch('project_id', form);
   const autoReview = Form.useWatch('auto_review', form);
   const detectorId = Form.useWatch('detector_id', form);
@@ -45,7 +47,7 @@ export default function AutomationJobForm({ projects, models, projectId, fixedPr
   const reviewerPrompt = (id?:string) => reviewers.find(model=>model.id===id)?.chat_prompts?.review||'';
   const options = (items: ModelService[]) => items.map(model => ({ value: model.id, disabled:isModelOffline(model), label: `${model.name} · ${model.model_name || model.key}${isModelOffline(model)?' · 离线':''}` }));
   const projectLabels = (id?: string) => {
-    const labels = projects.find(project => project.id === id)?.label_schema?.labels;
+    const labels = selectedProject?.id === id ? selectedProject?.label_schema?.labels : undefined;
     return Array.isArray(labels) ? labels.filter((label): label is string => typeof label === 'string') : [];
   };
   const submit = async () => {
@@ -58,7 +60,7 @@ export default function AutomationJobForm({ projects, models, projectId, fixedPr
       const { project_id, kind, detector_id, reviewer_id, confidence, iou, auto_approve_confidence, auto_review, labels, prompt } = values;
       const reviewing = kind === 'review' || auto_review&&!exampleMode;
       const assetIds = [...new Set((values.asset_ids || '').split(/[\s,，]+/).filter(Boolean))];
-      await createAutomationJob({ project_id: fixedProject ? projectId! : project_id, kind, ...(assetIds.length ? { asset_ids: assetIds } : {}),
+      await createAutomationJob({ project_id:locked?.id??project_id, kind, ...(assetIds.length ? { asset_ids: assetIds } : {}),
         follow_uploads:!!values.follow_uploads,
         ...(kind === 'preannotate' ? exampleMode?{preannotation_model_id:preannotationModel,example_asset_id:example?.asset_id,example_annotation_version:example?.annotation_version}:{ detector_id } : {}), ...((kind === 'review' || auto_review&&!exampleMode) ? { reviewer_id } : {}),
         config: { confidence:confidence??DEFAULT_DETECTION_CONFIDENCE, iou:iou??.45, auto_approve_confidence:auto_approve_confidence??.9, crop_expansion: (values.crop_percent??20) / 100,
@@ -78,7 +80,7 @@ export default function AutomationJobForm({ projects, models, projectId, fixedPr
       reviewer_id: reviewers.find(model=>!isModelOffline(model))?.id, confidence: DEFAULT_DETECTION_CONFIDENCE, iou: .45, auto_approve_confidence: .9, crop_percent: 20,
       auto_review: true, label_mapping: '{}', labels: [], prompt: '', review_prompt:reviewerPrompt(reviewers.find(model=>!isModelOffline(model))?.id), preannotation_prompt:'', detection_prompt:'' }}>
       <Form.Item label="项目" name="project_id" rules={[{ required: true, message: '请选择检测项目' }]}>
-        <Select aria-label="任务项目" disabled={fixedProject||busy} showSearch optionFilterProp="label" options={projects.map(p => ({ value: p.id, label: p.project_name }))}
+        <ProjectSearchSelect locked={locked} aria-label="任务项目" placeholder="搜索检测项目" taskType="detection" onProject={setSelectedProject} disabled={busy}
           onChange={() => {form.setFieldValue('labels', []);setExample(undefined);}} />
       </Form.Item>
       <Form.Item label="任务类型" name="kind"><Select aria-label="任务类型" onChange={() => {form.setFieldValue('labels', []);form.setFieldValue('follow_uploads',false);}} options={[{ value: 'preannotate', label: '批量预标注（仅未标注）' }, { value: 'review', label: 'AI审核（已有标注）' }]} /></Form.Item>

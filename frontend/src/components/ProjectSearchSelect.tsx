@@ -1,10 +1,10 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useEffectEvent, useState } from 'react';
 import { Select, Spin } from 'antd';
 import type { SelectProps } from 'antd';
 import { getProject, getProjects, type Project } from '../api/projects';
 
-export default function ProjectSearchSelect({value,locked,taskType,onChange,onProject,...props}:
-  Omit<SelectProps<string>,'onChange'> & {locked?:Project;taskType?:Project['task_type'];
+export default function ProjectSearchSelect({value,locked,taskType,excludeId,onChange,onProject,...props}:
+  Omit<SelectProps<string>,'onChange'> & {locked?:Project;taskType?:Project['task_type'];excludeId?:string;
     onChange?:(id:string)=>void;onProject?:(project?:Project)=>void}){
   const [query,setQuery]=useState('');
   const [page,setPage]=useState(1);
@@ -14,10 +14,15 @@ export default function ProjectSearchSelect({value,locked,taskType,onChange,onPr
   const [more,setMore]=useState(false);
   const [loading,setLoading]=useState(false);
   const [failed,setFailed]=useState(false);
+  const resolveProject=useEffectEvent((project:Project)=>onProject?.(project));
   useEffect(()=>{
     if(locked||!value||selected?.id===value)return;
     let active=true;
-    getProject(value).then(p=>{if(active&&(!taskType||p.task_type===taskType))setSelected(p);})
+    getProject(value).then(p=>{
+      if(!active)return;
+      if(taskType&&p.task_type!==taskType){setFailed(true);return;}
+      setFailed(false);setSelected(p);resolveProject(p);
+    })
       .catch(()=>{if(active)setFailed(true);});
     return ()=>{active=false;};
   },[locked,value,selected?.id,taskType]);
@@ -35,7 +40,7 @@ export default function ProjectSearchSelect({value,locked,taskType,onChange,onPr
     },query&&page===1?300:0);
     return ()=>{clearTimeout(timer);c.abort();};
   },[open,locked,page,query,taskType]);
-  const choices=locked?[locked]:rows;
+  const choices=locked?[locked]:rows.filter(p=>p.id!==excludeId&&(!taskType||taskType===p.task_type));
   const pinned=locked||(selected?.id===value?selected:undefined);
   return <Select<string> {...props} value={value} disabled={!!locked||props.disabled}
     loading={loading} status={failed?'error':undefined}

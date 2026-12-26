@@ -12,7 +12,7 @@ from models.image_collection import ImageCollection, ImageCollectionMember
 from models.model_service import ModelService
 from models.image_semantic import ImageSemanticJob, ImageSemanticItem, ImageSemanticVector
 from schemas.model_service import DEFAULT_DETECTION_CONFIDENCE, ModelServiceConfig, ModelServiceRuntimeConfig
-from services.model_inference import headers, response_json, image_content,reject_offline_model
+from services.model_inference import embedding_norm, headers, response_json, image_content, reject_offline_model
 from services.storage import get_storage
 
 PREPROCESSING = 'rgb-jpeg90-thumbnail1024-image-prompt-v1'
@@ -123,11 +123,17 @@ async def action_job(db, tenant_id, job_id, action, item_ids=None):
     return dict(changed_count=changed)
 
 
-def full_vector(value, dimensions=2048):
-    if not isinstance(value, list) or len(value) != dimensions or any(isinstance(v, bool) or not isinstance(v, (float, int)) or not math.isfinite(v) for v in value):
+def _vector_norm(value, dimensions):
+    if not isinstance(value, list) or len(value) != dimensions:
         raise HTTPException(502, f'Embedding必须返回完整{dimensions}维有限数值向量')
-    norm = math.hypot(*value)
-    if not math.isfinite(norm) or norm == 0: raise HTTPException(502, 'Embedding返回零向量或无效范数')
+    try:
+        return embedding_norm(value, dimensions)
+    except ValueError as exc:
+        raise HTTPException(502, str(exc)) from None
+
+
+def full_vector(value, dimensions=2048):
+    _vector_norm(value, dimensions)
     return value
 
 
@@ -243,39 +249,52 @@ async def process_one(sessions, client):
 async def search(db,tenant_id,request,client):
     snapshot=await model_snapshot(db,tenant_id,request.embedding_model_id,'embedding')
     conditions=await image_scope(db,tenant_id,request.collection_id)
-    rows=(await db.execute(select(ImageSemanticVector,LibraryImage).join(LibraryImage,LibraryImage.id==ImageSemanticVector.image_id)
-        .where(*conditions,ImageSemanticVector.content_hash==LibraryImage.content_hash,ImageSemanticVector.tenant_id==tenant_id,ImageSemanticVector.model_id==request.embedding_model_id,
-               ImageSemanticVector.revision==snapshot['revision'],ImageSemanticVector.dimensions==request.dimensions,
-               ImageSemanticVector.preprocessing==PREPROCESSING).limit(MAX_INDEX_RECORDS+1))).all()
-    if len(rows)>MAX_INDEX_RECORDS:raise HTTPException(409,'当前索引超过5000条，无法执行精确检索，请选择更小的图片集；未截断结果')
+    # Freeze membership before inference without loading thousands of JSON vectors.
+    candidates = (
+        select(ImageSemanticVector.image_id, ImageSemanticVector.content_hash)
+        .join(LibraryImage, LibraryImage.id == ImageSemanticVector.image_id)
+        .where(*conditions, ImageSemanticVector.content_hash == LibraryImage.content_hash,
+               ImageSemanticVector.tenant_id == tenant_id, ImageSemanticVector.model_id == request.embedding_model_id,
+               ImageSemanticVector.revision == snapshot['revision'], ImageSemanticVector.dimensions == request.dimensions,
+               ImageSemanticVector.preprocessing == PREPROCESSING)
+    )
+    indexed = dict((await db.execute(candidates.limit(MAX_INDEX_RECORDS + 1))).all())
+    if len(indexed)>MAX_INDEX_RECORDS:raise HTTPException(409,'当前索引超过5000条，无法执行精确检索，请选择更小的图片集；未截断结果')
     content=None
     if request.image_id:
-        image=await db.scalar(select(LibraryImage).where(*conditions,LibraryImage.id==request.image_id))
+        image = (await db.execute(select(LibraryImage.blob_path, LibraryImage.content_hash)
+                                  .where(*conditions, LibraryImage.id == request.image_id))).one_or_none()
         if image is None:raise HTTPException(404,'查询图片不存在或不属于所选图片集')
         with await get_storage().get_file(image.blob_path) as file:content=file.read()
-    candidates=[dict(image_id=image.id,content_hash=row.content_hash,original_name=image.original_name,caption=row.caption,vector=row.vector) for row,image in rows]
-    return await search_vectors(db,tenant_id,request,client,snapshot,candidates,content)
-
-
-async def search_vectors(db,tenant_id,request,client,snapshot,rows,content):
     configs=await validate_snapshots(db,tenant_id,[snapshot],lock=False)
     # Release the read transaction during remote inference; recheck config before responding.
     await db.rollback()
     query=await embedding(configs[snapshot['id']],content=content,text=request.text,client=client)
     await validate_snapshots(db,tenant_id,[snapshot])
-    conditions=await image_scope(db,tenant_id,request.collection_id)
-    allowed=dict((await db.execute(select(LibraryImage.id,LibraryImage.content_hash).where(*conditions,LibraryImage.id.in_([row['image_id'] for row in rows])))).all())
-    if request.image_id and request.image_id not in set((await db.scalars(select(LibraryImage.id).where(*conditions,LibraryImage.id==request.image_id))).all()):
-        raise HTTPException(409,'查询期间图片已删除或已移出图片集')
-    norm=math.hypot(*query)
-    hits=[]
-    for row in rows:
-        if allowed.get(row['image_id'])!=row['content_hash']:continue
-        vector=full_vector(row['vector'],request.dimensions);vector_norm=math.hypot(*vector)
-        score=math.fsum((a/norm)*(b/vector_norm) for a,b in zip(query,vector))
-        hits.append(dict(image_id=str(row['image_id']),original_name=row['original_name'],caption=row['caption'],score=max(-1,min(1,score))))
-    hits.sort(key=lambda hit:(-hit['score'],hit['image_id']))
-    return dict(items=hits[:request.top_k],indexed_count=len(rows),limit=MAX_INDEX_RECORDS,
+    current_scope = await image_scope(db, tenant_id, request.collection_id)
+    if request.image_id:
+        current_hash = await db.scalar(select(LibraryImage.content_hash).where(*current_scope, LibraryImage.id == request.image_id))
+        if current_hash != image.content_hash:
+            raise HTTPException(409, '查询期间图片已变更、删除或移出图片集，请重新检索')
+    norm = math.hypot(*query)
+    unit_query = [v / norm for v in query]
+    hits = []
+    # Rerun the scoped query after inference. Retain only the best captions from each batch.
+    vectors = candidates.add_columns(LibraryImage.original_name, ImageSemanticVector.caption, ImageSemanticVector.vector)
+    stream = await db.stream(vectors.where(ImageSemanticVector.image_id.in_(list(indexed))).execution_options(yield_per=64))
+    try:
+        async for batch in stream.partitions():
+            for image_id, content_hash, name, caption, vector in batch:
+                if indexed.get(image_id) != content_hash:
+                    continue
+                vector_norm = _vector_norm(vector, request.dimensions)
+                score = math.fsum(a * (b / vector_norm) for a, b in zip(unit_query, vector))
+                hits.append(dict(image_id=str(image_id), original_name=name, caption=caption, score=max(-1, min(1, score))))
+            hits.sort(key=lambda hit: (-hit['score'], hit['image_id']))
+            del hits[request.top_k:]
+    finally:
+        await stream.close()
+    return dict(items=hits, indexed_count=len(indexed), limit=MAX_INDEX_RECORDS,
         space=dict(model_id=snapshot['id'],revision=snapshot['revision'],dimensions=request.dimensions,preprocessing=PREPROCESSING),
         warning='相似度仅用于检索，不代表标注正确性')
 

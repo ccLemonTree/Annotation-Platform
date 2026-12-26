@@ -22,6 +22,7 @@ async page => {
     let data;
     if (path === '/api/auth/me') data = { id: role === 'admin' ? 1 : 2, tenant_id: 1, username: '界面验收', role };
     else if (path === '/api/projects') data = pagination(phase === 'empty' || role !== 'admin' ? [] : [project]);
+    else if (path === `/api/projects/${project.id}/stats`) data = { ...project, pending_count: 1, rejected_count: 0 };
     else if (path === '/api/stats/dashboard') data = { projects_overview: { total: phase === 'empty' ? 0 : 4 }, assets_overview: { total: phase === 'empty' ? 0 : 300, project_references: phase === 'empty' ? 0 : 640 }, annotations_overview: { total: phase === 'empty' ? 0 : 580, approved: phase === 'empty' ? 0 : 440, pending_review: phase === 'empty' ? 0 : 140 } };
     else if (path === '/api/images') data = pagination(phase === 'empty' ? [] : images);
     else if (path === '/api/automation/jobs') data = pagination(phase === 'empty' ? [] : [{ id: 'auto-1', project_id: project.id, kind: 'preannotate', status: 'running', total: 10, processed: 4, created_at: '2026-10-16T10:00:00Z' }]);

@@ -25,6 +25,14 @@ const { chromium } = require(process.env.PLAYWRIGHT_MODULE || 'playwright');
       if (url.pathname === '/api/auth/me') return json({ id: 1, username: 'test', role: 'admin' });
       if (url.pathname === '/api/projects/synthetic')
         return json({ id: 'synthetic', project_name: '隔离项目', task_type: 'detection' });
+      if (url.pathname === '/api/projects') {
+        const items = [
+          { id: 'synthetic', project_name: '隔离项目', task_type: 'detection' },
+          { id: 'other', project_name: '来源分类项目', task_type: 'classification' }
+        ].filter(item => !url.searchParams.has('task_type') || item.task_type === url.searchParams.get('task_type'));
+        return json({ items, total: items.length });
+      }
+      if (url.pathname === '/api/images') return json({ items: [], total: 0 });
       if (url.pathname === '/api/assets') {
         if (url.searchParams.get('page') === '2') return;
         const name = url.searchParams.has('q') ? 'filtered.png' : 'first.png';
@@ -63,7 +71,23 @@ const { chromium } = require(process.env.PLAYWRIGHT_MODULE || 'playwright');
     await page.getByText('filtered.png', { exact: true }).waitFor();
     assert(failed.some(url => url.pathname === '/api/assets' && url.searchParams.get('page') === '2'));
     assert.deepEqual(listRequests().map(url => url.searchParams.get('page')), ['1', '2', '1']);
-    console.log('project images: single first request, lazy options, platform reuse, filter abort and page reset passed');
+    const projectQueries = () => requests.filter(url => url.pathname === '/api/projects');
+    await page.getByText('复用已有数据', { exact: true }).click();
+    const source = page.getByRole('combobox', { name: '复用来源项目' });
+    await source.waitFor();
+    assert.equal(projectQueries().length, 0);
+    await source.click();
+    await page.getByText('没有匹配的项目', { exact: true }).waitFor();
+    assert.equal(projectQueries()[0].searchParams.get('task_type'), 'detection');
+    await page.keyboard.press('Escape');
+    await page.getByText('仅复用图片', { exact: true }).click();
+    await source.fill('分类');
+    await page.getByText('来源分类项目', { exact: true }).first().click();
+    assert.equal(projectQueries().at(-1).searchParams.get('q'), '分类');
+    assert.equal(projectQueries().at(-1).searchParams.has('task_type'), false);
+    await page.getByText('来源项目最新标注', { exact: true }).click();
+    await page.getByText('选择来源项目', { exact: true }).waitFor();
+    console.log('project images: lazy filters and source search, project reuse and page reset passed');
   } finally {
     await browser.close();
   }

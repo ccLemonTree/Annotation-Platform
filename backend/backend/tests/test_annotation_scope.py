@@ -114,6 +114,7 @@ async def test_filter_result_scope_is_shared_by_review_stats_and_freeze(client,a
         return resp.json()
     steps=get(f'projects/{pid}/annotation-scopes')
     assert len(steps)==1 and steps[0]['id']==str(job.id) and steps[0]['title']=='清晰度筛选'
+    assert steps[0]['created_at'].endswith(('Z','+00:00'))
     assert 'options' not in steps[0] and 'model' not in steps[0]
     stats_url=f'projects/{pid}/stats'
     stats=get(stats_url,scope='annotation',**params)

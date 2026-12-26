@@ -153,6 +153,42 @@ def test_frozen_export_survives_edit_and_has_explicit_split(client, auth_headers
 
 
 @pytest.mark.asyncio
+async def test_split_summary_skips_new_files_and_preserves_legacy_rules(client, auth_headers, test_project, test_db, monkeypatch):
+    from models import ExportSnapshot
+    from services.snapshot_manifests import write_manifest
+    import api.export_routes as routes
+
+    populate(client, auth_headers, test_project.id)
+    path=f'/api/export/projects/{test_project.id}/snapshots'
+    frozen=client.post(path, headers=auth_headers, json={'selection':{'mode':'train_only'},'version_label':'今日'})
+    assert frozen.status_code==201
+    old={'labels':['旧'], 'approved_only':True, 'version_label':'原版', 'assets':[
+        {'split':'train'}, {'split':'val','review_status':'pending'}, {'split':'test','review_status':'rejected'},
+        {'split':'other','review_status':None}]}
+    await write_manifest(old,'exports/old.json')
+    for fmt, extra in [('coco',{'manifest':old}),('yolo_pose',{'manifest_path':'exports/old.json','list_metadata':{'version_label':'改名'}})]:
+        test_db.add(ExportSnapshot(project_id=test_project.id,user_id=1,export_format=fmt,
+            blob_path='exports/'+fmt+'.zip',content_hash=fmt[0]*64,**extra))
+    await test_db.commit()
+    read=routes.read_manifest
+    async def legacy_only(key, legacy):
+        assert key in (None,'exports/old.json'), 'new freeze should not read its manifest'
+        return await read(key,legacy)
+    monkeypatch.setattr(routes,'read_manifest',legacy_only)
+    params={'detection_only':True,'split_summary':True}
+    result=client.get(path, headers=auth_headers, params=params)
+    assert result.status_code==200,result.text
+    rows={row['format']:row for row in result.json()}
+    assert {k:v['version_label'] for k,v in rows.items()}=={'yolo':'今日','coco':'原版','yolo_pose':'改名'}
+    assert all('assets' not in row['manifest'] for row in rows.values())
+    assert rows['yolo']['manifest']['split_summary']['counts']=={'train':2,'val':0,'test':0}
+    assert rows['coco']['manifest']==rows['yolo_pose']['manifest']=={
+        'labels':['旧'],'approved_only':True,'split_summary':{'counts':{'train':1,'val':1,'test':1},
+        'invalid':1,'pending':1,'rejected':1,'unknown':1}}
+    assert client.get(path,headers=auth_headers,params={**params,'split_summary':'bad'}).status_code==422
+
+
+@pytest.mark.asyncio
 async def test_detection_training_ignores_unrelated_manifest_files(client, auth_headers, test_project, test_db):
     from models import ExportSnapshot
 

@@ -71,10 +71,20 @@ export const register = async (data: RegisterRequest): Promise<User> => {
 };
 
 // 获取当前用户信息
-export const getCurrentUser = async (): Promise<User> => {
-  const response = await apiClient.get<User>('/api/auth/me');
+export const getCurrentUser = async (signal?: AbortSignal): Promise<User> => {
+  const response = await apiClient.get<User>('/api/auth/me', { signal });
   return response.data;
 };
+
+// Start the account check in parallel with the matched page download.
+export function startSessionCheck({ request }: { request: Request }) {
+  const token = localStorage.getItem('token');
+  if (!token) return null;
+  const pending = getCurrentUser(request.signal);
+  // Navigation can be cancelled before PrivateRoute observes the rejection.
+  void pending.catch(() => {});
+  return { token, pending };
+}
 
 // 登出（前端清除token）
 export const logout = () => {

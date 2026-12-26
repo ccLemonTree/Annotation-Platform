@@ -29,6 +29,7 @@ import DeleteImageCollection from '../components/DeleteImageCollection';
 import {SceneFilter,useSceneGroups,sceneLabel,sceneResultStatus} from '../components/SceneCategories';
 
 type Row = Asset | LibraryImage;
+const emptyListing: { rows: Row[]; total: number } = { rows: [], total: 0 };
 const listReadError = '图片列表读取失败，请重试';
 const sceneStatus=(row:Row)=>sceneResultStatus(row.scene_metadata?.basis==='device_name'&&typeof row.scene_metadata.device_scene_status==='string'?row.scene_metadata.device_scene_status:row.scene_status||'unclassified',row.scene_labels);
 const sceneStatusLabel=(row:Row)=>row.scene_metadata?.name_confirmation_required?'设备名待确认':row.scene_metadata?.basis==='device_name'?({unclassified:'待设备分类',pending:'待设备分类',processing:'设备分类中',completed:'已分类',unmatched:'未匹配场景',failed:'设备分类失败'} as Record<string,string>)[sceneStatus(row)]:({unclassified:'未分类',pending:'待分类',processing:'分类中',completed:'已分类',unmatched:'未匹配场景',failed:'分类失败'} as Record<string,string>)[sceneStatus(row)];
@@ -59,7 +60,7 @@ function AssetsView({projectId}:{projectId?:string}) {
   const [uploadName,setUploadName] = useState(()=>{const now=new Date();return String(now.getMonth()+1).padStart(2,'0')+String(now.getDate()).padStart(2,'0');});
   const [groupOpen,setGroupOpen] = useState(false), [groupName,setGroupName] = useState('');
   const [destination,setDestination]=useState<Project>();
-  const [rows,setRows] = useState<Row[]>([]);
+  const [listing,setListing] = useState<{scope:string;rows:Row[];total:number}>();
   const [filters,setFilters] = useState<ImageFilters & {annotation_filter?:'negative'}>({});
   if(filters.annotation_filter)annotationSearch.set('annotation_filter',filters.annotation_filter);
   for(const field of ['q','scene','platform_name','device_name'] as const){
@@ -67,8 +68,7 @@ function AssetsView({projectId}:{projectId?:string}) {
     if(value!==undefined)annotationSearch.set(field,value);
   }
   if(filters.label)annotationSearch.set('label',filters.label);
-  const [nameQuery,setNameQuery]=useState('');
-  const [page,setPage] = useState(1), [pageSize,setPageSize] = useState(20), [total,setTotal] = useState(0);
+  const [page,setPage] = useState(1), [pageSize,setPageSize] = useState(20);
   const [selected,setSelected] = useState<React.Key[]>([]);
   const [loading,setLoading] = useState(false), [busy,setBusy] = useState(false);
   const [listFailed,setListFailed]=useState(false);
@@ -97,9 +97,10 @@ function AssetsView({projectId}:{projectId?:string}) {
   }
   if(imageKind!=='all')annotationSearch.set('image_kind',imageKind);
   if(filters.collection_id)annotationSearch.set('collection_id',filters.collection_id);
-  const previewScope=JSON.stringify([projectId,workJobId,filters,page,pageSize,imageKind]);
+  const pageScope=JSON.stringify([projectId,workJobId,filters,page,pageSize,imageKind]);
+  const {rows,total}=listing?.scope===pageScope?listing:emptyListing;
   const [preview,setPreview] = useState<{index:number;scope:string}>();
-  if(preview&&preview.scope!==previewScope)setPreview(undefined);
+  if(preview&&(listFailed||preview.scope!==pageScope))setPreview(undefined);
   useEffect(()=>{
     if(loading||listFailed||!rows.some(row=>['pending','processing'].includes(sceneStatus(row))))return;
     const timer=setTimeout(()=>setListRevision(n=>n+1),3000);
@@ -138,15 +139,19 @@ function AssetsView({projectId}:{projectId?:string}) {
       setLoading(true);setListFailed(false);
       try{
         const result=projectQuery ? await getAssets({...projectQuery,page,page_size:pageSize},signal) : await getImages({...filters,page,page_size:pageSize},signal);
-        if(!signal.aborted){setRows(result.items);setTotal(result.total);}
-      }catch{if(!signal.aborted)setListFailed(true);}
+        if(signal.aborted)return;
+        const last=Math.max(1,Math.ceil(result.total/pageSize));
+        if(page>last){setPage(last);return;}
+        setListing({scope:pageScope,rows:result.items,total:result.total});
+      }catch{
+        if(!signal.aborted){setListing(undefined);setListFailed(true);}
+      }
       finally{if(!signal.aborted)setLoading(false);}
     };
     queueMicrotask(load);
     return ()=>controller.abort();
-  },[projectQuery,filters,page,pageSize,reload,listRevision]);
+  },[projectQuery,filters,page,pageSize,pageScope,reload,listRevision]);
   const filter=(next:typeof filters)=>{
-    if(next.annotation_filter!==filters.annotation_filter){setRows([]);setTotal(0);}
     setFilters(next);setPage(1);setSelected([]);
   };
   const batchCompleted=(ids:string[])=>{
@@ -211,8 +216,8 @@ function AssetsView({projectId}:{projectId?:string}) {
     });
   };
   const columns:TableColumnsType<Row>=[
-    {title:'预览',width:90,render:(_,row,index)=><AssetImage {...(projectId?{assetId:row.id}:{imageId:row.id})} preview={false} onClick={()=>setPreview({index,scope:previewScope})}
-      role="button" tabIndex={0} aria-label={`预览 ${row.original_name}`} onKeyDown={event=>{if(event.key==='Enter'||event.key===' '){event.preventDefault();setPreview({index,scope:previewScope});}}}
+    {title:'预览',width:90,render:(_,row,index)=><AssetImage {...(projectId?{assetId:row.id}:{imageId:row.id})} preview={false} onClick={()=>setPreview({index,scope:pageScope})}
+      role="button" tabIndex={0} aria-label={`预览 ${row.original_name}`} onKeyDown={event=>{if(event.key==='Enter'||event.key===' '){event.preventDefault();setPreview({index,scope:pageScope});}}}
       alt={row.original_name} width={60} height={60} style={{objectFit:'cover',borderRadius:4,cursor:'pointer'}}/>},
     {title:'文件名',dataIndex:'original_name',width:230,ellipsis:true},
     ...(!projectId?[{title:'图片集',width:160,render:(_:unknown,row:Row)=><Space wrap>{('collection_names' in row ? row.collection_names||[] : []).map(name=><Tag key={name}>{name}</Tag>)}</Space>}]:[]),
@@ -251,11 +256,11 @@ function AssetsView({projectId}:{projectId?:string}) {
   return <>
     {project&&projectId&&<ProjectWorkflow project={project} active="images"/>}
     <Card role="region" aria-label={projectId?'项目图片':'共享数据源'}>
-    {preview&&preview.scope===previewScope&&rows[preview.index]&&<PagedAssetPreview rows={rows} index={preview.index} page={page} pageSize={pageSize} total={total}
+    {preview&&preview.scope===pageScope&&rows[preview.index]&&<PagedAssetPreview rows={rows} index={preview.index} page={page} pageSize={pageSize} total={total}
       projectQuery={projectQuery} filters={filters} onClose={()=>setPreview(undefined)}/>}
     {!projectId&&addedProject&&<Alert type="success" showIcon title={`已添加到 ${addedProject.project_name}`}
       style={{marginBottom:12}}
-      action={<Space wrap><Link to={`/projects/${addedProject.id}/images`}>查看项目图片</Link><Link to={`/projects/${addedProject.id}/prepare`}>检测切图 / 标注准备 →</Link></Space>}/>}
+      action={<Space wrap><Link to={`/projects/${addedProject.id}/images`}>查看项目图片</Link><Link to={`/projects/${addedProject.id}/prepare`}>批量处理 / 检测切图 →</Link></Space>}/>}
 
     {workJobId&&<Alert type="info" showIcon title="正在查看处理结果" description="标注工作台的上一张和下一张仅在此结果范围内切换。"
       action={<Link to={`/projects/${projectId}/images`}>查看全部项目图片</Link>} style={{marginBottom:12}}/>}
@@ -285,16 +290,16 @@ function AssetsView({projectId}:{projectId?:string}) {
       <SceneFilter label="项目图片场景" value={filters.scene} onChange={scene=>filter({...filters,scene})} groups={sceneGroups} scenes={rows.flatMap(row=>row.scene_labels||[])}/>
       <ImageSourceFilters value={filters} projectId={projectId} disabled={busy} onChange={filter}/>
       <Select aria-label="项目图片集" style={{width:180,maxWidth:'100%'}} placeholder="全部图片集" allowClear showSearch optionFilterProp="label" value={filters.collection_id} onChange={collection_id=>filter({...filters,collection_id})} options={projectCollections.map(group=>({value:group.id,label:group.name}))}/>
-      <Input.Search aria-label="项目图片文件名" placeholder="按图片文件名搜索" allowClear maxLength={255} style={{width:320,maxWidth:'100%'}} value={nameQuery} disabled={busy}
-        onChange={event=>{setNameQuery(event.target.value);if(!event.target.value)filter({...filters,q:undefined});}}
+      <Input.Search aria-label="项目图片文件名" placeholder="按图片文件名搜索" allowClear maxLength={255} style={{width:320,maxWidth:'100%'}} disabled={busy}
+        onChange={event=>{if(!event.target.value&&event.type==='change')filter({...filters,q:undefined});}}
         onSearch={value=>filter({...filters,q:value.trim()||undefined})} enterButton="搜索"/>
-      <DeleteSelectedImages negativeProjectId={negativeProjectId} ids={selected.map(String)} disabled={busy||loading} onDeleted={()=>{setSelected([]);setPage(1);setReload(n=>n+1);}}/><DeleteSelectedImages negativeProjectId={negativeProjectId} disabled={busy||loading||!total} allLabel={workJobId||filters.q||filters.collection_id||filters.label||filters.scene||filters.platform_name||filters.device_name?'删除筛选结果图片':imageKind==='crops'?'删除全部裁剪图':imageKind==='originals'?'删除全部原图':'删除全部项目图片'} rangeLabel={`${project.project_name} · ${workJobId?'处理结果 · ':''}${{all:'全部项目图片',originals:'全部原图关联',crops:'全部裁剪图'}[imageKind]}${filters.annotation_filter?' · 仅负样本':''}${filters.collection_id?` · 图片集“${projectCollections.find(group=>group.id===filters.collection_id)?.name||filters.collection_id}”`:''}${filters.q?` · 文件名包含“${filters.q}”`:''}${filters.label?` · 标签“${filters.label}”`:''}${filters.scene?` · 场景“${filters.scene}”`:''}${filters.platform_name?` · 平台“${filters.platform_name==='@upload'?'本地上传':filters.platform_name}”`:''}${filters.device_name?` · 设备“${filters.device_name}”`:''}`} loadAll={()=>getAllAssetIds(projectQuery)} onDeleted={()=>{setSelected([]);setPage(1);setReload(n=>n+1);}}/></Space>}]}/>}
+      <DeleteSelectedImages negativeProjectId={negativeProjectId} ids={selected.map(String)} disabled={busy||loading||listFailed} onDeleted={()=>{setSelected([]);setPage(1);setReload(n=>n+1);}}/><DeleteSelectedImages negativeProjectId={negativeProjectId} disabled={busy||loading||!total} allLabel={workJobId||filters.q||filters.collection_id||filters.label||filters.scene||filters.platform_name||filters.device_name?'删除筛选结果图片':imageKind==='crops'?'删除全部裁剪图':imageKind==='originals'?'删除全部原图':'删除全部项目图片'} rangeLabel={`${project.project_name} · ${workJobId?'处理结果 · ':''}${{all:'全部项目图片',originals:'全部原图关联',crops:'全部裁剪图'}[imageKind]}${filters.annotation_filter?' · 仅负样本':''}${filters.collection_id?` · 图片集“${projectCollections.find(group=>group.id===filters.collection_id)?.name||filters.collection_id}”`:''}${filters.q?` · 文件名包含“${filters.q}”`:''}${filters.label?` · 标签“${filters.label}”`:''}${filters.scene?` · 场景“${filters.scene}”`:''}${filters.platform_name?` · 平台“${filters.platform_name==='@upload'?'本地上传':filters.platform_name}”`:''}${filters.device_name?` · 设备“${filters.device_name}”`:''}`} loadAll={()=>getAllAssetIds(projectQuery)} onDeleted={()=>{setSelected([]);setPage(1);setReload(n=>n+1);}}/></Space>}]}/>}
     {!projectId&&<>
       <ImageFiltersBar value={filters} collections={collections} groups={sceneGroups} scenes={rows.flatMap(row=>row.scene_labels||[])}
         disabled={busy} onChange={filter}/>
-      <ImageSelection filters={filters} count={selected.length} busy={busy} disabled={loading}
+      <ImageSelection filters={filters} count={selected.length} busy={busy} disabled={loading||listFailed}
         onBusy={setBusy} onSelect={setSelected} onError={setError}/>
-      {selected.length>0&&<div className="page-toolbar" role="group" aria-label="所选图片操作">
+      {!listFailed&&selected.length>0&&<div className="page-toolbar" role="group" aria-label="所选图片操作">
         <div className="page-toolbar-actions">
           <Button aria-label={`添加到标注项目（${selected.length}）`} disabled={busy} onClick={()=>{setError('');setIncludeImported(false);setAssociateOpen(true);}}>添加到标注项目</Button>
           <Button aria-label={`加入图片集（${selected.length}）`} disabled={busy} onClick={()=>{setError('');setGroupName(uploadName);setGroupOpen(true);}}>加入图片集</Button>

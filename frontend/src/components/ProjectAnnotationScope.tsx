@@ -9,7 +9,7 @@ export default function ProjectAnnotationScope({project,onSaved,disabled=false}:
   const crops=project.label_schema?.annotation_scope==='crops';
   if(!onSaved)return <Space wrap style={{marginBottom:16}}>
     <Typography.Text>项目标注范围：{crops?'仅标注裁剪图':'原图与裁剪图'}</Typography.Text>
-    <Link to={`/annotations?project_id=${project.id}&prepare=1`}>去标注准备修改</Link>
+    <Link to={`/annotations?project_id=${project.id}&prepare=1`}>去批量处理修改</Link>
   </Space>;
   const save=async(value:string)=>{setBusy(true);setError('');try{
     onSaved(await updateProject(project.id,{base_label_schema:project.label_schema,label_schema:{...project.label_schema,annotation_scope:value}}));

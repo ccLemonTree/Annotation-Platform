@@ -41,6 +41,7 @@ export interface Analytics {
     human_review_events: number; automatic_review_events: number; rework_events: number; unknown_events: number; import_events: number; batch_events: number;
   };
   efficiency: ChartSeries & {
+    project_names?: Record<string,string>;
     operations: Operations;
     timing_status: 'collected' | 'not_collected'; active_seconds: number | null;
     annotation_seconds: number | null; review_seconds: number | null;

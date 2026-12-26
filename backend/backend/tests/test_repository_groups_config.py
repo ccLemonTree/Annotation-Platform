@@ -23,6 +23,9 @@ def test_grouping_combines_formats_and_paginates_groups(client,auth_headers):
     group=result['items'][0];assert group['name']=='detr1023烟火训练' and group['version_count']==3 and set(group['formats'])=={'pt','onnx','tensorrt'}
     versions=client.get('/api/model-repository',headers=auth_headers,params={'group_name':group['name'],'page_size':2}).json()
     assert versions['total']==3 and len(versions['items'])==2
+    assert group['latest_at'].endswith(('+00:00','Z'))
+    empty=client.get('/api/model-repository/groups?format=onnx&page=2',headers=auth_headers).json()
+    assert (empty['total'],empty['version_total'],empty['items'])==(1,1,[])
     assert client.get('/api/model-repository/groups?page_size=20',headers=auth_headers).json()['total']==22
     assert len(client.get('/api/model-repository/groups?page_size=20&page=2',headers=auth_headers).json()['items'])==2
     filtered=client.get('/api/model-repository/groups?format=tensorrt&gpu_model=T4',headers=auth_headers).json()

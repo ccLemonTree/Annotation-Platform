@@ -1,10 +1,10 @@
-import {useEffect,useRef,useState} from 'react';
+import {memo,useEffect,useRef,useState} from 'react';
 import {Alert,Button,Descriptions,Modal,Select,Space,Typography} from 'antd';
 import {isAxiosError} from 'axios';
 import {analyzeCurrentImage,getAnalysisModels,type AnalysisModel,type AnalysisMode,type ImageAnalysis} from '../api/annotationAnalysis';
 import PromptEditor from './PromptEditor';
 
-export default function CurrentImageAnalysis({assetId,name,attributesAvailable=false,disabled,onApply}:{assetId:string;name:string;attributesAvailable?:boolean;disabled:boolean;onApply:(result:ImageAnalysis)=>void}){
+function CurrentImageAnalysis({assetId,name,attributesAvailable=false,disabled,onApply}:{assetId:string;name:string;attributesAvailable?:boolean;disabled:boolean;onApply:(result:ImageAnalysis)=>void}){
   const [open,setOpen]=useState(false),[models,setModels]=useState<AnalysisModel[]>([]),[modelId,setModelId]=useState<string>();
   const [loading,setLoading]=useState(false),[analyzing,setAnalyzing]=useState(false),[reload,setReload]=useState(0);
   const [result,setResult]=useState<ImageAnalysis>(),[error,setError]=useState('');
@@ -44,7 +44,7 @@ export default function CurrentImageAnalysis({assetId,name,attributesAvailable=f
         <Typography.Text type="secondary">{mode==='attributes'?'按项目属性配置分析当前图片。':'生成当前图片的描述，保留已有检测框、分类和属性。'}结果先预览，填入后请核对并保存。</Typography.Text>
         {attributesAvailable&&<Select aria-label="分析内容" value={mode} disabled={analyzing||loading} style={{width:240,maxWidth:'100%'}} onChange={value=>{setMode(value);setModelId(undefined);setResult(undefined);setError('');}} options={[{value:'attributes',label:'分析项目属性'},{value:'description',label:'描述当前图片'}]}/>}
         <Space wrap><Select aria-label="单图分析模型" showSearch={{optionFilterProp:'label'}} placeholder="选择分析模型" value={modelId} loading={loading} disabled={analyzing||loading} style={{width:340,maxWidth:'100%'}} onChange={id=>{setModelId(id);setResult(undefined);setError('');}} options={models.map(row=>({value:row.id,disabled:!!row.unavailable_reason,label:`${row.name} · r${row.revision}${row.unavailable_reason?' · '+row.unavailable_reason:''}`}))}/>
-          <Button disabled={analyzing||loading} onClick={()=>setReload(value=>value+1)}>刷新模型</Button></Space>
+          <Button disabled={analyzing||loading} onClick={()=>{setLoading(true);setResult(undefined);setReload(value=>value+1);}}>刷新模型</Button></Space>
         {(!model||model.supports_prompt)?<Space wrap>
           {mode==='attributes'?<><PromptEditor key={`attributes:${modelId}`} title="本次属性分析核心提示词" buttonLabel="编辑属性分析提示词" ariaLabel="属性分析核心提示词" value={attributePrompt} defaultValue={model?.prompt} disabled={analyzing||loading||!model}
             onChange={value=>{setAttributePrompt(value);setResult(undefined);}} help="编辑本次属性分析的完整核心指令；留空使用默认核心，不修改全局模型配置。" readOnlyContext="系统追加当前项目的目标类别、属性字段与选项、JSON 返回结构；属性结果仍按当前项目配置校验。"/>
@@ -71,3 +71,5 @@ export default function CurrentImageAnalysis({assetId,name,attributesAvailable=f
     </Modal>
   </>;
 }
+
+export default memo(CurrentImageAnalysis);

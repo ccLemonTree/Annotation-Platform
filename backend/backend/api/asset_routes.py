@@ -1,6 +1,7 @@
 """Asset CRUD and image uploads through the shared storage backend."""
 import asyncio
 import hashlib
+import logging
 from collections import OrderedDict
 from contextlib import nullcontext
 from services.project_read_counts import count_lock
@@ -31,8 +32,8 @@ from database import get_db_session as get_db
 from models import Asset, Project, User, Annotation, LibraryImage
 from models.image_collection import ImageCollection,ImageCollectionMember
 from services.image_library import register_image, attach_images, get_collection, assign_collection,image_scene_condition,id_in_condition
-from schemas.asset import AssetResponse, AssetUploadResponse
-from schemas.common import PaginatedResponse, PaginationParams
+from schemas.asset import AssetPage, AssetResponse, AssetUploadResponse
+from schemas.common import PaginationParams
 from schemas.object_attributes import AttributeFilters
 from services.storage import get_storage, LocalStorage
 
@@ -232,8 +233,9 @@ async def asset_responses(db,assets,tenant_id):
         result.append(AssetResponse.model_validate(asset).model_copy(update=scene))
     return result
 
-@router.get("", response_model=PaginatedResponse[AssetResponse])
+@router.get("", response_model=AssetPage)
 async def list_assets(response:Response,project_id: UUID = Query(...), annotation_status: str | None = Query(None),
+                      include_total: bool = Query(True, description="仅定位图片时可关闭，total 返回 null"),
                       label: str | None = Query(None,min_length=1,max_length=100),
                       crop_label: list[Annotated[str,StringConstraints(min_length=1,max_length=200)]] | None = Query(None),
                       q: str | None = Query(None,max_length=255),
@@ -265,7 +267,9 @@ async def list_assets(response:Response,project_id: UUID = Query(...), annotatio
                               .offset(pagination.skip).limit(pagination.limit))
     assets = result.scalars().all()
     end = pagination.skip + len(assets)
-    if len(assets) < pagination.limit and (assets or not pagination.skip):
+    if not include_total:
+        total = None
+    elif len(assets) < pagination.limit and (assets or not pagination.skip):
         total = end
     else:
         simple = scope == 'all' and len(conditions) == (1 if image_kind == 'all' else 2)
@@ -285,7 +289,7 @@ async def list_assets(response:Response,project_id: UUID = Query(...), annotatio
                     _asset_totals.move_to_end(key)
                     if len(_asset_totals) > ASSET_TOTAL_CACHE_SIZE:
                         _asset_totals.popitem(last=False)
-    return PaginatedResponse(items=await asset_responses(db,assets,tenant_id), total=total, page=pagination.page, page_size=pagination.page_size)
+    return AssetPage(items=await asset_responses(db,assets,tenant_id), total=total, page=pagination.page, page_size=pagination.page_size)
 
 @router.get('/selection')
 async def select_all_assets(response:Response,project_id:UUID,annotation_source:Annotated[str|None,Query(max_length=50)]=None,annotation_filter:AnnotationFilter='all',keypoint_status:KeypointStatus='all',scope:Literal['all','annotation']='all',image_kind:Literal['all','originals','crops']='all',
@@ -448,17 +452,17 @@ async def asset_source_content(asset_id:UUID,request:Request,preview:bool=False,
 
 
 @router.get("/{asset_id}/content")
-async def asset_content(asset_id: UUID, request: Request, preview: bool = False, tenant_id: int = Depends(get_tenant_id),
+async def asset_content(asset_id: UUID, request: Request, preview: bool = False, thumbnail: bool = False, tenant_id: int = Depends(get_tenant_id),
                         db: AsyncSession = Depends(get_db), current_user: User = Depends(get_current_user)):
     asset=await scoped_asset(db, asset_id, tenant_id)
     # Release the connection before filesystem I/O and image decoding.
     db.expunge(asset)
     await db.rollback()
-    return await image_content(asset,preview,if_none_match=request.headers.get("if-none-match"))
+    return await image_content(asset,preview,thumbnail=thumbnail,if_none_match=request.headers.get("if-none-match"))
 
 def image_preview(data, max_edge=1280):
     with Image.open(data) as picture:
-        picture.thumbnail((max_edge, max_edge))
+        picture.thumbnail((max_edge, max_edge), reducing_gap=1.5 if max_edge == 1280 else 2.0)
         output=BytesIO()
         picture.convert('RGB').save(output,'JPEG',quality=82)
         return output.getvalue()
@@ -477,7 +481,9 @@ def local_image_path(storage, blob_path):
     raise HTTPException(404,"图片文件不存在")
 
 
-async def image_content(asset,preview=False,*,max_edge=1280,if_none_match=None):
+async def image_content(asset,preview=False,*,max_edge=1280,thumbnail=False,if_none_match=None):
+    if thumbnail:
+        preview, max_edge = True, 256
     digest=asset.content_hash
     if len(digest)!=64 or any(char not in '0123456789abcdef' for char in digest):
         digest=hashlib.sha256(digest.encode()).hexdigest()
@@ -490,8 +496,12 @@ async def image_content(asset,preview=False,*,max_edge=1280,if_none_match=None):
     media_type=IMAGE_TYPES.get(asset.format, ("", "application/octet-stream"))[1]
     cache_key=f'.previews/{digest[:2]}/{digest}_{max_edge}.jpg'
     if isinstance(storage,LocalStorage):
-        if preview and await storage.file_exists(cache_key):
-            return FileResponse(storage.resolve_path(cache_key),media_type='image/jpeg',headers=headers)
+        if preview:
+            try:
+                if await storage.file_exists(cache_key):
+                    return FileResponse(storage.resolve_path(cache_key),media_type='image/jpeg',headers=headers)
+            except (OSError, ValueError):
+                logging.getLogger(__name__).warning('Preview cache unavailable, generating from original')
         path=await asyncio.to_thread(local_image_path,storage,asset.blob_path)
         if not preview:
             headers["Content-Disposition"]="inline; filename*=UTF-8''"+quote(asset.original_name,safe="")
@@ -510,7 +520,10 @@ async def image_content(asset,preview=False,*,max_edge=1280,if_none_match=None):
         finally:
             if not isinstance(data,Path):data.close()
         if isinstance(storage,LocalStorage):
-            await storage.save_file(BytesIO(content),cache_key)
+            try:
+                await storage.save_file(BytesIO(content),cache_key)
+            except (OSError, ValueError):
+                logging.getLogger(__name__).warning('Preview cache write failed, serving generated image')
         return Response(content,media_type='image/jpeg',headers=headers)
     headers["Content-Disposition"]="inline; filename*=UTF-8''"+quote(asset.original_name,safe="")
     return StreamingResponse(iter(lambda: data.read(65536), b""),media_type=media_type,headers=headers,

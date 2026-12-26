@@ -170,20 +170,42 @@ class Runtime:
     def get(self, task_id):
         with self.engine.connect() as conn:
             row = conn.execute(select(jobs).where(jobs.c.task_id == task_id)).mappings().first()
-        if not row:
-            return None
+        return self._task(row) if row else None
+
+    @staticmethod
+    def _task(row):
         return {**row['payload'], **{k: row[k] for k in ('task_id', 'kind', 'tenant_id', 'user_id',
                                                        'project_id', 'attempt', 'status')}}
 
     def list(self, tenant_id=None, kind=None):
-        query = select(jobs.c.task_id)
+        query = select(jobs)
         if tenant_id is not None:
             query = query.where(jobs.c.tenant_id == tenant_id)
         if kind:
             query = query.where(jobs.c.kind == kind)
         with self.engine.connect() as conn:
-            ids = list(conn.execute(query).scalars())
-        return [self.get(task_id) for task_id in ids]
+            return [self._task(row) for row in conn.execute(query).mappings()]
+
+    def with_project_names(self, rows, tenant_id):
+        from models import Project
+        ids = set()
+        for row in rows:
+            if row.get('project_id'):
+                try:
+                    ids.add(uuid.UUID(str(row['project_id'])))
+                except ValueError:
+                    continue
+        if ids:
+            keys, names = list(ids), {}
+            with self.engine.connect() as conn:
+                for offset in range(0, len(keys), 2000):
+                    projects = conn.execute(select(Project.id, Project.project_name).where(
+                        Project.tenant_id == tenant_id, Project.id.in_(keys[offset:offset+2000])))
+                    names.update((str(key), name) for key, name in projects)
+            for row in rows:
+                if row.get('project_id'):
+                    row['project_name'] = names.get(str(row['project_id']))
+        return rows
 
     def patch(self, task_id, changes, attempt):
         with self.lock, self.engine.begin() as conn:
@@ -409,7 +431,8 @@ def get_runtime():
             raise RuntimeError('SmartEye当前使用本地共享原图；EOS接入后才能切换存储类型')
         url = URL.create('postgresql+psycopg2', username=settings.DB_USER, password=settings.DB_PASSWORD,
                          host=settings.DB_HOST, port=settings.DB_PORT, database=settings.DB_NAME)
-        _runtime = Runtime(create_engine(url, pool_pre_ping=True), settings.STORAGE_LOCAL_PATH)
+        engine = create_engine(url, pool_pre_ping=True, connect_args={'options': '-c timezone=UTC'})
+        _runtime = Runtime(engine, settings.STORAGE_LOCAL_PATH)
     return _runtime
 
 class TrackedState(dict):
@@ -449,13 +472,17 @@ class DurableTasks(dict):
     def get(self, key, default=None):
         value = get_runtime().get(key)
         if value and value['kind'] == self.kind:
-            current = execution.get()
-            if current and current[0] == key:
-                value['attempt'] = current[1]
-            state = TrackedState(key, value)
-            super().__setitem__(key, state)
-            return state
+            return self._track(value)
         return default
+
+    def _track(self, value):
+        key = value['task_id']
+        current = execution.get()
+        if current and current[0] == key:
+            value['attempt'] = current[1]
+        state = TrackedState(key, value)
+        super().__setitem__(key, state)
+        return state
 
     def __getitem__(self, key):
         result = self.get(key)
@@ -467,10 +494,10 @@ class DurableTasks(dict):
         return self.get(key) is not None
 
     def values(self):
-        return [self.get(row['task_id']) for row in get_runtime().list(kind=self.kind)]
+        return [self._track(row) for row in get_runtime().list(kind=self.kind)]
 
     def items(self):
-        return [(row['task_id'], self.get(row['task_id'])) for row in get_runtime().list(kind=self.kind)]
+        return [(row['task_id'], self._track(row)) for row in get_runtime().list(kind=self.kind)]
 
 def tracked_run(fn, task_id, *args, **kwargs):
     job = get_runtime().get(task_id)

@@ -3,10 +3,9 @@ import { Alert, Button, Space, Spin, Tag, Typography } from 'antd';
 import { Link, useNavigate, useSearchParams } from 'react-router-dom';
 import apiClient, { API_BASE_URL } from '../api/client';
 
-import type { Annotation, NextClaim, Reservation } from '../api/annotations';
+import { annotationAccessError, type Annotation, type NextClaim, type Reservation } from '../api/annotations';
 import { datasetScope } from '../api/projects';
-import { preloadAsset, queueSearch } from '../api/assets';
-import { preloadImageBlob } from '../utils/imageBlobCache';
+import { preloadWorkspaceAsset, queueSearch } from '../api/assets';
 
 const url = '/api/annotations/review-claims';
 type Progress = { remaining: number; claimed: number; reviewers: { username: string; count: number }[] };
@@ -16,7 +15,7 @@ const Session = createContext<{
 }>({});
 export const useReviewQueue = () => useContext(Session);
 
-export function ReviewProgress({projectId,revision}: {projectId: string;revision?: string}) {
+export function ReviewProgress({projectId}: {projectId: string}) {
   const [params]=useSearchParams();
   const {work_job_id,image_kind}=datasetScope(params);
   const scoped=!!work_job_id||image_kind!=='all';
@@ -36,7 +35,7 @@ export function ReviewProgress({projectId,revision}: {projectId: string;revision
     };
     timer = window.setTimeout(refresh, 250);
     return () => { active=false; clearTimeout(timer); };
-  }, [projectId,revision,work_job_id,image_kind]);
+  }, [projectId,work_job_id,image_kind]);
   return progress ? <Space wrap size="small" aria-label="项目协同审核进度">
     <Typography.Text strong>{scoped?'范围待审':'项目待审'} {progress.remaining}</Typography.Text>
     <Typography.Text type="secondary">已领取 {progress.claimed}</Typography.Text>
@@ -55,7 +54,7 @@ function release(claim: Reservation) {
 function filters(search: string) {
   const params=new URLSearchParams(search);
   const scope: Record<string,unknown> = {...queueSearch(params),ai_pending:params.get('ai_pending')==='1',crop_label:params.getAll('crop_label')};
-  for (const key of ['image_kind','collection_id','work_job_id','label','keypoint_status','attribute_key',
+  for (const key of ['image_kind','collection_id','work_job_id','label','annotation_filter','keypoint_status','attribute_key',
     'attribute_value','attribute_state']) {
     const value=params.get(key);
     if (value) scope[key]=value;
@@ -63,14 +62,14 @@ function filters(search: string) {
   return scope;
 }
 
-export default function ReviewQueue({assetId,projectId,children}: {assetId:string;projectId:string;children:ReactNode}) {
+export default function ReviewQueue({assetId,projectId,ready,children}: {assetId:string;projectId:string;ready:boolean;children:ReactNode}) {
   const [params]=useSearchParams();
   const search=params.toString();
   const navigate=useNavigate();
   const current=useRef<Reservation | null>(null);
   const handoff=useRef<NextClaim|undefined>(undefined);
   const [claim,setClaim]=useState<Reservation | null>(null);
-  const [message,setMessage]=useState('');
+  const [message,setMessage]=useState<{title:string;type:'success'|'info'|'warning'}>();
   const [paused,setPaused]=useState(false);
   const reclaim=useRef(false);
   const [reload,setReload]=useState(0);
@@ -91,24 +90,28 @@ export default function ReviewQueue({assetId,projectId,children}: {assetId:strin
   }, []);
 
   useEffect(() => {
-    if (current.current?.asset_id===assetId) return;
+    // The previous project's metadata can still be mounted while the destination loads.
+    if (!ready || current.current?.asset_id===assetId) return;
     if (current.current) release(current.current);
     current.current=null;
     let active=true;
-    const timer=window.setTimeout(async () => {
-      setMessage('');
+    const acquire=async () => {
+      setMessage(undefined);
       const exact=reclaim.current;
       try {
         // Consume a hand-off only after the previous editor (and dirty-draft blocker) has unmounted.
-        const data=handoff.current ?? (await apiClient.post<NextClaim>(url+'/acquire',
-          {...filters(search), project_id:projectId, preferred_id:assetId, exact, preview:true}, {skipErrorToast:true})).data;
+        const reserved=handoff.current;
         handoff.current=undefined;
+        const data=reserved ?? (await apiClient.post<NextClaim>(url+'/acquire',
+          {...filters(search), project_id:projectId, preferred_id:assetId, exact, preview:true}, {skipErrorToast:true})).data;
         if (!active) {
           if (data.asset_id) release(data);
           return;
         }
         if (!data.asset_id) {
-          setMessage(exact?'该图片已被领取或已审核，请保留本地修改后返回列表。':'当前筛选暂无可领取的图片，其他成员可能正在审核。');
+          if (reserved) setMessage({type:'success',title:'审核结果已提交，当前筛选暂无可领取的图片。'});
+          else if (exact) setMessage({type:'warning',title:'该图片已被领取或已审核，请保留本地修改后返回列表。'});
+          else setMessage({type:'info',title:'当前筛选暂无可领取的图片，可返回列表调整筛选或稍后重新领取。'});
           return;
         }
         current.current=data;
@@ -116,12 +119,14 @@ export default function ReviewQueue({assetId,projectId,children}: {assetId:strin
         reclaim.current=false;
         setPaused(false);
         if (data.asset_id!==assetId) void navigate('/annotate/'+data.asset_id+'?'+search,{replace:true});
-      } catch {
-        if (active) setMessage('领取失败，请重试或返回待审核列表。');
+      } catch (cause) {
+        if (active) setMessage({type:'warning',title:annotationAccessError(cause) ?? '领取失败，请重试或返回待审核列表。'});
       }
-    },0);
+    };
+    if (handoff.current) { void acquire(); return; }
+    const timer=window.setTimeout(acquire,0);
     return () => { active=false; clearTimeout(timer); };
-  },[assetId,projectId,search,navigate,reload]);
+  },[assetId,projectId,ready,search,navigate,reload]);
 
   useEffect(() => {
     if (!claim || paused || claim.asset_id!==assetId) return;
@@ -157,8 +162,7 @@ export default function ReviewQueue({assetId,projectId,children}: {assetId:strin
   useEffect(()=>{
     const id=claim?.preview_id;
     if(!id||paused)return;
-    preloadImageBlob(`/api/assets/${id}/content?preview=true`);
-    preloadAsset(id);
+    preloadWorkspaceAsset(id);
   },[claim,paused]);
 
   const next=(reserved?:NextClaim) => {
@@ -174,11 +178,11 @@ export default function ReviewQueue({assetId,projectId,children}: {assetId:strin
   return <>
     <Space wrap style={{marginBottom:8}}>
       <Tag color="blue">协同审核</Tag>
-      <ReviewProgress projectId={projectId} revision={paused ? 'paused' : message ? 'stopped' : 'active'}/>
+      <ReviewProgress projectId={projectId} key={paused ? 'paused' : message ? 'stopped' : 'active'}/>
       <Typography.Text type="secondary">空闲 5 分钟自动释放</Typography.Text>
       <Link to={'/annotations?'+back}>返回待审核列表</Link>
     </Space>
-    {(paused || message) && <Alert type="warning" showIcon title={message || '审核占用已失效，重新领取后可继续。'}
+    {(paused || message) && <Alert type={message?.type||'warning'} showIcon title={message?.title || '审核占用已失效，重新领取后可继续。'}
       action={<Button size="small" onClick={()=>{reclaim.current=paused;setReload(n=>n+1);}}>重新领取</Button>} />}
     {claim?.asset_id===assetId
       ? <Session.Provider value={{token:claim.token,paused,next,history:claim.history,verifiedJobId:claim.verified_job_id,

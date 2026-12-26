@@ -56,6 +56,13 @@ class AssetResponse(BaseModel):
         return value.replace(tzinfo=timezone.utc) if value.tzinfo is None else value
 
 
+class AssetPage(BaseModel):
+    items: list[AssetResponse]
+    page: int
+    page_size: int
+    total: int | None
+
+
 class AssetUploadResponse(BaseModel):
     """资产上传响应"""
     asset_id: UUID

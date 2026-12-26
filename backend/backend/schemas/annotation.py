@@ -6,7 +6,7 @@ from typing import Optional, Dict, Any, Literal
 from datetime import datetime, timezone
 from uuid import UUID
 from schemas.object_attributes import AttributeFilters
-from schemas.project_work import KeypointStatus
+from schemas.project_work import AnnotationFilter, KeypointStatus
 
 
 class AnnotationBase(BaseModel):
@@ -52,6 +52,7 @@ class Queue(AttributeFilters):
     label: str | None = Field(None, max_length=100)
     q: str | None = Field(None, max_length=255)
     annotation_source: str | None = Field(None, max_length=50)
+    annotation_filter: AnnotationFilter = 'all'
     image_kind: Literal['all', 'originals', 'crops'] = 'all'
     crop_label: list[str] = Field(default_factory=list, max_length=100)
     keypoint_status: KeypointStatus = 'all'

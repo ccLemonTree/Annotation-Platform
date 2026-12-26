@@ -53,7 +53,7 @@ async def test_running_embedding_progress_does_not_load_full_vectors():
     assert result['coverage']['succeeded']==20 and result['queries']==[]
 
 
-@pytest.mark.parametrize('value',[[0,0],[float('nan'),1],[True,1],[],[float('inf')]])
+@pytest.mark.parametrize('value',[[0,0],[float('nan'),1],[True,1],[],[float('inf')],[10**350],[1e308]*4])
 def test_invalid_vectors_are_rejected(value):
     from services.multimodal_validation import vector
     with pytest.raises(ValueError):vector(value)

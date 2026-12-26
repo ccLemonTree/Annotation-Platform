@@ -25,7 +25,7 @@ from models import ExportSnapshot, ExportSnapshotJob, AnnotationEvent, TrainingR
 from api.asset_routes import scoped_project, scoped_asset
 from services.storage import LocalStorage, get_storage
 from services.auth import create_access_token, decode_access_token
-from services.snapshot_manifests import manifest_summary, read_manifest, write_manifest
+from services.snapshot_manifests import manifest_summary, read_manifest, selection_manifest, write_manifest
 from services.annotation_export import DEFAULT_CLASSIFICATION_VAL_RATIO
 from services.detection_export import detection_summary, training_package, export_rows, category_labels, coco_document, preview_splits, preview_simple_split
 from services.validation_upload import stage_archive, load_upload
@@ -648,9 +648,12 @@ async def save_snapshot(db,user,project,format,stream,manifest,version_label='',
         if project.task_type != task_type:
             raise HTTPException(409, '项目任务类型已变化，请刷新后重新导出')
         summary = manifest_summary(manifest)
+        metadata = summary.copy()
+        if format in ('yolo', 'yolo_pose', 'coco', 'classification'):
+            metadata['selection'] = await run_in_threadpool(selection_manifest, manifest)
         snapshot = ExportSnapshot(id=snapshot_id, project_id=project.id, user_id=user.id,
             export_format=format, blob_path=key, content_hash=digest, manifest_path=manifest_path,
-            list_metadata=summary)
+            list_metadata=metadata)
         db.add(snapshot)
         db.add(AnnotationEvent(project_id=project.id, user_id=user.id, action='freeze_export',
             detail=dict(summary, snapshot_id=str(snapshot_id), manifest_path=manifest_path, format=format)))
@@ -676,7 +679,7 @@ async def save_snapshot(db,user,project,format,stream,manifest,version_label='',
 @router.get('/projects/{project_id}/snapshots')
 async def list_snapshots(project_id: UUID, db: AsyncSession = Depends(get_db), user: User = Depends(get_current_user),
                          summary_only: bool = False, training_only: bool = False, detection_only: bool = False,
-                         classification_only: bool = False):
+                         classification_only: bool = False, split_summary: bool = False):
     await scoped_project(db, project_id, user.tenant_id)
     scope = [ExportSnapshot.project_id == project_id]
     if detection_only:
@@ -708,13 +711,21 @@ async def list_snapshots(project_id: UUID, db: AsyncSession = Depends(get_db), u
                     sample_count=(meta.get('training') or {}).get('samples'))
             listed.append(item)
         return listed
-    rows = (await db.execute(select(ExportSnapshot).where(*scope)
-        .order_by(ExportSnapshot.created_at.desc()))).scalars().all()
+    rows = await db.stream_scalars(select(ExportSnapshot).where(*scope)
+        .order_by(ExportSnapshot.created_at.desc(), ExportSnapshot.id.desc()).execution_options(yield_per=8))
     listed = []
-    for row in rows:
-        manifest = await read_manifest(row.manifest_path, row.manifest)
+    async for row in rows:
+        metadata = row.list_metadata or {}
+        version_label = metadata.get('version_label')
+        if split_summary and 'selection' in metadata:
+            manifest = metadata['selection']
+        else:
+            manifest = await read_manifest(row.manifest_path, row.manifest)
+            version_label = metadata.get('version_label', manifest.get('version_label'))
+            if split_summary:
+                manifest = await run_in_threadpool(selection_manifest, manifest)
         listed.append(dict(id=str(row.id), format=row.export_format, content_hash=row.content_hash,
-            version_label=(row.list_metadata or {}).get('version_label',manifest.get('version_label')), manifest=manifest,
+            version_label=version_label, manifest=manifest,
             created_at=row.created_at.replace(tzinfo=timezone.utc)))
     return listed
 

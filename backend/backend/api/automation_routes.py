@@ -2,10 +2,12 @@ from uuid import UUID
 from datetime import datetime,timezone
 from fastapi import APIRouter, Depends, HTTPException
 from sqlalchemy import select, func
+from sqlalchemy.orm import defer
 from sqlalchemy.ext.asyncio import AsyncSession
 from database import get_db_session as get_db
 from api.deps import get_current_user, get_current_superuser
 from api.asset_routes import scoped_project
+from api.pagination import page_result
 from models import Asset, Annotation, Project, User
 from models.automation import AutomationJob, AutomationItem
 from schemas.automation import AutomationCreate, FollowUploads, ResolveReview
@@ -30,12 +32,6 @@ async def job_scope(db,id,tenant_id,lock=False):
 def row_dict(row):
     result={column.name:getattr(row,column.name) for column in row.__table__.columns if column.name not in ('models',)}
     return {key:value.replace(tzinfo=timezone.utc) if isinstance(value,datetime) and value.tzinfo is None else value for key,value in result.items()}
-
-
-async def page_result(db,query,model,pagination):
-    total=await db.scalar(select(func.count()).select_from(query.order_by(None).subquery()))
-    rows=(await db.scalars(query.order_by(model.created_at.desc(),model.id).offset(pagination.skip).limit(pagination.limit))).all()
-    return dict(items=[row_dict(row) for row in rows],total=total,page=pagination.page,page_size=pagination.page_size)
 
 
 @router.post('/jobs',status_code=201)
@@ -82,10 +78,13 @@ async def create_job(request:AutomationCreate,db:AsyncSession=Depends(get_db),us
 
 @router.get('/jobs')
 async def list_jobs(project_id:UUID|None=None,pagination:PaginationParams=Depends(),db:AsyncSession=Depends(get_db),user:User=Depends(get_current_user)):
-    query=select(AutomationJob).where(AutomationJob.tenant_id==user.tenant_id)
+    query=select(AutomationJob,Project.project_name).outerjoin(Project,
+        (Project.id==AutomationJob.project_id)&(Project.tenant_id==user.tenant_id)
+    ).options(defer(AutomationJob.models)).where(AutomationJob.tenant_id==user.tenant_id)
     if project_id:
         await scoped_project(db,project_id,user.tenant_id);query=query.where(AutomationJob.project_id==project_id)
-    return await page_result(db,query,AutomationJob,pagination)
+    return await page_result(db,query,AutomationJob,pagination,
+        lambda row,name:dict(row_dict(row),project_name=name))
 
 
 @router.get('/jobs/{job_id}')
@@ -98,7 +97,7 @@ async def list_items(job_id:UUID,status:str|None=None,pagination:PaginationParam
     await job_scope(db,job_id,user.tenant_id)
     query=select(AutomationItem).where(AutomationItem.job_id==job_id)
     if status:query=query.where(AutomationItem.status==status)
-    return await page_result(db,query,AutomationItem,pagination)
+    return await page_result(db,query,AutomationItem,pagination,row_dict)
 
 
 @router.post('/jobs/{job_id}/cancel')

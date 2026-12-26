@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react';
+import { memo, useEffect, useState } from 'react';
 import type { RefObject } from 'react';
 import { Typography } from 'antd';
 import { postActivity } from '../api/analytics';
@@ -89,7 +89,7 @@ function startActivityTracking(context: TrackingContext, status: (value: string)
   };
 }
 
-export default function WorkActivityTracker({ projectId, assetId, enabled, initialActivity, finishRef }: {
+function WorkActivityTracker({ projectId, assetId, enabled, initialActivity, finishRef }: {
   projectId: string; assetId: string; enabled: boolean; initialActivity: WorkActivity;
   finishRef: RefObject<FinishWork | null>;
 }) {
@@ -105,3 +105,5 @@ export default function WorkActivityTracker({ projectId, assetId, enabled, initi
     {enabled ? status : '计时暂停（只读、提交中或图片未就绪）'} · 按提交内容自动区分工作类型，空闲 60 秒暂停
   </Typography.Text>;
 }
+
+export default memo(WorkActivityTracker);

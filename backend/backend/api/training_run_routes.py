@@ -13,7 +13,7 @@ from schemas.common import PaginationParams
 from services import training_runs,gpu_servers
 from services.auth import create_access_token,decode_access_token
 from services.training_config import catalog,validate_defaults
-from api.automation_routes import page_result
+from api.pagination import page_result
 from services import training_analysis
 from models.training_run import TrainingAnalysis
 from schemas.model_output import ModelOutputCreate
@@ -130,7 +130,7 @@ async def list_runs(project_id:UUID|None=None,pagination:PaginationParams=Depend
     query=select(TrainingRun).where(TrainingRun.tenant_id==user.tenant_id)
     if project_id:
         query=query.where(TrainingRun.source['project_id'].as_string()==str(project_id))
-    return await page_result(db,query,TrainingRun,pagination)
+    return await page_result(db,query,TrainingRun,pagination,training_runs.summary)
 
 
 @router.get('/runs/{id}')
@@ -153,7 +153,7 @@ async def comparison_candidates(id:UUID,pagination:PaginationParams=Depends(),db
     run=await training_runs.scoped(db,id,user.tenant_id)
     query=select(TrainingRun).where(TrainingRun.tenant_id==user.tenant_id,TrainingRun.id!=id,
         TrainingRun.created_at<run.created_at,TrainingRun.status=='completed').order_by(TrainingRun.created_at.desc())
-    return await page_result(db,query,TrainingRun,pagination)
+    return await page_result(db,query,TrainingRun,pagination,training_runs.summary)
 
 
 @router.post('/runs/{id}/analysis/evidence')

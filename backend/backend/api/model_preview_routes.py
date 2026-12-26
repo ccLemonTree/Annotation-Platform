@@ -15,7 +15,7 @@ from pydantic import ValidationError
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 from api.deps import get_current_user
-from api.validation_routes import page_result
+from api.pagination import page_result
 from database import get_db_session
 from models import User
 from models.validation import ValidationRun,ValidationItem,ValidationSet

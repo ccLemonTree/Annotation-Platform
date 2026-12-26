@@ -13,6 +13,25 @@ def manifest_summary(manifest):
                 asset_count=len(manifest.get('assets', [])))
 
 
+def selection_manifest(manifest):
+    """Counts for training and validation selectors. Jobs still validate the full manifest."""
+    approved_only = manifest.get('approved_only')
+    counts = dict(train=0, val=0, test=0)
+    summary = dict(counts=counts, invalid=0, pending=0, rejected=0, unknown=0)
+    for asset in manifest.get('assets', []):
+        split = asset.get('split')
+        if split in counts:
+            counts[split] += 1
+        else:
+            summary['invalid'] += 1
+        status = asset.get('review_status', 'approved' if approved_only is True else None)
+        if status in ('pending', 'rejected'):
+            summary[status] += 1
+        elif status != 'approved':
+            summary['unknown'] += 1
+    return dict(labels=manifest.get('labels', []), approved_only=approved_only, split_summary=summary)
+
+
 async def write_manifest(manifest, path):
     raw = await run_in_threadpool(json.dumps, manifest, ensure_ascii=False, separators=(',', ':'))
     with BytesIO(raw.encode('utf-8')) as stream:

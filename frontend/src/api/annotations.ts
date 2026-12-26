@@ -112,15 +112,27 @@ export async function readAnnotationHistory(assetId: string, signal?: AbortSigna
   }
 }
 
-export function historyError(error: unknown) {
+export function annotationAccessError(error: unknown) {
+  if (!isAxiosError(error)) return;
+  if (error.response?.status === 404)
+    return '无法访问图片或标注。请确认图片仍在项目中，并联系管理员检查项目分配。';
+  if (error.response?.status === 403) {
+    const detail = error.response.data?.detail;
+    return typeof detail === 'string' && detail ? detail : '当前账号无权执行此操作，请联系管理员确认权限。';
+  }
+}
+
+export function historyError(error: unknown, subject = '标注') {
+  const access = annotationAccessError(error);
+  if (access) return access;
   if (isAxiosError(error)) {
     const status = error.response?.status;
     if (error.code === 'ECONNABORTED' || error.code === 'ETIMEDOUT' || status === 408 || status === 504)
-      return '标注读取超时，请重试。';
-    if (status === 403 || status === 404) return '无法访问此图片的标注，请检查项目权限和图片是否仍然存在。';
-    if (status) return `标注读取失败（HTTP ${status}），请重试。`;
+      return `${subject}读取超时，请重试。`;
+    if (status === 422) return '图片链接无效，请返回标注项目重新选择图片。';
+    if (status) return `${subject}读取失败（HTTP ${status}），请重试。`;
   }
-  return '标注读取失败，请检查网络后重试。';
+  return `${subject}读取失败，请检查网络后重试。`;
 }
 
 // 创建标注

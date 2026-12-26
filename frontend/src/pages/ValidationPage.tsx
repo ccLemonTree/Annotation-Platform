@@ -1,8 +1,8 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { Link, useSearchParams } from 'react-router-dom';
 import { Alert, Button, Card, Modal, Space, Table, Tag, Typography, Tabs } from 'antd';
-import { getCurrentUser } from '../api/auth';
-import { getProjects } from '../api/projects';
+import { useCurrentUser } from '../components/currentUser';
+import { getProject } from '../api/projects';
 import type { PaginatedResponse, Project } from '../api/projects';
 import { activeValidationRun, changeValidationRun, deleteValidationRun, deleteValidationSet, refreshValidationSet, getValidationRuns, getValidationSets, validationError, validationStatusLabels } from '../api/validation';
 import type { ValidationRun, ValidationSet } from '../api/validation';
@@ -10,6 +10,7 @@ import useAutomationFeed from '../components/automation/useAutomationFeed';
 import { CreateValidationRun, CreateValidationSet } from '../components/validation/ValidationForms';
 import ValidationResults from '../components/validation/ValidationResults';
 import MultimodalWorkspace from '../components/validation/MultimodalWorkspace';
+import { workflowTime } from '../utils/workflowTime';
 
 export default function ValidationPage({embeddedProject}:{embeddedProject?:Project}){
   const [params,setParams]=useSearchParams();
@@ -34,8 +35,10 @@ function DetectionValidationPage({embeddedProject}:{embeddedProject?:Project}) {
   const contextId=projectId||params.get('project_id')||undefined;
   const trainingRunId = params.get('training_run_id') || undefined;
   const autoOpenedRun = useRef<string | undefined>(undefined);
-  const [projects, setProjects] = useState<Project[]>([]);
-  const [admin, setAdmin] = useState(false), [ready, setReady] = useState(false), [setupError, setSetupError] = useState(''), [setupRevision, setSetupRevision] = useState(0);
+  const admin = useCurrentUser()?.role==='admin';
+  const [linked,setLinked]=useState<Project>();
+  const context=embeddedProject || (linked?.id===contextId ? linked : undefined);
+  const [setupError, setSetupError] = useState(''), [setupRevision, setSetupRevision] = useState(0);
   const [setPage, setSetPage] = useState(1), [setPageSize, setSetPageSize] = useState(20), [setRevision, setSetRevision] = useState(0);
   const [runPage, setRunPage] = useState(1), [runPageSize, setRunPageSize] = useState(20), [runRevision, setRunRevision] = useState(0);
   const [filterSet, setFilterSet] = useState<ValidationSet>(), [creatingSet, setCreatingSet] = useState(false), [creatingRun, setCreatingRun] = useState<ValidationSet>();
@@ -46,38 +49,26 @@ function DetectionValidationPage({embeddedProject}:{embeddedProject?:Project}) {
   const writing = useRef(false), mounted = useRef(false);
   useEffect(() => { mounted.current = true; return () => { mounted.current = false; }; }, []);
   useEffect(() => {
+    setSetupError('');
+    if (!admin || embeddedProject || !contextId) return;
     let current = true;
-    setReady(false); setAdmin(false); setSetupError('');
-    (async () => {
-      const user = await getCurrentUser();
-      const all: Project[] = embeddedProject?[embeddedProject]:[];
-      if (user.role === 'admin'&&!embeddedProject) {
-        for (let page = 1; ; page++) {
-          const result = await getProjects({ page, page_size: 100, task_type: 'detection' });
-          if (!current) return;
-          all.push(...result.items);
-          if (all.length >= result.total) break;
-          if (!result.items.length) throw Error('项目分页不完整');
-        }
-      }
-      if (!current) return;
-      setProjects(all.filter(p => p.task_type === 'detection'));
-      setAdmin(user.role === 'admin'); setReady(true);
-    })().catch(e => { if (current) setSetupError(validationError(e, '权限、项目或模型读取失败')); });
+    getProject(contextId).then(project=>{
+      if(current && project.task_type==='detection') setLinked(project);
+    }).catch(e=>{if(current)setSetupError(validationError(e,'无法读取指定验证项目'));});
     return () => { current = false; };
-  }, [setupRevision,embeddedProject]);
+  }, [setupRevision,admin,embeddedProject,contextId]);
   const loadSets = useCallback((signal: AbortSignal) => getValidationSets({ project_id:projectId,page: setPage, page_size: setPageSize }, signal), [setPage, setPageSize,projectId]);
   const sets = useAutomationFeed(`${setPage}:${setPageSize}`, loadSets, noPolling, setRevision);
   const loadRuns = useCallback((signal: AbortSignal) => getValidationRuns({ project_id:projectId,set_id: filterSet?.id, page: runPage, page_size: runPageSize }, signal), [filterSet?.id, runPage, runPageSize,projectId]);
   const runs = useAutomationFeed(`${filterSet?.id || ''}:${runPage}:${runPageSize}`, loadRuns, pollRuns, runRevision);
   useEffect(() => {
-    if (!trainingRunId || !admin || sets.loading || autoOpenedRun.current === trainingRunId) return;
-    const candidate = sets.data?.items.find(d => d.total > 0);
-    if (candidate) {
+    if (!trainingRunId || !admin || sets.loading || sets.error || autoOpenedRun.current === trainingRunId) return;
+    const candidate = sets.data?.total===1 ? sets.data.items[0] : undefined;
+    if (candidate && candidate.total > 0 && (!contextId || contextId===candidate.project_id)) {
       autoOpenedRun.current = trainingRunId;
       setCreatingRun(candidate);
     }
-  }, [trainingRunId, admin, sets.loading, sets.data]);
+  }, [trainingRunId, admin, sets.loading, sets.error, sets.data, contextId]);
   const change = async (run: ValidationRun, action: 'cancel' | 'retry' | 'delete') => {
     if (!admin || writing.current) return;
     writing.current = true; setBusyId(run.id); setActionError('');
@@ -111,23 +102,27 @@ function DetectionValidationPage({embeddedProject}:{embeddedProject?:Project}) {
     finally{writing.current=false;if(mounted.current)setBusyId('');}
   };
   return <Space orientation="vertical" size="middle" style={{ width: '100%', minWidth: 0 }}>
-    {!embeddedProject&&projects.some(p=>p.id===contextId)&&<Alert type="info" showIcon title={`验证项目：${projects.find(p=>p.id===contextId)?.project_name}`} description="创建验证集时自动预选本项目；已有验证集与任务仍完整展示。" action={<Link to={`/projects/${contextId}/deliver`}>返回项目</Link>}/>}
-    {trainingRunId && admin && <Alert type="info" showIcon title="已携带训练任务权重" description={sets.data?.items.some(d => d.total > 0) ? '点击下方验证集的「评估模型」将自动切换为训练权重并预填该训练任务。' : '请先创建一个包含真值图片的验证集，随后点击「评估模型」即可直接评估该训练权重。'} action={!sets.data?.items.some(d => d.total > 0) && !!projects.length ? <Button size="small" type="primary" onClick={() => setCreatingSet(true)}>创建验证集</Button> : undefined} />}
-    {ready && !admin && <Alert type="info" showIcon title="当前为只读模式" />}
+    {!embeddedProject&&context&&<Alert type="info" showIcon title={`验证项目：${context.project_name}`} description="创建验证集时自动预选本项目；已有验证集与任务仍完整展示。" action={<Link to={`/projects/${contextId}/deliver`}>返回项目</Link>}/>}
+    {trainingRunId && admin && <Alert type="info" showIcon title="已携带训练任务权重"
+      description="请选择与训练数据独立的验证集，点击「评估模型」后将预填该训练任务。"/>}
+    {!admin && <Alert type="info" showIcon title="当前为只读模式" />}
     {setupError && <Alert type="error" showIcon title={setupError} action={<Button size="small" onClick={() => setSetupRevision(n => n + 1)}>重试初始化</Button>} />}
     <Card title="验证集列表" styles={{ body: { minWidth: 0 } }}>
       <Space wrap style={{ marginBottom: 16 }}>
         <Button aria-label="刷新验证集" loading={sets.loading} onClick={() => setSetRevision(n => n + 1)}>刷新列表</Button>
-        {admin && <Button type="primary" disabled={!projects.length} onClick={() => setCreatingSet(true)}>创建验证集</Button>}
+        {admin && <Button type="primary" onClick={() => setCreatingSet(true)}>创建验证集</Button>}
       </Space>
-      {admin && !projects.length && <Alert type="info" showIcon title="暂无检测项目，请先创建项目并审核标注或导入已信任的YOLO标注；历史验证集仍可查看和运行。" style={{ marginBottom: 12 }} />}
+      {admin && !sets.loading && !sets.error && sets.data?.total===0 && <Alert type="info" showIcon
+        title="可用人工审核通过或导入时已确认的 YOLO 标注创建验证集，建议使用独立的验证集或测试集划分。"
+        action={context ? <Space wrap><Link to={`/annotations?project_id=${context.id}`}>查看本项目标注</Link>
+          <Link to={`/projects/${context.id}/deliver#freeze-data`}>前往项目导出与冻结</Link></Space> : <Link to="/projects">查看项目</Link>}/>}
       {sets.error && <Alert type="error" showIcon title="验证集读取失败，请重试；当前列表可能已过期。" style={{ marginBottom: 12 }} />}
       <Table rowKey="id" loading={sets.loading} dataSource={sets.data?.items || []} scroll={{ x: 1000 }} locale={{ emptyText: '暂无验证集，管理员可先创建验证集' }} columns={[
         { title: '名称', dataIndex: 'name', width: 180, ellipsis: true },
-        { title: '项目', dataIndex: 'project_id', width: 160, render: id => id ? <Link to={`/annotations?project_id=${id}`}>{projects.find(p => p.id === id)?.project_name || id}</Link> : '原项目已删除' },
+        { title: '项目', dataIndex: 'project_id', width: 160, render: (id,row) => id ? <Link to={`/annotations?project_id=${id}`}>{row.project_name || context?.id===id && context?.project_name || id}</Link> : '原项目已删除' },
         { title: '图片数', dataIndex: 'total', width: 90 }, { title: '类别', dataIndex: 'labels', width: 150, render: labels => labels.join('、') || '—' },
         { title: '来源', width: 230, render: (_, dataset) => setSource(dataset) },
-        { title: '创建时间', dataIndex: 'created_at', width: 200 },
+        { title: '创建时间', dataIndex: 'created_at', width: 200, render: workflowTime },
         { title: '操作', width: 320, render: (_, dataset) => <Space size="small" wrap>
           <Button size="small" onClick={() => { setFilterSet(dataset); setRunPage(1); setSelectedRun(undefined); }}>查看任务</Button>
           {admin && <Button size="small" type={trainingRunId ? 'primary' : 'default'} onClick={() => setCreatingRun(dataset)} disabled={dataset.total === 0}>评估模型</Button>}
@@ -142,7 +137,7 @@ function DetectionValidationPage({embeddedProject}:{embeddedProject?:Project}) {
       </Space>
       {runs.error && <Alert type="error" showIcon title="任务读取失败，请重试；当前列表可能已过期。" style={{ marginBottom: 12 }} />}
       {actionError && <Alert type="error" showIcon title={actionError} style={{ marginBottom: 12 }} />}
-      <Table rowKey="id" loading={runs.loading} dataSource={runs.data?.items || []} scroll={{ x: 1100 }} locale={{ emptyText: '暂无验证任务，请从验证集选择运行模型' }} columns={[
+      <Table rowKey="id" loading={runs.loading} dataSource={runs.data?.items || []} scroll={{ x: 1100 }} locale={{ emptyText: '暂无验证任务，请从验证集选择「评估模型」' }} columns={[
         { title: '任务', dataIndex: 'name', width: 180, render: (name, run) => name || run.id },
         { title: '模型 / 权重版本', width: 180, render: (_, run) => run.model.source === 'checkpoint' ? `${run.model.name} · ${run.model.weight_sha256?.slice(0, 8)}` : `${run.model.name} · r${run.model.revision}` },
         { title: '状态', dataIndex: 'status', width: 110, render: status => <Tag color={status === 'failed' ? 'error' : status === 'completed' ? 'success' : 'default'}>{validationStatusLabels[status] || status}</Tag> },
@@ -160,7 +155,7 @@ function DetectionValidationPage({embeddedProject}:{embeddedProject?:Project}) {
       ]} pagination={{ current: runPage, pageSize: runPageSize, total: runs.data?.total || 0, showSizeChanger: true, pageSizeOptions: [20, 50, 100], onChange: (page, size) => { setRunPage(size === runPageSize ? page : 1); setRunPageSize(size); } }} />
     </Card>
     {selectedRun && <ValidationResults key={selectedRun} runId={selectedRun} revision={runRevision} onClose={() => setSelectedRun(undefined)} />}
-    {creatingSet && admin && <CreateValidationSet projects={projects} projectLocked={!!embeddedProject} projectId={projects.some(p=>p.id===contextId)?contextId:undefined} onClose={() => setCreatingSet(false)} onCreated={() => { setCreatingSet(false); setSetPage(1); setSetRevision(n => n + 1); }} />}
+    {creatingSet && admin && <CreateValidationSet project={context} projectLocked={!!embeddedProject} onClose={() => setCreatingSet(false)} onCreated={() => { setCreatingSet(false); setSetPage(1); setSetRevision(n => n + 1); }} />}
     {creatingRun && admin && <CreateValidationRun dataset={creatingRun} projectId={projectId} initialTrainingRunId={trainingRunId} onClose={() => setCreatingRun(undefined)} onCreated={() => { setCreatingRun(undefined); setFilterSet(undefined); setRunPage(1); setRunRevision(n => n + 1); }} />}
     {confirmCancel && <Modal open title="取消验证任务？" okText="确认取消任务" cancelText="继续执行" okButtonProps={{ danger: true }} confirmLoading={!!busyId} closable={!busyId} mask={{ closable: !busyId }} onCancel={() => { if (!writing.current) setConfirmCancel(undefined); }} onOk={() => change(confirmCancel, 'cancel')}>
       <Typography.Paragraph>取消“{confirmCancel.name || confirmCancel.id}”的待处理样本。已有结果保留，报告将标记覆盖不完整。</Typography.Paragraph>

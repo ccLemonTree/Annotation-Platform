@@ -158,8 +158,9 @@ def register_routes(app):
         if request.method == 'GET':
             vector_test = request.args.get('vector_test') == '1'
             project_id = request.args.get('project_id')
-            return jsonify(code=0, data=[_public(item) for item in _items(owner['tenant_id'])
-                if bool(item.get('vector_test')) == vector_test and (not vector_test or item['project_id'] == project_id)])
+            rows = [_public(item) for item in _items(owner['tenant_id'])
+                    if bool(item.get('vector_test')) == vector_test and (not vector_test or item['project_id'] == project_id)]
+            return jsonify(code=0, data=get_runtime().with_project_names(rows, owner['tenant_id']))
         body = request.get_json(silent=True)
         if not isinstance(body, dict):
             raise ValueError('请求须为JSON对象')

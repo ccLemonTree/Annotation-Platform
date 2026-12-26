@@ -1,11 +1,12 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { Alert, Button, Spin } from 'antd';
-import { Navigate } from 'react-router-dom';
-import { getCurrentUser, logout, type User } from '../api/auth';
+import { Navigate, useLoaderData } from 'react-router-dom';
+import { getCurrentUser, logout, type startSessionCheck, type User } from '../api/auth';
 import { CurrentUser } from './currentUser';
 import { authWindow, loginUrl, redirectToLogin } from '../utils/authNavigation';
 
 export default function PrivateRoute({ children }: { children: React.ReactNode }) {
+  const initial = useRef(useLoaderData<typeof startSessionCheck>());
   const [token, setToken] = useState<string | null>(() => localStorage.getItem('token'));
   const [user, setUser] = useState<User>();
   const [failed, setFailed] = useState(false);
@@ -32,13 +33,16 @@ export default function PrivateRoute({ children }: { children: React.ReactNode }
   }, []);
 
   useEffect(() => {
+    const check = initial.current;
+    initial.current = null;
     if (!token) {
       if (authWindow() !== window) redirectToLogin();
       return;
     }
     let active = true;
     setFailed(false);
-    getCurrentUser()
+    const request = check?.token === token ? check.pending : getCurrentUser();
+    request
       .then(current => {
         if (!active) return;
         localStorage.setItem('user', JSON.stringify(current));

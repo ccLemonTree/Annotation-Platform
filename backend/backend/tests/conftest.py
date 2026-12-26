@@ -12,7 +12,7 @@ import pytest_asyncio
 from fastapi.testclient import TestClient
 from PIL import Image
 from sqlalchemy import BigInteger, event
-from sqlalchemy.dialects.postgresql import JSONB
+from sqlalchemy.dialects.postgresql import JSONB, UUID
 from sqlalchemy.ext.asyncio import create_async_engine, async_sessionmaker
 from sqlalchemy.ext.compiler import compiles
 from sqlalchemy.pool import NullPool
@@ -78,6 +78,11 @@ def pytest_unconfigure(config):
 @compiles(JSONB, "sqlite")
 def sqlite_jsonb(type_, compiler, **kwargs):
     return "JSON"
+
+@compiles(UUID, "sqlite")
+def sqlite_uuid(type_, compiler, **kwargs):
+    # SQLite gives UUID numeric affinity, corrupting digit-only or exponent-like hex.
+    return "CHAR(32)"
 
 @compiles(BigInteger, "sqlite")
 def sqlite_bigint(type_, compiler, **kwargs):

@@ -1,7 +1,7 @@
 """
 项目相关的数据模型
 """
-from pydantic import BaseModel, Field, ConfigDict, field_validator, model_validator, StrictInt
+from pydantic import BaseModel, Field, ConfigDict, field_validator, model_validator, StrictInt, StringConstraints
 from typing import Annotated, Optional, Literal
 from datetime import datetime
 from uuid import UUID
@@ -37,9 +37,12 @@ def validate_label_schema(value):
     return {**value, 'labels': labels}
 
 
+ProjectName = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=200)]
+
+
 class ProjectBase(BaseModel):
     """项目基础模型"""
-    project_name: str = Field(..., min_length=1, max_length=200, description="项目名称")
+    project_name: ProjectName = Field(description="项目名称")
     task_type: TaskType = Field(TaskType.DETECTION, description="旧项目的默认标注工作台")
     description: Optional[str] = Field(None, description="项目描述")
     label_schema: Optional[dict] = None
@@ -85,7 +88,7 @@ class YoloClassMapping(BaseModel):
 class ProjectUpdate(BaseModel):
     """更新项目请求"""
     convert_plate_ocr: bool = False
-    project_name: Optional[str] = Field(None, min_length=1, max_length=200)
+    project_name: ProjectName | None = None
     task_type: Optional[TaskType] = None
     description: Optional[str] = None
     status: Optional[ProjectStatus] = None

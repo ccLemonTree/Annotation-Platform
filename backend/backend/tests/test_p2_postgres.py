@@ -40,6 +40,9 @@ async def test_migration_and_concurrent_version_writes(tmp_path, monkeypatch):
         config = Config(str(Path(__file__).resolve().parents[1]/'alembic.ini'))
         await asyncio.to_thread(command.stamp, config, '006')
         await asyncio.to_thread(command.upgrade, config, '007')
+        # The current write API also checks leases added after these migrations.
+        async with engine.begin() as conn:
+            await conn.run_sync(Base.metadata.tables['review_claims'].create)
         sessions = async_sessionmaker(engine, expire_on_commit=False, autoflush=False)
         async with sessions() as db:
             db.add(Tenant(id=1,tenant_name='isolated')); await db.flush()
@@ -78,8 +81,23 @@ async def test_migration_and_concurrent_version_writes(tmp_path, monkeypatch):
             assert p.annotated_count == p.reviewed_count == 1
             assert await db.scalar(select(func.count(AnnotationEvent.id))) == 7
             assert await db.scalar(text('SELECT version_num FROM alembic_version')) == '007'
-        from api.project_routes import update_project
-        from schemas.project import ProjectUpdate
+        from api.project_routes import create_project, update_project
+        from schemas.project import ProjectCreate, ProjectUpdate
+        from api.vector_test_routes import DatasetCreate, new_dataset
+        async def concurrent_create(vector):
+            async with sessions() as db:
+                try:
+                    if vector:
+                        await new_dataset(DatasetCreate(name='同名项目'), db, user)
+                    else:
+                        await create_project(ProjectCreate(project_name=' 同名项目 '), tenant_id=1, db=db, current_user=user)
+                    return 201
+                except HTTPException as error:
+                    assert error.status_code == (409 if vector else 400)
+                    return error.status_code
+        codes = await asyncio.gather(*(concurrent_create(vector) for vector in (False,True,False,True)))
+        assert codes.count(201) == 1
+
         async def rename():
             async with sessions() as db:
                 return await update_project(project.id, ProjectUpdate(

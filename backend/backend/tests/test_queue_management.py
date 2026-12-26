@@ -5,6 +5,28 @@ from tests.test_project_work import work_env
 
 
 @pytest.mark.asyncio
+async def test_json_filter_respects_manual_queue_after_late_import(client,auth_headers,work_env):
+    env=work_env
+    pid=str(env.project.id)
+    url=f'/api/projects/{pid}/annotation-queue'
+    body={'ids':[str(env.asset.id)]}
+    token=client.post(url+'/preview',json=body,headers=auth_headers).json()['preview_token']
+    assert client.post(url+'/apply',json={**body,'preview_token':token},headers=auth_headers).json()['affected']==1
+    crop=Asset(project_id=env.project.id,source_type='model_crop',original_name='plate.png',
+        blob_path='fixture',content_hash='plate',width=64,height=48,file_size=10)
+    env.db.add(crop)
+    await env.db.flush()
+    for asset in (env.asset,crop):
+        env.db.add(Annotation(asset_id=asset.id,version=1,is_latest=True,review_status='pending',
+            annotation_source='import_json',annotation_data={'labels':['车牌'],'import_source':{'source':'json_labels'}}))
+    await env.db.commit()
+    params={'project_id':pid,'annotation_source':'import_json'}
+    assert client.get('/api/annotations',params=params,headers=auth_headers).json()['total']==2
+    result=client.get('/api/annotations',params={**params,'scope':'annotation'},headers=auth_headers).json()
+    assert [row['asset_id'] for row in result['items']]==[str(crop.id)]
+
+
+@pytest.mark.asyncio
 async def test_queue_management(client,auth_headers,work_env):
     env=work_env
     pid=str(env.project.id)

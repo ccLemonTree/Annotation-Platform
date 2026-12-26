@@ -72,6 +72,7 @@ async def test_member_reviews_completed_outputs_during_preannotation(client,perm
     assert response.status_code==200 and len(response.json())==1
     batch=response.json()[0]
     assert set(batch)=={'id','name','operation','created_at'} and batch['id']==str(job.id)
+    assert batch['created_at'].endswith(('Z','+00:00'))
     query={'work_job_id':str(job.id),'review_status':'pending'}
     params={**query,'scope':'annotation','project_id':str(project.id)}
     assert client.get('/api/annotations',params=params,headers=p['user']).status_code==404
@@ -478,6 +479,18 @@ async def test_review_expiry_stale_tab_and_assignment_revocation(client,permissi
     assert acquire('user').json()['asset_id']==str(p['asset'].id)
 
 
+async def test_claim_keeps_annotation_filter(client, permissions):
+    p = permissions
+    assert assignments(client, p, [2]).status_code == 200
+    url = '/api/annotations/review-claims/acquire'
+    queue = {'project_id': str(p['project'].id), 'preferred_id': str(p['asset'].id), 'preview': True}
+    def acquire(value):
+        return client.post(url, headers=p['user'], json={**queue, 'annotation_filter': value})
+    assert acquire('negative').json() == {'asset_id': None}
+    assert acquire('unknown').status_code == 422
+    assert acquire('annotated').json()['asset_id'] == queue['preferred_id']
+
+
 async def test_review_and_next_respects_scope_and_returns_fresh_history(client, permissions, test_db):
     p=permissions
     assert assignments(client,p,[2,3]).status_code==200
@@ -516,6 +529,32 @@ async def test_review_and_next_respects_scope_and_returns_fresh_history(client, 
         json={**body,'claim_token':nxt['token'],'approved':False})
     assert r.json()['next_claim']=={'asset_id':None}
     assert r.json()['review_status']=='rejected'
+
+
+async def test_negative_review_skips_unrelated_reads(client, permissions, test_db, test_engine):
+    from sqlalchemy import event
+    p = permissions
+    assert assignments(client, p, [2]).status_code == 200
+    current = p['annotations'][0]
+    current.annotation_data = {'boxes': [], 'negative': True}
+    await test_db.commit()
+    statements = []
+    def capture(conn, cursor, sql, params, context, many):
+        if sql.lstrip().upper().startswith('SELECT'):
+            statements.append(' '.join(sql.split()))
+    event.listen(test_engine.sync_engine, 'before_cursor_execute', capture)
+    path = f'/api/annotations/{current.id}'
+    try:
+        response = client.post(path+'/review', headers=p['user'], json={'kind':'detection','approved':True})
+    finally:
+        event.remove(test_engine.sync_engine, 'before_cursor_execute', capture)
+    assert response.status_code == 200, response.text
+    result = response.json()
+    assert result['review_status'] == 'approved'
+    assert result['updated_at'] == client.get(path, headers=p['user']).json()['updated_at']
+    assert not any('FROM automation_items' in sql for sql in statements)
+    assert sum('annotations.annotation_data' in sql.split(' FROM ')[0] for sql in statements) == 1
+    assert not any(sql.startswith('SELECT annotations.asset_id FROM') for sql in statements)
 
 
 async def test_review_survives_next_claim_failure(client, permissions, monkeypatch):

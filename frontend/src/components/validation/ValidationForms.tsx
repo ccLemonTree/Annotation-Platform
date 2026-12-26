@@ -1,19 +1,22 @@
 import { useEffect, useRef, useState } from 'react';
 import { Link, useSearchParams } from 'react-router-dom';
 import JsonInput from '../JsonInput';
+import ProjectSearchSelect from '../ProjectSearchSelect';
 import { Alert, Button, Form, Input, InputNumber, Modal, Select, Space, Typography } from 'antd';
 import type { Project } from '../../api/projects';
 import CheckpointFields from './CheckpointFields';
 import {getModelServices,hasDetectionConfidence,isModelOffline,type ModelService} from '../../api/modelServices';
-import { getTrainingArtifacts, getTrainingRun } from '../../api/training';
+import { getTrainingArtifacts, getTrainingRun, getSplitSnapshots, type SplitSnapshot } from '../../api/training';
+import { workflowTime } from '../../utils/workflowTime';
 import type { CheckpointInput } from '../../api/validation';
-import { createValidationRun, createValidationSet, getValidationSnapshots, validationError } from '../../api/validation';
-import type { ValidationConfig, ValidationSet, ValidationSnapshot } from '../../api/validation';
+import { createValidationRun, createValidationSet, validationError } from '../../api/validation';
+import type { ValidationConfig, ValidationSet } from '../../api/validation';
 
-export function CreateValidationSet({ projects, projectId:initialProjectId, projectLocked=false, onClose, onCreated }: { projects: Project[]; projectId?:string;projectLocked?:boolean; onClose: () => void; onCreated: () => void }) {
+export function CreateValidationSet({ project, projectLocked=false, onClose, onCreated }: {project?:Project;projectLocked?:boolean; onClose: () => void; onCreated: () => void }) {
   const [form] = Form.useForm();
-  const projectId = Form.useWatch('project_id', form), source = Form.useWatch('source', form), split = Form.useWatch('split', form) || 'val';
-  const [snapshots, setSnapshots] = useState<ValidationSnapshot[]>([]), [loading, setLoading] = useState(false);
+  const projectId = Form.useWatch('project_id', form), source = Form.useWatch('source', form);
+  const split:'val'|'test' = Form.useWatch('split', form) || 'val';
+  const [snapshots, setSnapshots] = useState<SplitSnapshot[]>([]), [loading, setLoading] = useState(false);
   const [snapshotError, setSnapshotError] = useState(''), [error, setError] = useState(''), [busy, setBusy] = useState(false), [reload, setReload] = useState(0);
   const saving = useRef(false), mounted = useRef(false);
   const [elapsed, setElapsed] = useState(0);
@@ -29,19 +32,19 @@ export function CreateValidationSet({ projects, projectId:initialProjectId, proj
     if (!projectId || source !== 'snapshot') return;
     const controller = new AbortController();
     setLoading(true);
-    getValidationSnapshots(projectId, controller.signal).then(data => {
+    getSplitSnapshots(projectId, controller.signal).then(data => {
       if (!controller.signal.aborted) {
         setSnapshots(data);
-        form.setFieldValue('split', data.some(s => s.manifest.assets.some(a => a.split === 'val')) ? 'val' : data.some(s => s.manifest.assets.some(a => a.split === 'test')) ? 'test' : 'val');
+        form.setFieldValue('split', data.some(s => s.manifest.split_summary.counts['val']) ? 'val' : data.some(s => s.manifest.split_summary.counts['test']) ? 'test' : 'val');
       }
     }).catch(e => { if (!controller.signal.aborted) setSnapshotError(validationError(e, '冻结包读取失败')); })
       .finally(() => { if (!controller.signal.aborted) setLoading(false); });
     return () => controller.abort();
   }, [projectId, source, reload, form]);
-  const available = snapshots.some(s => s.manifest.assets.some(a => a.split === split));
+  const available = snapshots.some(s => s.manifest.split_summary.counts[split]);
   const save = async (values: { name: string; project_id: string; source: string; snapshot_id?: string; split: 'val' | 'test' }) => {
     if (saving.current) return;
-    if (values.source === 'snapshot' && (loading || snapshotError || !snapshots.some(s => s.id === values.snapshot_id && s.manifest.assets.some(a => a.split === values.split)))) {
+    if (values.source === 'snapshot' && (loading || snapshotError || !snapshots.some(s => s.id === values.snapshot_id && s.manifest.split_summary.counts[values.split]))) {
       setError('请选择已读取且包含对应划分的冻结包'); return;
     }
     saving.current = true; setBusy(true); setError('');
@@ -57,10 +60,10 @@ export function CreateValidationSet({ projects, projectId:initialProjectId, proj
       <Alert type="info" showIcon title="需有已确认的标注真值" description="人工审核通过，或管理员在YOLO导入时选择信任标注的样本可用。AI自动通过不直接纳入；冻结val/test须保留对应版本的确认记录。请使用独立验证项目或划分。" />
       {error && <Alert type="error" showIcon title={error} />}
       {busy && <Alert type="info" showIcon title={`正在保存验证集，已等待 ${elapsed} 秒`} description="正在核对冻结版本和已确认标注，请勿重复提交。" />}
-      <Form form={form} layout="vertical" initialValues={{ source: projectLocked ? 'snapshot' : 'approved', split: 'val', project_id:initialProjectId }} onFinish={save} disabled={busy}>
+      <Form form={form} layout="vertical" initialValues={{ source: projectLocked ? 'snapshot' : 'approved', split: 'val', project_id:project?.id }} onFinish={save} disabled={busy}>
         <Form.Item name="name" label="验证集名称" rules={[{ required: true, whitespace: true, message: '请输入验证集名称' }]}><Input maxLength={200} /></Form.Item>
         <Form.Item name="project_id" label="验证项目" rules={[{ required: true, message: '请选择检测项目' }]}>
-          <Select aria-label="验证项目" disabled={projectLocked} showSearch optionFilterProp="label" options={projects.map(p => ({ value: p.id, label: p.project_name }))} />
+          <ProjectSearchSelect aria-label="验证项目" taskType="detection" locked={projectLocked ? project : undefined} placeholder="搜索检测项目" />
         </Form.Item>
         <Form.Item name="source" label="真值来源" extra="模型预测会与这些已确认标注比较，用于计算评估结果。"><Select aria-label="真值来源" options={[{ value: 'approved', label: '当前已确认标注的样本' }, { value: 'snapshot', label: '冻结包 val/test 划分' }]} /></Form.Item>
         {source !== 'snapshot' ? <Alert type="warning" showIcon title="当前样本未验证独立于训练数据" description="创建时固定真值，不应仅凭创建时间宣称验证集独立。" /> : <>
@@ -70,8 +73,9 @@ export function CreateValidationSet({ projects, projectId:initialProjectId, proj
           {projectId && !loading && !snapshotError && !available && <Alert type="info" showIcon title="当前划分暂无可用冻结包" description={<><p>先在本项目导出中预览并冻结 val/test 划分，再返回创建验证集。仍需确认评估图片未用于训练。</p><Space wrap><Link to={`/projects/${projectId}/deliver`}>前往本项目导出准备</Link><Button size="small" onClick={() => setReload(n => n + 1)}>重新读取冻结包</Button></Space></>} />}
           <Form.Item name="snapshot_id" label="冻结包" rules={[{ required: true, message: '请选择包含对应划分的冻结包' }]}>
             <Select aria-label="冻结包" loading={loading} disabled={!projectId || loading || !!snapshotError} notFoundContent="暂无可用冻结包，请先冻结 val/test 划分"
-              options={snapshots.map(s => ({ value: s.id, label: `${s.id} · ${s.format} · ${s.created_at}`,
-                disabled: !s.manifest.assets.some(a => a.split === split) }))} />
+              showSearch optionFilterProp="label" options={snapshots.map(s => ({ value:s.id,
+                label:[s.version_label,s.format.toUpperCase(),s.manifest.split_summary.counts[split]+' 张',workflowTime(s.created_at),s.id.slice(0,8)].filter(Boolean).join(' · '),
+                disabled: !s.manifest.split_summary.counts[split] }))} />
           </Form.Item>
         </>}
         <div style={{ display: 'flex', justifyContent: 'flex-end', marginTop: 16 }}>

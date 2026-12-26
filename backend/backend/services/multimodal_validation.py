@@ -1,7 +1,6 @@
 """Frozen caption references and task-local retrieval, without business index writes."""
 import asyncio
 from copy import deepcopy
-import math
 from uuid import UUID
 import httpx
 from fastapi import HTTPException
@@ -11,7 +10,7 @@ from models.image import LibraryImage
 from models.project_work import MatchQuery
 from models.validation import ValidationSet,ValidationItem
 from services.annotation_scope import eligible_assets
-from services.model_inference import response_json,headers,image_content
+from services.model_inference import embedding_norm, response_json, headers, image_content
 
 
 def task_type(run):return run.model_snapshot.get('task_type','detection')
@@ -30,10 +29,7 @@ async def model_snapshot(db,model_id,tenant_id,kind):
 
 
 def vector(value):
-    if not isinstance(value,list) or not 0<len(value)<=16384 or any(isinstance(v,bool) or not isinstance(v,(int,float)) or not math.isfinite(v) for v in value):
-        raise ValueError('模型必须返回完整有限数值向量，最多16384维')
-    norm=math.hypot(*value)
-    if not math.isfinite(norm) or not norm:raise ValueError('模型返回零向量或无效范数')
+    norm = embedding_norm(value, 16384)
     return [v/norm for v in value]
 
 

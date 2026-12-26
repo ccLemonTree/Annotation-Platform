@@ -7,12 +7,19 @@ import {
   FolderOpenOutlined, HddOutlined, LogoutOutlined, MenuFoldOutlined, MenuUnfoldOutlined,
   SearchOutlined, TagsOutlined, UserOutlined,
 } from '@ant-design/icons';
-import { Link, Navigate, Outlet, matchPath, useNavigate, useLocation } from 'react-router-dom';
+import { Link, Navigate, Outlet, matchPath, useNavigate, useNavigation, useLocation } from 'react-router-dom';
 import { logout } from '../api/auth';
-import { useCurrentUser } from '../components/currentUser';
+import { memberRoute, useCurrentUser } from '../components/currentUser';
 import PlatformBrand from '../ui/PlatformBrand';
 
 const { Header, Sider, Content } = Layout;
+function PageLoading() {
+  const navigation = useNavigation();
+  return navigation.state === 'loading'
+    ? <div role="status" aria-label="正在加载页面"><Spin size="small" delay={180} /></div>
+    : null;
+}
+
 const sections = [
   { key: '/', label: '工作概览', description: '查看审核进度、处理队列与算力状态', icon: <AppstoreOutlined /> },
   { key: '/smarteye', label: '数据拉取', description: 'SmartEye · 查询、下载与直接关联标注项目', icon: <CloudDownloadOutlined /> },
@@ -22,7 +29,7 @@ const sections = [
   { key: '/model-preview', label: '模型测试与评估', description: '快速试用模型，或使用已标注数据评估检测、描述与检索效果', icon: <ExperimentOutlined /> },
   { key: '/automation', label: '预标注与AI审核', description: '按项目批量生成检测框，核验结果并处理管理员待审图片', icon: <TagsOutlined /> },
   { key: '/review-queue', label: '管理员待审队列', description: '按项目核对预标注与AI审核转交的图片，批准或驳回候选', icon: <TagsOutlined /> },
-  { key: '/image-semantics/history', label: '图片库生成历史', description: '查看旧图片库生成批次；项目内描述与检索从标注准备进入', icon: <FileImageOutlined /> },
+  { key: '/image-semantics/history', label: '图片库生成历史', description: '查看旧图片库生成批次，项目内描述与检索从批量处理进入', icon: <FileImageOutlined /> },
   { key: '/analytics', label: '质量与效率分析', description: '查看审核质量流程与人工操作时长，分别统计人工和自动工作量', icon: <DashboardOutlined /> },
   { key: '/validation', label: '模型验证', description: '固定人工真值，验证检测、图片描述与向量检索模型', icon: <DashboardOutlined /> },
   { key: '/training', label: '模型训练', description: '配置训练参数与数据来源，在GPU服务器运行任务并查看日志和产物', icon: <ApiOutlined /> },
@@ -38,20 +45,22 @@ export default function MainLayout() {
   const navigate = useNavigate();
   const location = useLocation();
   const screens = Grid.useBreakpoint();
-  const [collapsed, setCollapsed] = useState(false);
+  const workspace = location.pathname.startsWith('/annotate/');
+  const mainNavigation = useState(false);
+  const editorNavigation = useState(true);
+  const [collapsed, setCollapsed] = workspace ? editorNavigation : mainNavigation;
   const [mobileOpen, setMobileOpen] = useState(false);
   const desktop = !!screens.lg;
   const compact = desktop && collapsed;
   const user = useCurrentUser();
   const admin = user?.role === 'admin';
-  const permitted = admin || ['/annotations', '/annotate/:assetId', '/annotate/project/:projectId'].some(path => matchPath(path, location.pathname));
+  const permitted = admin || memberRoute(location.pathname);
   const projectImages = location.pathname.startsWith('/projects/');
   const templateManagement=location.pathname==='/projects/workflow-templates';
-  const projectStage=templateManagement?'工作流模板':location.pathname.endsWith('/data-sources')?'项目管理':location.pathname.endsWith('/capture')?'项目数据采集':location.pathname.endsWith('/automation')?'预标注与AI审核':location.pathname.endsWith('/review')?'项目待审':location.pathname.endsWith('/attributes')?'目标属性分析':location.pathname.endsWith('/settings')?'项目设置':location.pathname.endsWith('/prepare')?'标注与审核':location.pathname.endsWith('/deliver')?'导出与训练':location.pathname.endsWith('/test')?'测试与评估':'项目图片';
+  const projectStage=templateManagement?'工作流模板':location.pathname.endsWith('/data-sources')?'项目管理':location.pathname.endsWith('/capture')?'项目数据采集':location.pathname.endsWith('/automation')?'预标注与AI审核':location.pathname.endsWith('/review')?'项目待审':location.pathname.endsWith('/attributes')?'目标属性分析':location.pathname.endsWith('/settings')?'项目设置':location.pathname.endsWith('/prepare')?'批量处理':location.pathname.endsWith('/deliver')?'导出与训练':location.pathname.endsWith('/test')?'测试与评估':'项目图片';
   const key = projectImages ? '/projects' : location.pathname.startsWith('/annotate/') ? '/annotations'
     : ['/detection-query','/smarteye/'].includes(location.pathname) ? '/smarteye' : location.pathname;
   const section = sections.find(item => item.key === key) || sections[0];
-  const workspace = location.pathname.startsWith('/annotate/');
   const vectorWorkspace = location.pathname.startsWith('/annotate/project/');
   const embedded = key === '/smarteye' || location.pathname.endsWith('/capture');
   const search = new URLSearchParams(location.search);
@@ -69,17 +78,27 @@ export default function MainLayout() {
     { label: '算力与运维', paths: ['/gpu-resources', '/gpu-servers', '/gpu-terminal', '/storage-maintenance'] },
   ];
   const visible = sections.filter(item => admin ? !['/training','/validation','/smarteye','/annotations','/automation','/review-queue','/image-semantics/history'].includes(item.key) : item.key === '/annotations');
+  const currentProject = matchPath('/projects/:projectId/:stage', location.pathname)?.params.projectId || projectId;
+  const shortcut = (stage: string, label: string) => currentProject
+    ? { value: `/projects/${encodeURIComponent(currentProject)}/${stage}`, label: label + '（当前项目）' }
+    : { value: '/projects', label: label + '（选择项目）' };
   const shortcuts=admin?[
-    {value:'/projects',label:'检测切图 / 批量描述 / 建立向量索引（选择项目）'},
-    {value:'/projects',label:'导出数据 / 冻结训练集 / 模型训练（选择项目）'},
+    shortcut('images', '接入数据 / 上传图片 / 复用已有数据'),
+    { ...shortcut('prepare', '批量处理 / 工作流 / 检测切图 / 批量描述 / 建立向量索引'), alias: '标注准备' },
+    shortcut('deliver', '导出数据 / 冻结训练集 / 模型训练'),
+    shortcut('settings', '项目设置 / 标注类别 / 分配项目成员'),
+    {value:'/projects/data-sources',label:'共享数据源 / 图片库'},
+    {value:'/projects/workflow-templates',label:'工作流模板'},
+    {value:'/model-preview?view=vector-test',label:'向量测试 / 文搜图 / 以图搜图'},
     {value:'/models',label:'大模型提示词 / 检测模型 / 向量模型配置'},
-    {value:'/projects',label:'图片分类 / 描述标注 / 文搜图 / 以图搜图（选择项目）'},
+    {value:'/annotations',label:'图片分类 / 描述标注 / 人工审核'},
   ]:[];
   const searchOptions = [
-    ...visible.map(item => ({ value: item.key, path: item.key, label: item.label, description: item.description })),
+    ...(admin ? sections.filter(item => item.key !== '/training') : visible)
+      .map(item => ({ value: item.key, path: item.key, label: item.label, description: item.description })),
     ...shortcuts.map((item, index) => ({
-      value: `shortcut-${index}`, path: item.value, label: item.label,
-      description: item.value === '/projects' ? '项目管理' : '模型管理',
+      value: `shortcut-${index}`, path: item.value, label: item.label, alias: 'alias' in item ? item.alias : undefined,
+      description: item.value.startsWith('/model') ? '模型管理与评估' : '项目与数据',
     })),
   ];
   const related:Record<string,string[]>={
@@ -121,6 +140,7 @@ export default function MainLayout() {
           <div className="page-heading">
             <h1>{title}</h1>
           </div>
+          <PageLoading />
         </div>
         <div className="platform-header-actions">
           {key === '/' && <Link className="platform-review-link" to="/annotations" aria-label="继续审核" title="继续审核">
@@ -133,7 +153,7 @@ export default function MainLayout() {
           </Dropdown>}
           <Select<string, (typeof searchOptions)[number]> className="platform-feature-search" aria-label="搜索平台功能" value={null}
             prefix={<SearchOutlined aria-hidden />} suffixIcon={null} placeholder={screens.sm ? admin ? '搜索平台功能' : '搜索标注功能' : '搜索'}
-            showSearch={{ optionFilterProp: ['label', 'description', 'value'] }}
+            showSearch={{ optionFilterProp: ['label', 'description', 'value', 'alias'] }}
             notFoundContent="没有找到功能，请换个关键词" options={searchOptions}
             popupMatchSelectWidth={desktop ? 370 : 250} virtual={false}
             optionRender={({ data }) => <span className="platform-search-result"><strong>{data.label}</strong><small>{data.description}</small></span>}

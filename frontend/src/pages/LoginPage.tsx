@@ -7,6 +7,7 @@ import { getCurrentUser, getPublicAuthConfig, login, register } from '../api/aut
 import type { LoginRequest, RegisterRequest } from '../api/auth';
 import { appMessage } from '../ui/appFeedback';
 import { authWindow, currentReturnPath, safeReturnPath } from '../utils/authNavigation';
+import { memberRoute } from '../components/currentUser';
 import PlatformBrand from '../ui/PlatformBrand';
 import warehouseExample from '../assets/warehouse-forklift.webp';
 import './LoginPage.css';
@@ -48,9 +49,9 @@ export default function LoginPage() {
 
       appMessage.success('登录成功！');
       const target = authWindow();
-      const next = user.role === 'admin'
-        ? safeReturnPath(params.get('next') || (target !== window ? currentReturnPath() : '/'))
-        : '/annotations';
+      const requested = safeReturnPath(params.get('next') || (target !== window ? currentReturnPath() : '/'));
+      const next = user.role === 'admin' || memberRoute(new URL(requested, window.location.origin).pathname)
+        ? requested : '/annotations';
       if (target !== window) target.location.replace(next);
       else navigate(next, { replace: true });
     } catch (error) {
@@ -141,21 +142,18 @@ export default function LoginPage() {
         <section className="login-card" aria-labelledby="login-title">
           <h1 id="login-title">{registering ? '创建账户' : '登录工作台'}</h1>
           {errorMessage && <Alert type="error" showIcon title={errorMessage} style={{ marginBottom: 16 }} />}
-          {allowRegister ? (
-            <Tabs
-              activeKey={activeTab}
-              onChange={key => {
-                setActiveTab(key);
-                setErrorMessage('');
-              }}
-              items={[
-                { key: 'login', label: '登录', children: loginForm },
-                { key: 'register', label: '注册', children: registerForm },
-              ]}
-            />
-          ) : (
-            loginForm
-          )}
+          <Tabs
+            activeKey={activeTab}
+            tabBarStyle={allowRegister ? undefined : { display: 'none' }}
+            onChange={key => {
+              setActiveTab(key);
+              setErrorMessage('');
+            }}
+            items={[
+              { key: 'login', label: '登录', children: loginForm },
+              ...(allowRegister ? [{ key: 'register', label: '注册', children: registerForm }] : []),
+            ]}
+          />
         </section>
         <figure className="login-example">
           <div className="login-example-image">

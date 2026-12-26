@@ -1,5 +1,6 @@
 import { scopeDescription, type DatasetScope } from '../api/projects';
 import { useEffect, useRef, useState } from 'react';
+import { Link } from 'react-router-dom';
 import { Alert, App, Button, Checkbox, Input, InputNumber, Modal, Select, Space, Spin, Table, Typography } from 'antd';
 import { isAxiosError } from 'axios';
 import apiClient from '../api/client';
@@ -121,7 +122,8 @@ export default function ProjectExport({ projectId, scope, hasKeypoints, onFrozen
     setLoaded(false); setSummary(null); setLabels([]); setSelected([]); setError(''); setReport(null);
     apiClient.get<Summary>(`/api/export/projects/${projectId}/summary`,{params:scope}).then(({ data }) => {
       if (!active) return;
-      setSummary(data); setLabels(data.labels); setSelected(data.labels); setLoaded(true);
+      const choices=data.all.images ? data.labels : [];
+      setSummary(data); setLabels(choices); setSelected(choices); setLoaded(true);
     }).catch(() => { if (active) setError('导出数据读取失败，请重新打开'); });
     return () => { active = false; abortRef.current?.abort(); };
   }, [open, projectId, scope.work_job_id, scope.image_kind]);
@@ -218,6 +220,10 @@ export default function ProjectExport({ projectId, scope, hasKeypoints, onFrozen
     <Modal title="检测数据导出" open={open} width={960} styles={{ body: { maxHeight: '75dvh', overflowY: 'auto' } }} onCancel={() => { cancelTask(); setOpen(false); }} footer={null}>
       <Alert type="info" showIcon title={scopeDescription(scope)}
         description="使用当前范围内的最新标注。取消「仅审核通过」可纳入待审核图片，已驳回和未标注图片不会打包。" />
+      {summary && !eligible?.images && <Alert type="warning" showIcon style={{marginTop:12}}
+        title={summary.all.images?'当前范围还没有审核通过的标注':'当前范围没有可导出的标注'}
+        description={summary.all.images?'请先完成审核，或取消「仅审核通过」以纳入待审核图片。':'请检查图片范围、标注和类别映射。'}
+        action={<Link to={`/annotations?project_id=${projectId}&image_kind=${scope.image_kind}${scope.work_job_id?'&work_job_id='+scope.work_job_id:''}`}>前往标注与审核</Link>}/>}
       {error && <Alert type="error" showIcon title={error} style={{ marginTop: 12 }} />}
       {busy && <Alert type="info" icon={<Spin size="small" />} showIcon style={{ marginTop: 12 }} title={`正在处理，已等待 ${elapsed} 秒`}
         action={<Button size="small" danger onClick={cancelTask}>取消</Button>} />}
@@ -226,7 +232,7 @@ export default function ProjectExport({ projectId, scope, hasKeypoints, onFrozen
         <Space orientation="vertical" size={4}><label htmlFor={`export-labels-${projectId}`}>导出类别</label><Select id={`export-labels-${projectId}`} aria-label="导出类别" mode="multiple" style={{ minWidth: 250 }} disabled={busy || !loaded} loading={!loaded && !error} value={selected} onChange={setSelected} options={labels.map(label => ({ label, value: label }))} placeholder={!loaded && !error ? '正在加载标签…' : '选择标签'} /></Space>
         <Checkbox checked={approved} disabled={busy} onChange={event => setApproved(event.target.checked)}>仅审核通过</Checkbox>
         {format==='yolo_pose' && <Checkbox checked={requireKeypoints} disabled={busy} onChange={event => setRequireKeypoints(event.target.checked)}>仅导出已标注关键点的图片</Checkbox>}
-        <Button disabled={!loaded || busy || customVal && !upload} onClick={preview}>预览当前划分</Button>
+        <Button disabled={!eligible?.images || !selected.length || busy || customVal && !upload} onClick={preview}>预览当前划分</Button>
         <Button disabled={!loaded || busy || !report || report.can_freeze === false} onClick={() => run('download')}>下载</Button>
         <Button type="primary" disabled={!loaded || busy || !report || report.can_freeze === false} onClick={() => run('freeze')}>仅冻结</Button>
         <Button disabled={!loaded || busy || !report || report.can_freeze === false} onClick={() => run('freeze-download')}>冻结并下载</Button>

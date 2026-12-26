@@ -3,27 +3,20 @@ from uuid import UUID
 from fastapi import APIRouter, Depends, HTTPException, Query
 from fastapi.encoders import jsonable_encoder
 from fastapi.responses import JSONResponse, Response
-from sqlalchemy import select, func, or_
+from sqlalchemy import select, or_
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import defer
 from database import get_db_session as get_db
 from api.deps import get_current_user, get_current_superuser
-from models import User
+from models import Project, User
 from models.validation import ValidationSet, ValidationRun, ValidationItem
 from schemas.common import PaginationParams
 from schemas.validation import ValidationSetCreate, ValidationRunCreate, ValidationView, CaptionReview
 from services import validation
 from api.asset_routes import scoped_project
+from api.pagination import page_result
 
 router = APIRouter()
-
-
-async def page_result(db, query, model, pagination, serialize):
-    total = await db.scalar(select(func.count()).select_from(query.with_only_columns(model.id).order_by(None).subquery()))
-    rows = (await db.scalars(query.order_by(model.created_at.desc(), model.id)
-        .offset(pagination.skip).limit(pagination.limit))).all()
-    return dict(items=[serialize(row) for row in rows], total=total,
-        page=pagination.page, page_size=pagination.page_size)
 
 
 @router.post('/sets', status_code=201)
@@ -35,13 +28,16 @@ async def create_set(request: ValidationSetCreate, db: AsyncSession = Depends(ge
 async def list_sets(project_id: UUID | None = None, pagination: PaginationParams = Depends(),
                     task_type: Literal['detection','caption','embedding']='detection',
                     db: AsyncSession = Depends(get_db), user: User = Depends(get_current_user)):
-    query = select(ValidationSet).options(defer(ValidationSet.samples)).where(
+    query = select(ValidationSet, Project.project_name).outerjoin(Project,
+        (Project.id == ValidationSet.project_id) & (Project.tenant_id == user.tenant_id)
+    ).options(defer(ValidationSet.samples)).where(
         ValidationSet.tenant_id == user.tenant_id,
         or_(ValidationSet.source['kind'].as_string().is_(None), ValidationSet.source['kind'].as_string() != 'upload_preview'),
     )
     if project_id: query = query.where(ValidationSet.project_id == project_id)
     query=query.where(validation.multimodal.kind_filter(ValidationSet.source,task_type))
-    return await page_result(db, query, ValidationSet, pagination, validation.set_dict)
+    return await page_result(db, query, ValidationSet, pagination,
+        lambda row, name: dict(validation.set_dict(row), project_name=name))
 
 
 @router.get('/sets/{set_id}')

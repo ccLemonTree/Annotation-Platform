@@ -3,6 +3,7 @@ import asyncio
 import hashlib
 import json
 import logging
+from datetime import timezone
 from pathlib import Path,PurePosixPath
 import re
 import shutil
@@ -53,16 +54,17 @@ async def groups(db,tenant,pagination,q,format,gpu_model):
     rows=query(tenant,q,format,gpu_model).add_columns(group_name().label('effective_group')).subquery()
     grouped=select(rows.c.effective_group.label('name'),func.count().label('version_count'),func.max(rows.c.created_at).label('latest_at'),
         func.sum(case((rows.c.status=='importing',1),else_=0)).label('importing_count')).group_by(rows.c.effective_group)
-    total=await db.scalar(select(func.count()).select_from(grouped.subquery()))
+    total,version_total=(await db.execute(select(func.count(func.distinct(rows.c.effective_group)),func.count()))).one()
     items=[dict(r) for r in (await db.execute(grouped.order_by(func.max(rows.c.created_at).desc(),rows.c.effective_group)
         .offset(pagination.offset).limit(pagination.limit))).mappings()]
     variants=(await db.execute(select(rows.c.effective_group,rows.c.format,rows.c.gpu_model).where(rows.c.effective_group.in_([r['name'] for r in items])).distinct())).all() if items else []
     for item in items:
+        item['latest_at']=item['latest_at'].replace(tzinfo=timezone.utc)
         item['formats']=sorted({r.format for r in variants if r.effective_group==item['name']})
         item['gpu_models']=sorted({r.gpu_model for r in variants if r.effective_group==item['name'] and r.gpu_model})
     gpus=(await db.scalars(select(ModelRepositoryItem.gpu_model).where(ModelRepositoryItem.tenant_id==tenant,
         ModelRepositoryItem.format=='tensorrt',ModelRepositoryItem.gpu_model!='').distinct().order_by(ModelRepositoryItem.gpu_model))).all()
-    return dict(items=items,total=total,version_total=await db.scalar(select(func.count()).select_from(rows)),page=pagination.page,page_size=pagination.page_size,gpu_models=gpus)
+    return dict(items=items,total=total,version_total=version_total,page=pagination.page,page_size=pagination.page_size,gpu_models=gpus)
 
 
 def config_text(content):

@@ -1,4 +1,5 @@
 import WorkflowInputFields from './workflow/WorkflowInputFields';
+import { workflowTime } from '../utils/workflowTime';
 import WorkflowModelSelect from './workflow/WorkflowModelSelect';
 import { canSupplement, getAssets, readAnnotationFilter, readAssetImageKind } from '../api/assets';
 import { inputDescription, inputQuery, type WorkflowInputFilter } from '../api/projectWork';
@@ -96,7 +97,6 @@ const resultKind = (operation?: WorkJob['operation']) =>
       : undefined;
 const canFollow = (source?: string) => source === 'originals' || source === 'crops' || source === 'all' || source === 'uploads';
 const imageKinds = { originals: '项目原图', crops: '项目裁剪图', all: '全部项目图片', uploads: '仅接收新上传及抓图' };
-const workflowTime = (date: string) => new Date(date).toLocaleString('zh-CN', { timeZone: 'Asia/Shanghai', hour12: false });
 
 function upstreamCropLabels(steps: WorkflowStep[], stepIndex: number, models: ModelService[], fallback: string[] = []): string[] {
   const crop = steps.slice(0, stepIndex).findLast(s => s.operation === 'crop');
@@ -341,6 +341,7 @@ export default function ProjectProcessingWorkflow({
   const [configError, setConfigError] = useState('');
   const [error, setError] = useState('');
   const [busy, setBusy] = useState(false);
+  const [confirmQuality, setConfirmQuality] = useState(false);
   const [openJob, setOpenJob] = useState<string>();
   const [details, setDetails] = useState<WorkDetail>();
   const [detailPage, setDetailPage] = useState(1);
@@ -650,8 +651,12 @@ export default function ProjectProcessingWorkflow({
     return true;
   };
 
-  const submit = async () => {
-    if (busy || !validateBeforeSaveOrRun()) return;
+  const submit = async (confirmed = false) => {
+    if (busy || blockedSource || (matched === 0 && !followUploads) || !validateBeforeSaveOrRun()) return;
+    if (!confirmed && steps.some(step => step.operation === 'quality')) {
+      setConfirmQuality(true);
+      return;
+    }
     const kind = (['originals', 'crops', 'all', 'uploads'] as const).find(value => value === source);
     const input = {
       name: workflowName.trim(),
@@ -1023,6 +1028,14 @@ export default function ProjectProcessingWorkflow({
             }
           />
 
+          <Modal title="确认启动含质量检查的工作流？" open={confirmQuality}
+            okText="确认启动" cancelText="取消" okButtonProps={{ danger: true }}
+            onCancel={() => setConfirmQuality(false)}
+            onOk={() => { setConfirmQuality(false); void submit(true); }}>
+            <p>「{project.project_name}」中，质量检查判为不合格的图片及其标注会从本项目删除，无法通过恢复标注队列撤销。</p>
+            <p>输入范围为{currentSourceLabel}{typeof matched === 'number' && source !== 'uploads' ? `，当前匹配 ${matched} 张` : ''}。实际检查范围取决于上游步骤。</p>
+            {canFollow(source) && followUploads && <p>后续自动接收的新图片也会按此规则处理。</p>}
+          </Modal>
           <Space wrap style={{ marginTop: 16 }}>
             <Button
               type="primary"

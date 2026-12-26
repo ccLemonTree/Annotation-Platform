@@ -1,14 +1,26 @@
 async (page) => {
-  const assetId = '01ba049a-bc58-4749-848e-c3ce35979269';
-  const projectId = 'e251de70-5c16-46f4-9cd9-d90a2262539e';
+  const assetId = '44444444-4444-4444-8444-444444444444';
+  const projectId = '33333333-3333-4333-8333-333333333333';
   const checks = [];
   const ensure = (value, name) => { if (!value) throw new Error(name); checks.push(name); };
   let current, savedPayload, conflict = false;
   const annotationPattern = 'http://localhost:3000/api/annotations**';
-  const projectPattern = '**/api/projects/' + projectId;
-  await page.route(projectPattern, async route => {
-    const response = await route.fetch(); const project = await response.json();
-    await route.fulfill({ json: { ...project, label_schema: { labels: ['车', '人'] } } });
+  const projectPattern='http://localhost:3000/api/**';
+  const previous='22222222-2222-4222-8222-222222222222';
+  await page.addInitScript(()=>{if(location.origin==='http://localhost:3000')localStorage.setItem('token','local-canvas');});
+  await page.route(projectPattern,route=>{
+    const path=new URL(route.request().url()).pathname;
+    const json=data=>route.fulfill({json:data});
+    if(path==='/api/auth/me')return json({id:1,tenant_id:1,role:'admin',username:'隔离验收'});
+    if(path==='/api/projects/'+projectId)return json({id:projectId,project_name:'画框验收',task_type:'detection',total_assets:2,label_schema:{labels:['车','人']}});
+    if(path==='/api/analytics/activity')return json({duplicate:false,accepted_seconds:1});
+    if(path==='/api/model-services'||path.endsWith('/crop-labels')||path.endsWith('/preannotation-batches'))return json([]);
+    const asset=path.split('/')[3];
+    if(!path.startsWith('/api/assets/')||![assetId,previous].includes(asset))return route.fulfill({status:599,json:{detail:'未配置的隔离接口'}});
+    if(path.endsWith('/content'))return route.fulfill({contentType:'image/svg+xml',body:'<svg xmlns="http://www.w3.org/2000/svg" width="1280" height="800"><rect width="1280" height="800" fill="#a5b3c1"/></svg>'});
+    if(path.endsWith('/neighbors'))return json({previous_id:asset===previous?null:previous,next_id:asset===previous?assetId:null,position:asset===previous?1:2,total:2});
+    if(path==='/api/assets/'+asset)return json({id:asset,project_id:projectId,original_name:'fixture.svg',width:1280,height:800,source_type:'upload'});
+    return route.fulfill({status:599,json:{detail:'未配置的隔离接口'}});
   });
   await page.route(annotationPattern, async route => {
     const request = route.request(), url = new URL(request.url());
@@ -38,7 +50,7 @@ async (page) => {
       await page.keyboard.down('Shift'); await page.mouse.move(start.x, start.y); await page.mouse.down();
       await page.mouse.move(end.x, end.y, { steps: 5 }); await page.mouse.up(); await page.keyboard.up('Shift');
     };
-    const boxes = () => canvas.locator('g > rect:not([data-resize])').evaluateAll(elements => elements.map(el => ({
+    const boxes = () => canvas.locator('g > rect:first-of-type').evaluateAll(elements => elements.map(el => ({
       x: +el.getAttribute('x'), y: +el.getAttribute('y'), width: +el.getAttribute('width'), height: +el.getAttribute('height'),
     })));
     await draw(100, 100, 400, 400);
@@ -103,7 +115,7 @@ async (page) => {
     ensure(await page.getByRole('button', { name: '撤销标注操作', exact: true }).isDisabled(), 'successful save resets local undo history');
     await draw(750, 100, 100, 100); conflict = true;
     await canvas.focus(); await page.keyboard.press('Control+s');
-    await page.getByText('保存失败；若版本冲突，请先记录当前修改，再重新加载最新版本', { exact: true }).waitFor();
+    await page.getByText('保存失败。如遇版本冲突，请先记录当前修改，再重新加载最新版本', { exact: true }).waitFor();
     ensure((await boxes()).length === 4, '409 preserves unsaved local rectangles');
     ensure(savedPayload.base_version === 1, 'save retains base-version concurrency check');
     await canvas.focus(); await page.keyboard.press('Control+z');
@@ -114,7 +126,7 @@ async (page) => {
     ensure(await canvas.getAttribute('viewBox') !== view && (await boxes()).length === 3, 'Ctrl pan changes view only');
     await page.getByRole('button', { name: '适应图片', exact: true }).click();
     await page.screenshot({ path: 'output/playwright/annotation-interactions.png' });
-    return { checks, scope: 'real image read; project labels and annotation writes intercepted in browser; no real annotations changed' };
+    return { checks, scope: 'local fixtures for image, project and annotations' };
   } finally {
     await page.unroute(annotationPattern); await page.unroute(projectPattern);
   }

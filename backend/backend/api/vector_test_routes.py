@@ -23,6 +23,7 @@ from models.project_work import ProjectWorkItem
 from models.training_run import TrainingRun
 from models.vector_test import VectorTestIndex, VectorTestItem, VectorTestModel, VectorTestSample, VectorTestSampleItem
 from services import training_runs, vector_test as service, vector_test_data as samples
+from services.project_access import project_name_exists
 from services.gpu_reservations import assert_free
 from services.image_uploads import ARCHIVES, import_items, next_item
 from services.project_work import read_content as read_asset
@@ -76,7 +77,7 @@ async def new_dataset(request: DatasetCreate, db: Db, user: Admin):
     name = request.name.strip()
     if not name:
         raise HTTPException(400, '请输入测试数据集名称')
-    if await db.scalar(select(Project.id).where(Project.tenant_id == user.tenant_id, Project.project_name == name).limit(1)):
+    if await project_name_exists(db, user.tenant_id, name):
         raise HTTPException(409, '数据集或项目名称已存在')
     project = Project(tenant_id=user.tenant_id, task_type=TaskType.VECTOR, project_name=name,
                       label_schema={'vector_test': True, 'annotation_scope': 'all'})

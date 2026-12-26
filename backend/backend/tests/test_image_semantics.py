@@ -195,11 +195,13 @@ async def test_cosine_search_text_image_and_space_isolation(semantic,monkeypatch
     assert response.status_code==409 and '5000' in response.json()['detail']
 
 
-@pytest.mark.parametrize('value',[[.1]*8,[0.]*2048,[float('nan')]*2048,[True]*2048,[float('inf')]*2048])
+@pytest.mark.parametrize('value',[[.1]*8,[0.]*2048,[float('nan')]*2048,[True]*2048,[float('inf')]*2048,[10**350]+[0.]*2047])
 def test_invalid_vectors_are_rejected(value):
     from services.image_semantics import full_vector
     from fastapi import HTTPException
-    with pytest.raises(HTTPException):full_vector(value)
+    with pytest.raises(HTTPException) as error:
+        full_vector(value)
+    assert error.value.status_code == 502
 
 
 @pytest.mark.asyncio
@@ -225,17 +227,97 @@ async def test_hash_changes_invalidate_work_and_old_index(semantic,moment):
 
 
 @pytest.mark.asyncio
-async def test_actual_5001_records_fail_explicitly(semantic,monkeypatch):
+async def test_search_ranks_across_batches_with_stable_ties(semantic, monkeypatch):
+    from models import LibraryImage
+    from models.image_semantic import ImageSemanticVector
+    from schemas.image_semantic import SemanticSearch
+    from services import image_semantics as service
+
+    db = semantic['db']
+    model_id = semantic['embedding'].id
+    ids = [UUID(int=i + 1) for i in range(131)]
+    await db.execute(LibraryImage.__table__.insert(), [
+        dict(id=key, tenant_id=1, original_name=f'{i}.jpg', content_hash=str(i),
+             blob_path='unused', file_size=1, source_type='upload') for i, key in enumerate(ids)
+    ])
+    best = [3., 4.] + [0.] * 2046
+    other = [0., 1.] + [0.] * 2046
+    await db.execute(ImageSemanticVector.__table__.insert(), [
+        dict(tenant_id=1, image_id=key, content_hash=str(i), model_id=model_id, revision=1,
+             dimensions=2048, preprocessing=service.PREPROCESSING, caption=f'图 {i}',
+             vector=best if i in (0, 65, 130) else other) for i, key in reversed(list(enumerate(ids)))
+    ])
+    await db.commit()
+
+    async def embed(*args, **kwargs):
+        return best
+
+    monkeypatch.setattr(service, 'embedding', embed)
+    query = SemanticSearch(embedding_model_id=model_id, text='test', top_k=4)
+    async with semantic['sessions']() as session:
+        result = await service.search(session, 1, query, None)
+    assert result['indexed_count'] == len(ids)
+    assert [row['caption'] for row in result['items']] == ['图 0', '图 65', '图 130', '图 1']
+    assert [row['score'] for row in result['items']] == pytest.approx([1., 1., 1., .8])
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('by_image', [False, True])
+async def test_search_keeps_initial_scope_when_index_changes_during_inference(semantic, monkeypatch, by_image):
+    from fastapi import HTTPException
+    from models import LibraryImage
+    from models.image_semantic import ImageSemanticVector
+    from services import image_semantics as service
+    from schemas.image_semantic import SemanticSearch
+
+    db=semantic['db']
+    image_id=semantic['image'].id
+    model_id=semantic['embedding'].id
+    values=dict(tenant_id=1,model_id=model_id,revision=1,dimensions=2048,
+                preprocessing=service.PREPROCESSING,vector=[1.]+[0.]*2047)
+    db.add(ImageSemanticVector(image_id=image_id,content_hash='semantic',**values))
+    await db.commit()
+
+    async def replace_index(*args,**kwargs):
+        await db.execute(update(LibraryImage).where(LibraryImage.id==image_id).values(content_hash='changed'))
+        await db.execute(update(ImageSemanticVector).where(ImageSemanticVector.image_id==image_id).values(content_hash='changed'))
+        new=LibraryImage(tenant_id=1,original_name='new.png',blob_path='unused',content_hash='new',file_size=1,source_type='upload')
+        db.add(new)
+        await db.flush()
+        db.add(ImageSemanticVector(image_id=new.id,content_hash='new',**values))
+        await db.commit()
+        return values['vector']
+
+    monkeypatch.setattr(service,'embedding',replace_index)
+    async with semantic['sessions']() as session:
+        if by_image:
+            with pytest.raises(HTTPException) as error:
+                await service.search(session, 1, SemanticSearch(embedding_model_id=model_id, image_id=image_id), None)
+            assert error.value.status_code == 409
+            return
+        result=await service.search(session,1,SemanticSearch(embedding_model_id=model_id,text='test'),None)
+    assert result['indexed_count']==1 and result['items']==[]
+
+
+@pytest.mark.asyncio
+async def test_actual_5001_records_fail_explicitly(semantic,monkeypatch,test_engine):
+    from sqlalchemy import event
     from models import LibraryImage
     from models.image_semantic import ImageSemanticVector
     from services import image_semantics as service
     s=semantic;db=s['db']
     ids=[uuid4() for _ in range(5001)]
+    # Valid UUIDs that SQLite can mistake for scientific notation or a large integer.
+    ids[:2]=[UUID('10000000-0000-4000-8000-00000000e000'),UUID('00000000-0000-4000-8000-000000000001')]
     await db.execute(LibraryImage.__table__.insert(),[dict(id=image_id,tenant_id=1,original_name=str(i),blob_path='unused',
         content_hash='cap-'+str(i),file_size=1,source_type='upload') for i,image_id in enumerate(ids)])
     await db.execute(ImageSemanticVector.__table__.insert(),[dict(tenant_id=1,image_id=image_id,content_hash='cap-'+str(i),
         model_id=s['embedding'].id,revision=1,dimensions=2048,preprocessing=service.PREPROCESSING,vector=[1.]) for i,image_id in enumerate(ids)])
     await db.commit()
+    @event.listens_for(test_engine.sync_engine, "before_cursor_execute")
+    def no_vector_payload(conn, cursor, statement, parameters, context, many):
+        assert 'image_semantic_vectors.vector' not in statement, 'over-limit search loaded the vectors'
+
     async def forbidden(*args,**kwargs):raise AssertionError('over-limit search must not invoke provider')
     monkeypatch.setattr(service,'embedding',forbidden)
     response=await s['client'].post('/api/image-semantics/search',json={'embedding_model_id':str(s['embedding'].id),'text':'test'})

@@ -2,6 +2,7 @@ import { useCallback,useEffect,useRef,useState } from 'react';
 import { Alert,AutoComplete,Button,Checkbox,Input,InputNumber,Modal,Progress,Radio,Select,Space,Spin,Table,Tag } from 'antd';
 import { isAxiosError } from 'axios';
 import { Link } from 'react-router-dom';
+import { appMessage } from '../ui/appFeedback';
 import type { ImageCollection } from '../api/images';
 import { getUploadConfig,getUploadBatches,getUploadBatchFiles,getUploadImages,listUploads,deleteUpload,markUploadBatchFailure,saveUploadBatch,uploadResumable,waitForUploadBatch } from '../api/imageUploads';
 import {associateImages} from '../api/images';
@@ -28,7 +29,7 @@ function ArchiveProgress({progress}:{progress:ArchiveImportProgress}){
   </>;
 }
 export default function ImageUploadDialog({open,initialName,collections,onClose,onImported,onViewCollection,projectId,projectName,taskType,onBusyChange}:{
-  open:boolean;initialName:string;collections:ImageCollection[];onClose:()=>void;onImported:(name:string)=>void|Promise<void>;onViewCollection:(id:string)=>void;
+  open:boolean;initialName:string;collections:ImageCollection[];onClose:()=>void;onImported:(name:string)=>void|Promise<void>;onViewCollection?:(id:string)=>void;
   projectId?:string;projectName?:string;taskType?:string;
   onBusyChange?:(busy:boolean)=>void;
 }){
@@ -48,7 +49,7 @@ export default function ImageUploadDialog({open,initialName,collections,onClose,
   const [admin]=useState(()=>{try{return JSON.parse(localStorage.getItem('user')||'null')?.role==='admin';}catch{return false;}});
   const abort=useRef<AbortController|null>(null),picker=useRef<HTMLInputElement>(null),folder=useRef<HTMLInputElement>(null);
   const history=useRef<HTMLElement>(null);
-  const wasOpen=useRef(false);
+  const wasOpen=useRef(false),wasBusy=useRef(false);
   const recordRequest=useRef(0);
   const refresh=useCallback(async()=>{
     const request=++recordRequest.current;
@@ -182,9 +183,15 @@ export default function ImageUploadDialog({open,initialName,collections,onClose,
         const files=await getUploadBatchFiles(savedBatchId,page,pageSize,controller.signal);
         for(const file of files){
           const index=indices.get(file.file_key);
-          if(index===undefined||rows[index].done)continue;
+          if(index===undefined)continue;
+          indices.delete(file.file_key);
+          if(rows[index].done)continue;
           if(file.status!=='completed'){
             if(!failures.has(index))recordFailure(index,Error(file.error||'上传或入库未完成，请继续上传'));
+            continue;
+          }
+          if(file.upload_id&&!file.result){
+            recordFailure(index,Error('未收到文件处理结果，请重试'));
             continue;
           }
           try{
@@ -198,6 +205,9 @@ export default function ImageUploadDialog({open,initialName,collections,onClose,
             recordFailure(index,error);
           }
         }
+      }
+      for(const index of indices.values()){
+        if(!rows[index].done&&!failures.has(index))recordFailure(index,Error('未收到文件处理结果，请重试'));
       }
       if(failures.size)setError(failures.values().next().value??'');
       else setNotice('所选文件已处理完成，可继续添加文件或关闭窗口');
@@ -228,12 +238,15 @@ export default function ImageUploadDialog({open,initialName,collections,onClose,
     (job.result.queued_count?`；${job.result.queued_count} 张已加入自动处理`:'')+
     (job.result.queue_warning?`；${job.result.queue_warning}`:'');
   const selectedCollection=collections.find(group=>group.name===name.trim());
-  let completed=0,failed=0,imported=0,duplicates=0,filtered=0,invalid=0,added=0,queued=0,annotatedCount=0;
+  let completed=0,unavailable=0,failed=0,imported=0,duplicates=0,filtered=0,invalid=0,added=0,queued=0,annotatedCount=0;
   let totalBytes=0,preparedBytes=0,transferredBytes=0,preparing=false;
   let queueWarning='',importWarning='';
   for(const row of rows){
-    if(row.done)completed++;
-    else if(row.failed)failed++;
+    if(row.done){
+      completed++;
+      // Completed batch entries survive expiry of the detailed upload record.
+      if(!row.result)unavailable++;
+    }else if(row.failed)failed++;
     totalBytes+=row.file.size;
     preparedBytes+=row.done?row.file.size:row.prepared??0;
     transferredBytes+=row.transferred;
@@ -245,9 +258,20 @@ export default function ImageUploadDialog({open,initialName,collections,onClose,
       queueWarning ||=row.result.queue_warning||'';importWarning ||=row.result.errors[0]||(issue?`${issue.filename}：${issue.message||issue.status}`:'');
     }
   }
+  useEffect(()=>{
+    if(wasBusy.current&&!busy&&!open&&rows.length){
+      const target=projectName||name;
+      if(error||failed||unavailable||queueWarning||importWarning||invalid||completed<rows.length)
+        appMessage.warning(`${target} 上传结果需要确认，请重新打开上传窗口查看`,6);
+      else appMessage.info(`${target} 上传已处理，${projectId?'项目新增 '+added:'图片库新增 '+imported} 张`);
+    }
+    wasBusy.current=busy;
+  },[busy,open,rows.length,projectId,projectName,name,error,failed,unavailable,queueWarning,importWarning,invalid,completed,added,imported]);
   const visibleBatch=batches.find(batch=>batch.id===viewBatchId)??batches[0];
   const localBatch=rows.length>0&&visibleBatch?.id===batchId;
-  const savedBatch=batches.find(batch=>batch.id===batchId&&batch.total===rows.length);
+  // Once reconciliation finishes, local failures include missing receipts and failed project associations.
+  const failedLocally=!busy&&failed>0&&completed+failed===rows.length;
+  const savedBatch=failedLocally?undefined:batches.find(batch=>batch.id===batchId&&batch.total===rows.length);
   const progressCompleted=savedBatch?.completed??completed;
   const progressFailed=savedBatch?.failed??failed;
   const processing=savedBatch?.processing??0;
@@ -342,13 +366,15 @@ export default function ImageUploadDialog({open,initialName,collections,onClose,
       <p className="workspace-help" role="status">已完成 {progressCompleted} / {rows.length} 个文件 · 处理中 {processing} · 待处理 {Math.max(0,rows.length-progressCompleted-processing-progressFailed)} · 失败 {progressFailed}
         {archiveProgress&&` · 包内已处理 ${archiveProgress.processed}${archiveProgress.total===null?'':` / ${archiveProgress.total}`} 项`}
       </p>
-      {!!completed&&<p className="workspace-help">
+      {unavailable>0&&<Alert type="warning" showIcon title={`${unavailable} 个文件已完成，但处理明细不可用`}
+        description={`统计只包含有明细的文件，请到${projectId?'项目图片':'图片库'}核对后再决定是否重新上传。`}/>}
+      {completed>unavailable&&<p className="workspace-help">
         {projectId?`项目新增 ${added} 张 · 已入工作流 ${queued} 张`:`图片库新增 ${imported} 张`} · 重复 {duplicates} 张 · 尺寸过滤 {filtered} 张 · 无效 {invalid} 张
         {annotated?` · 导入标注 ${annotatedCount} 张`:''}
       </p>}
       {failed>0&&error&&<Alert type="error" showIcon title={`本批 ${failed} 个文件失败`} description={error}/>}
       {(queueWarning||importWarning)&&<Alert type="warning" showIcon title={queueWarning||importWarning}/>}
-      {!busy&&completed>0&&!imported&&!duplicates&&<Alert type="warning" showIcon title="本批未入库图片"
+      {!busy&&completed>0&&!unavailable&&!imported&&!duplicates&&<Alert type="warning" showIcon title="本批未入库图片"
         description="请查看本批的尺寸过滤和无效数量。若因尺寸不足被过滤，可将本次长边阈值设为 0 后重新上传。"/>}
     </section>}
     <section ref={history} aria-label={projectId?'当前项目上传记录':'图片库上传记录'}>
@@ -372,7 +398,7 @@ export default function ImageUploadDialog({open,initialName,collections,onClose,
         </>},
         {title:'操作',render:(_,job:UploadJob)=>job.can_manage===false?'仅查看':<Space orientation="vertical">
           {job.status==='completed'&&projectId&&!job.result.project_association_complete&&<Button size="small" disabled={busy} onClick={async()=>{setBusy(true);setError('');try{setNotice(projectResult({...job,result:await attachUpload(job)}).slice(1));await onImported(name.trim());}catch(error){setError(error instanceof Error?error.message:'关联项目失败，可重试');}finally{setBusy(false);}}}>添加到当前项目</Button>}
-          {job.status==='completed'&&!projectId&&<Button size="small" onClick={()=>{onViewCollection(job.collection_id);onClose();}}>查看图片集</Button>}
+          {job.status==='completed'&&!projectId&&onViewCollection&&<Button size="small" onClick={()=>{onViewCollection(job.collection_id);onClose();}}>查看图片集</Button>}
           <Button disabled={busy||['pending','processing'].includes(job.status)} danger size="small" onClick={async()=>{try{await deleteUpload(job.id);await refresh();}catch{setError('清除记录失败，请重试');}}}>清除记录</Button>
         </Space>}]} />
     </>}

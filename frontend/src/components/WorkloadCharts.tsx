@@ -2,7 +2,6 @@ import { useState } from 'react';
 import { Card, Col, Empty, Pagination, Row, Segmented, Space, Typography, theme } from 'antd';
 import dayjs from 'dayjs';
 import type { Analytics, ChartEffort } from '../api/analytics';
-import type { Project } from '../api/projects';
 import { duration, hourlyRate } from '../utils/workEffort';
 
 const empty:ChartEffort = {images:0,count:0,measured_count:0,measured_seconds:0,estimated_count:0,estimated_seconds:0};
@@ -78,8 +77,8 @@ function Plot({metric,points,members,daily,active,select}:{
   </div>;
 }
 
-export default function WorkloadCharts({efficiency,projects,range}:{
-  efficiency:Analytics['efficiency']; projects:Project[]; range:[dayjs.Dayjs,dayjs.Dayjs]|null;
+export default function WorkloadCharts({efficiency,range}:{
+  efficiency:Analytics['efficiency']; range:[dayjs.Dayjs,dayjs.Dayjs]|null;
 }) {
   const dates=efficiency.by_date??{}, totals=efficiency.by_project??{};
   const days=Object.keys(dates).sort();
@@ -94,7 +93,6 @@ export default function WorkloadCharts({efficiency,projects,range}:{
   }));
   const pageSize=daily?Math.max(1,Math.min(31,Math.floor(140/Math.max(1,members.length)))):6;
   const projectIds=Object.keys(totals).sort((a,b)=>totals[b].count-totals[a].count);
-  const names=new Map(projects.map(p=>[p.id,p.project_name]));
   const total=daily?length:projectIds.length;
   const offset=(page-1)*pageSize;
   const points=Array.from({length:Math.min(total-offset,pageSize)},(_,i)=>{
@@ -103,7 +101,7 @@ export default function WorkloadCharts({efficiency,projects,range}:{
       return {label,key:label,data:dates[label]??empty};
     }
     const id=projectIds[offset+i];
-    return {key:id,label:names.get(id)??id,data:totals[id]};
+    return {key:id,label:efficiency.project_names?.[id]??id,data:totals[id]};
   });
   const active=selected??(daily?points.length-1:0);
   const turn=(n:number)=>{setPage(n);select(undefined);};

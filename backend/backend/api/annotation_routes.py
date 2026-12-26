@@ -125,7 +125,7 @@ async def list_annotations(asset_id: UUID | None = None, project_id: UUID | None
     if scope=='annotation':conditions.append(in_manual_queue(Annotation.asset_id))
     if project is not None and scope=='annotation':
         project_format=Annotation.has_project_format(project.task_type)
-        if label and label.strip() and kind=='all':
+        if kind=='all' and ((label and label.strip()) or annotation_source=='import_json'):
             conditions.append(or_(project_format,Annotation.annotation_data['import_source']['source'].as_string()=='json_labels'))
         else:
             kind='detection' if project.task_type=='detection' else 'image'
@@ -242,9 +242,8 @@ async def review_annotation(annotation_id: UUID, review_data: AnnotationReview,
     await review(db, annotation, asset, review_data.approved, review_data.review_comment, current_user.id,kind=review_data.kind,
                  claim_token=review_data.claim_token,expected_status=review_data.expected_status,
                  work_session=review_data.work_session)
-    await db.commit()
-    await db.refresh(annotation)
     result = ReviewResult.model_validate(annotation)
+    await db.commit()
     if queue:
         # The decision is durable; a failed hand-off must only retry acquisition.
         try:

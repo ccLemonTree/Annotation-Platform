@@ -455,11 +455,12 @@ async def scoped_image(db,image_id,tenant_id,lock=False):
     return image
 
 @router.get('/{image_id}/content')
-async def get_image_content(image_id:UUID,request:Request,preview:bool=False,tenant_id:int=Depends(get_tenant_id),
+async def get_image_content(image_id:UUID,request:Request,preview:bool=False,thumbnail:bool=False,tenant_id:int=Depends(get_tenant_id),
     db:AsyncSession=Depends(get_db_session),user:User=Depends(get_current_user)):
-    response=await image_content(await scoped_image(db,image_id,tenant_id),preview=preview,max_edge=480,if_none_match=request.headers.get("if-none-match"))
+    image=await scoped_image(db,image_id,tenant_id)
+    db.expunge(image)
     await db.rollback()
-    return response
+    return await image_content(image,preview=preview,max_edge=480,thumbnail=thumbnail,if_none_match=request.headers.get("if-none-match"))
 
 @router.delete('/{image_id}',status_code=204)
 async def delete_image(image_id:UUID,tenant_id:int=Depends(get_tenant_id),

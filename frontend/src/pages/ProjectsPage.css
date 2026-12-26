@@ -22,7 +22,8 @@
   grid-template-columns: repeat(auto-fill, minmax(min(100%, 310px), 1fr));
   gap: 16px;
 }
-.project-card { min-width: 0; }
+.project-card { min-width: 0; position: relative; }
+.project-card .project-card-actions { position: absolute; inset-block-start: 15px; inset-inline-end: 12px; }
 .project-card-link {
   display: flex;
   flex-direction: column;
@@ -45,6 +46,7 @@
   align-items: center;
 }
 .project-card-meta {
+  padding-inline-end: 36px;
   justify-content: space-between;
   gap: 8px;
   color: var(--ui-muted);

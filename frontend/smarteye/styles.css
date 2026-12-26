@@ -1,7 +1,7 @@
 .smarteye-app { height: 100dvh; display: flex; flex-direction: column; background: var(--ui-background); color: var(--ui-text); }
 .smarteye-body { flex: 1; min-height: 0; }
 .smarteye-layout { height: 100%; display: flex; flex-direction: column; }
-.smarteye-navigation { flex-shrink: 0; background: var(--ui-surface); }
+.smarteye-navigation { flex-shrink: 0; background: var(--ui-surface); overflow-x: clip; }
 .smarteye-navigation .ant-menu { padding: 0 12px; }
 .smarteye-navigation .ant-menu-horizontal { line-height: 48px; }
 .smarteye-content { min-height: 0; }

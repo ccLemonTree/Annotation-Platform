@@ -139,6 +139,8 @@ async def test_chart_project_and_local_day_scope(analytics_client, auth_headers,
     result = chart(utc_offset_minutes=480).json()['efficiency']
     days, projects = result['by_date'], result['by_project']
     assert set(projects) == {str(test_asset.project_id), str(second.id)}
+    assert set(result['project_names']) == set(projects)
+    assert result['project_names'][str(second.id)] == '第二项目'
     assert projects[str(test_asset.project_id)]['images'] == 1
     assert projects[str(test_asset.project_id)]['count'] == 2
     assert projects[str(second.id)]['images'] == 0
@@ -308,6 +310,20 @@ def test_auth_and_tenant_scope(analytics_client, auth_headers, test_asset, other
     assert analytics_client.post('/api/analytics/activity', headers=auth_headers,
         json=heartbeat(test_asset, project_id=str(other_project.id))).status_code == 404
     assert summary(analytics_client, auth_headers, test_asset.project_id)['quality']['total'] == 0
+
+
+def test_switch_heartbeat_limits_round_trips(analytics_client,auth_headers,test_asset,test_engine):
+    sql=[]
+    def capture(conn,cursor,statement,params,context,many):
+        if statement.strip().upper()!='BEGIN':
+            sql.append(statement)
+    event.listen(test_engine.sync_engine,'before_cursor_execute',capture)
+    try:
+        result=analytics_client.post('/api/analytics/activity',headers=auth_headers,json=heartbeat(test_asset))
+        assert result.status_code==200 and not result.json()['duplicate']
+        assert len(sql)<=3  # auth, authorized asset and duplicate check, idempotent insert
+    finally:
+        event.remove(test_engine.sync_engine,'before_cursor_execute',capture)
 
 
 @pytest.mark.asyncio

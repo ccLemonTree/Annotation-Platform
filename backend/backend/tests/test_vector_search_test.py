@@ -3,6 +3,14 @@ def test_vector_test_catalog_is_a_separate_authenticated_route(client):
     assert response.status_code in (401, 403)
 
 
+def test_vector_dataset_shares_project_names(client, auth_headers, test_project):
+    path = '/api/vector-test/datasets'
+    response = client.post(path, headers=auth_headers, json={'name': ' 向量样例 '})
+    assert response.status_code == 201 and response.json()['name'] == '向量样例'
+    assert client.post('/api/projects', headers=auth_headers, json={'project_name': '向量样例'}).status_code == 400
+    assert client.post(path, headers=auth_headers, json={'name': test_project.project_name}).status_code == 409
+
+
 async def test_project_vector_test_upload_stays_out_of_business_images(
     client, auth_headers, test_engine, test_db, test_project, test_asset, monkeypatch
 ):
@@ -56,11 +64,14 @@ async def test_project_vector_test_upload_stays_out_of_business_images(
     assert client.get(schedule_url, headers=auth_headers).json()['data'] == []
     plans = client.get(f'{schedule_url}?vector_test=1&project_id={test_project.id}', headers=auth_headers).json()['data']
     assert [plan['sched_id'] for plan in plans] == [schedule.json()['data']['sched_id']]
+    assert plans[0]['project_name'] == test_project.project_name
 
     capture = BytesIO()
     Image.new('RGB', (20, 20), 'red').save(capture, 'PNG')
     owner = device_capture._get(plans[0]['sched_id'])['owner']
     worker.create('test-capture', 'device-capture', {'status': 'running'}, owner)
+    tasks = client.get('/api/smarteye/tasks', headers=auth_headers).json()['data']
+    assert next(task for task in tasks if task['task_id']=='test-capture')['project_name'] == test_project.project_name
     key = await asyncio.to_thread(worker.save_image, 'test-capture', worker.root/'smarteye'/'test-capture'/'capture.png', capture.getvalue(),
         1, device_info=dict(plat_id='test', device_id='p1', device_name='测试摄像机'))
     assert key.startswith(f'vector-test/{test_project.id}/originals/')

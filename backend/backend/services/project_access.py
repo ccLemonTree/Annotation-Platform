@@ -1,6 +1,14 @@
 """Project membership shared by annotation reads and writes."""
-from sqlalchemy import select, true
+from sqlalchemy import func, select, true
 from models import Project, Asset, ProjectMember, LibraryImage
+
+
+async def project_name_exists(db, tenant_id, name):
+    # Project creation, renaming and vector test datasets share the same namespace.
+    if db.get_bind().dialect.name == 'postgresql':
+        await db.execute(select(func.pg_advisory_xact_lock(func.hashtext(f'project-name:{tenant_id}:{name}'))))
+    existing = select(Project.id).where(Project.tenant_id == tenant_id, func.trim(Project.project_name) == name)
+    return await db.scalar(existing.limit(1)) is not None
 
 
 def project_condition(db):

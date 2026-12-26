@@ -11,7 +11,7 @@ from sqlalchemy import insert,text
 from sqlalchemy.engine import make_url
 from sqlalchemy.ext.asyncio import create_async_engine,async_sessionmaker
 from sqlalchemy.pool import NullPool
-from models import Base,Tenant,User,LibraryImage,ImageCollection,ImageCollectionMember,ImageIngestSettings,Project,Asset
+from models import User,LibraryImage,Project,Asset
 from config.settings import settings
 from database import get_db_session
 from services.auth import create_access_token
@@ -30,15 +30,15 @@ async def test_012_and_real_http_resume(tmp_path,monkeypatch,mock_image_data):
         with admin.cursor() as cursor:cursor.execute(sql.SQL('CREATE DATABASE {}').format(sql.Identifier(name)))
         created=True
         engine=create_async_engine(make_url(settings.DATABASE_URL).set(database=name),poolclass=NullPool)
-        async with engine.begin() as connection:
-            await connection.run_sync(lambda c:Base.metadata.create_all(c,tables=[Tenant.__table__,User.__table__,LibraryImage.__table__,ImageCollection.__table__,ImageCollectionMember.__table__,ImageIngestSettings.__table__,Project.__table__,Asset.__table__]))
-            await connection.execute(text('ALTER TABLE images DROP COLUMN imported_annotation'))
-            await connection.execute(insert(Tenant).values(id=1,tenant_name='isolated'))
-            await connection.execute(insert(User).values(id=1,tenant_id=1,username='isolated',email='isolated@test.local',password_hash='not-a-login-password',role='admin',is_active=True))
         monkeypatch.setattr(settings,'DB_NAME',name)
         cfg=Config(str(Path(__file__).resolve().parents[1]/'alembic.ini'))
         cfg.set_main_option('script_location',str(Path(__file__).resolve().parents[1]/'alembic'))
-        await asyncio.to_thread(command.stamp,cfg,'011');await asyncio.to_thread(command.upgrade,cfg,'head')
+        await asyncio.to_thread(command.upgrade,cfg,'011')
+        async with engine.begin() as connection:
+            await connection.execute(text('ALTER TABLE images DROP COLUMN IF EXISTS imported_annotation'))
+            await connection.execute(text("INSERT INTO tenants (id,tenant_name) VALUES (1,'isolated')"))
+            await connection.execute(insert(User).values(id=1,tenant_id=1,username='isolated',email='isolated@test.local',password_hash='not-a-login-password',role='admin',is_active=True))
+        await asyncio.to_thread(command.upgrade,cfg,'head')
         monkeypatch.setattr(settings,'STORAGE_TYPE','local');monkeypatch.setattr(settings,'STORAGE_LOCAL_PATH',str(tmp_path/'storage'))
         monkeypatch.setattr(uploads,'CHUNK_SIZE',128);reset_storage()
         sessions=async_sessionmaker(engine,expire_on_commit=False)

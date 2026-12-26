@@ -1,4 +1,4 @@
-import {useEffect,useRef,useState} from 'react';
+import {useEffect,useEffectEvent,useRef,useState} from 'react';
 import {Alert,Button,Checkbox,Drawer,Form,Input,InputNumber,Modal,Popconfirm,Progress,Select,Space,Table,Tag,TreeSelect} from 'antd';
 import {appMessage} from '../../src/ui/appFeedback';
 import {getImageCollections,type ImageCollection,type SceneGroup} from '../../src/api/images';
@@ -9,8 +9,9 @@ import CreateProjectDialog from './CreateProjectDialog';
 import DeviceSceneSettings from './DeviceSceneSettings';
 import CaptchaModelButton from './CaptchaModelButton';
 import ImagePreview from './ImagePreview';
-import {openProjectAutomation,withCreatedProjects} from '../projectActions';
-import {allProjects,deviceKey,managementApi,sceneStatuses,taskKinds,taskStatuses,type CaptureSchedule,type Device,type ManagedPlatform,type ManagementTask} from '../managementApi';
+import {openProjectAutomation} from '../projectActions';
+import ProjectSearchSelect from '../../src/components/ProjectSearchSelect';
+import {deviceKey,managementApi,sceneStatuses,taskKinds,taskStatuses,type CaptureSchedule,type Device,type ManagedPlatform,type ManagementTask} from '../managementApi';
 
 const isRefresh=(task:ManagementTask)=>task.kind==='device-scenes'&&!!task.request?.capture;
 const running=(task:ManagementTask)=>['pending','running','processing'].includes(task.status);
@@ -25,7 +26,7 @@ export default function DeviceCapturePage(){
   const params=new URLSearchParams(location.search);
   const initialProject=params.get('project_id')||undefined;
   const vectorTest=!!initialProject&&params.get('vector_test')==='1';
-  const [platforms,setPlatforms]=useState<ManagedPlatform[]>([]),[projects,setProjects]=useState<Project[]>([]),[collections,setCollections]=useState<ImageCollection[]>([]);
+  const [platforms,setPlatforms]=useState<ManagedPlatform[]>([]),[collections,setCollections]=useState<ImageCollection[]>([]);
   const [rows,setRows]=useState<Device[]>([]),[total,setTotal]=useState(0),[selected,setSelected]=useState<Device[]>([]);
   const [filters,setFilters]=useState({platform_id:'',q:'',scene:[] as string[],camera_position:[] as string[],scene_match:'any',scene_status:'',has_image:'',page:1,page_size:20});
   const [scenes,setScenes]=useState<string[]>([]),[classificationEnabled,setClassificationEnabled]=useState(false);
@@ -45,9 +46,9 @@ export default function DeviceCapturePage(){
   const [creatingProject,setCreatingProject]=useState(false);
   const [previewUrl,setPreviewUrl]=useState<string|null>(null);
   const [onlineOnly,setOnlineOnly]=useState(false),[sceneSettingsOpen,setSceneSettingsOpen]=useState(false);
-  const createdProjects=useRef<Project[]>([]);
+  const [filteredProject,setFilteredProject]=useState<Project>();
   const [form]=Form.useForm();
-  const taskSnapshot=useRef('');
+  const deviceRequest=useRef(0);
   const report=(error:unknown)=>setError(error instanceof Error?error.message:String(error));
   const deviceQuery=()=>new URLSearchParams(Object.entries(filters).flatMap(([key,value])=>Array.isArray(value)?value.map(item=>[key,item]):[[key,String(value)]]));
   const selectionScope=JSON.stringify([onlineOnly,Object.entries(filters).filter(([key])=>key!=='page'&&key!=='page_size')]);
@@ -55,7 +56,16 @@ export default function DeviceCapturePage(){
   useEffect(()=>()=>{selectionVersion.current++;},[]);
   const loadPlatforms=async()=>setPlatforms(await managementApi<ManagedPlatform[]>('/managed-platforms'));
   useEffect(()=>{if(onlineOnly&&filters.platform_id&&!platforms.some(platform=>platform.plat_id===filters.platform_id&&platform.state==='1'&&platform.connection_status==='online'))setFilters(previous=>({...previous,platform_id:'',page:1}));},[onlineOnly,platforms,filters.platform_id]);
-  const loadDevices=async()=>{setLoading(true);try{const data=await managementApi<{items:Device[];total:number}>(`/devices?${deviceQuery()}`);setRows(data.items);setTotal(data.total);}catch(error){report(error);}finally{setLoading(false);}};
+  const loadDevices=async()=>{
+    const request=++deviceRequest.current;
+    setLoading(true);
+    try{
+      const data=await managementApi<{items:Device[];total:number}>(`/devices?${deviceQuery()}`);
+      if(request!==deviceRequest.current)return;
+      setRows(data.items);setTotal(data.total);
+    }catch(error){if(request===deviceRequest.current)report(error);}
+    finally{if(request===deviceRequest.current)setLoading(false);}
+  };
   const loadTasks=async()=>{
     const path='/device-capture/schedules'+(vectorTest?`?vector_test=1&project_id=${encodeURIComponent(initialProject)}`:'');
     const [nextSchedules,nextTasks]=await Promise.all([managementApi<CaptureSchedule[]>(path),managementApi<ManagementTask[]>('/tasks')]);
@@ -69,21 +79,30 @@ export default function DeviceCapturePage(){
     return visible;
   };
   useEffect(()=>{
-    void Promise.all([managementApi<ManagedPlatform[]>('/managed-platforms'),allProjects(),getImageCollections(),managementApi<{scenes:string[];scene_groups?:SceneGroup[];classification_enabled:boolean}>('/device-scenes/config')]).then(([platforms,projects,collections,config])=>{setPlatforms(platforms);setProjects(withCreatedProjects(projects,createdProjects.current));setCollections(collections);setScenes(config.scenes);setSceneGroups(configSceneGroups(config));setClassificationEnabled(config.classification_enabled);}).catch(report);
+    void Promise.all([managementApi<ManagedPlatform[]>('/managed-platforms'),getImageCollections(),managementApi<{scenes:string[];scene_groups?:SceneGroup[];classification_enabled:boolean}>('/device-scenes/config')]).then(([platforms,collections,config])=>{setPlatforms(platforms);setCollections(collections);setScenes(config.scenes);setSceneGroups(configSceneGroups(config));setClassificationEnabled(config.classification_enabled);}).catch(report);
   },[]);
+  const refreshDevices=useEffectEvent(loadDevices);
+  const refreshTasks=useEffectEvent(loadTasks);
+  useEffect(()=>{void refreshDevices();},[filters]);
   useEffect(()=>{
-    let active=true;
-    const refresh=()=>{void allProjects().then(items=>{if(active)setProjects(withCreatedProjects(items,createdProjects.current));}).catch(error=>{if(active)report(error);});};
-    window.addEventListener('smarteye:projects-updated',refresh);
-    return()=>{active=false;window.removeEventListener('smarteye:projects-updated',refresh);};
-  },[]);
-  useEffect(()=>{void loadDevices();},[filters]);
-  useEffect(()=>{
-    let active=true;
-    const refresh=async()=>{try{const items=await loadTasks();const snapshot=JSON.stringify(items.filter(task=>task.kind in taskKinds).map(task=>[task.task_id,task.status,task.progress,task.message]));if(active&&snapshot!==taskSnapshot.current){taskSnapshot.current=snapshot;await loadDevices();const platforms=await managementApi<ManagedPlatform[]>('/managed-platforms');if(active)setPlatforms(platforms);}}catch(error){if(active)report(error);}};
-    void refresh();const timer=setInterval(()=>{void refresh();},4000);
+    let active=true, running=false, previous:string|undefined;
+    const refresh=async()=>{
+      if(running)return;
+      running=true;
+      try{
+        const items=await refreshTasks();
+        if(!active)return;
+        const snapshot=JSON.stringify(items.map(task=>[task.task_id,task.status,task.progress,task.message]));
+        const changed=previous!==undefined&&snapshot!==previous;
+        previous=snapshot;
+        if(changed)await Promise.all([refreshDevices(),loadPlatforms()]);
+      }catch(error){if(active)report(error);}
+      finally{running=false;}
+    };
+    void refresh();
+    const timer=setInterval(()=>{void refresh();},4000);
     return()=>{active=false;clearInterval(timer);};
-  },[filters]);
+  },[]);
   const execute=async(path:string,method='POST',body?:unknown,captureLabel?:string)=>{
     setSubmitting(captureLabel||'');
     setBusy(true);setError('');
@@ -148,7 +167,8 @@ export default function DeviceCapturePage(){
     finally{setBusy(false);}
   };
   const updateFilter=(key:keyof typeof filters,value:string)=>{setFilters(previous=>({...previous,[key]:value,page:1}));};
-  const projectName=(id?:string)=>id?projects.find(project=>project.id===id)?.project_name||id:'仅入图片库';
+  const projectName=(row:CaptureSchedule|ManagementTask)=>row.project_id?row.project_name||row.project_id:'仅入图片库';
+  const canAutomate=filteredProject?.id===projectFilter&&filteredProject?.task_type==='detection';
   const representativeUrl=(device:Device)=>`/api/smarteye/devices/${encodeURIComponent(device.plat_id)}/${encodeURIComponent(device.device_id)}/preview${device.representative_checked_at?`?v=${encodeURIComponent(device.representative_checked_at)}`:''}`;
   const onlinePlatforms=platforms.filter(platform=>platform.state==='1'&&platform.connection_status==='online');
   const visiblePlatforms=onlineOnly?onlinePlatforms:platforms;
@@ -207,7 +227,7 @@ export default function DeviceCapturePage(){
     <Space wrap style={{marginBottom:16}}>
       <Checkbox checked={onlineOnly} onChange={event=>{setOnlineOnly(event.target.checked);if(event.target.checked&&!onlinePlatforms.some(platform=>platform.plat_id===filters.platform_id))updateFilter('platform_id','');}}>仅在线平台</Checkbox>
       <Select aria-label="设备平台" placeholder={onlineOnly?'全部在线平台':'全部平台'} allowClear showSearch optionFilterProp="label" style={{width:200}} value={filters.platform_id||undefined} onChange={value=>updateFilter('platform_id',value||'')} options={visiblePlatforms.map(platform=>({value:platform.plat_id,label:`${platform.platform_name}（${platform.connection_status==='online'?'在线':'未连接'}）`}))}/>
-      <Input.Search aria-label="搜索设备" placeholder="设备名称或ID" onSearch={value=>updateFilter('q',value)} style={{width:220}}/>
+      <Input.Search aria-label="搜索设备" placeholder="设备名称或ID" allowClear onSearch={value=>updateFilter('q',value.trim())} style={{width:220}}/>
       <TreeSelect aria-label="设备场景" placeholder="业务场景（可多选）" multiple allowClear showSearch treeDefaultExpandAll treeNodeFilterProp="label" treeNodeLabelProp="label" maxTagCount="responsive" style={{width:240}} value={filters.scene} onChange={scene=>{setSelected([]);setFilters(previous=>({...previous,scene,page:1}));}} treeData={sceneTree(businessGroups,businessScenes)}/>
       <Select aria-label="摄像机位" placeholder="全部摄像机位" mode="multiple" allowClear style={{width:220}} value={filters.camera_position}
         options={cameraScenes.map(scene=>({value:scene,label:scene}))} onChange={camera_position=>setFilters(previous=>({...previous,camera_position,page:1}))}/>
@@ -266,14 +286,14 @@ export default function DeviceCapturePage(){
         {title:'分类状态',render:(_,row)=>{const status=sceneResultStatus(row.scene_status,row.scene_labels);return <Space direction="vertical" size={0}><Tag color={status==='failed'?'error':status==='completed'?'success':status==='unmatched'?'warning':'default'}>{sceneStatuses[status]||status}</Tag>{row.scene_source==='manual'?'人工修正':row.scene_source==='auto'?(row.scene_basis==='image'?'按抓图':'按设备名'):'—'}{status==='unmatched'&&<small>已处理，但未命中候选场景；可重新分类或人工修正。</small>}{row.scene_error&&<span>{row.scene_error}</span>}</Space>;}},
         ...(!vectorTest?[{title:'操作',width:240,render:(_:unknown,row:Device)=><Space wrap>{captureButtons(row)}<Button size="small" onClick={()=>{setEditingScene(row);setManualScenes(row.scene_labels||[]);}}>修正场景</Button>{row.scene_status==='failed'&&row.scene_source!=='manual'&&<Button size="small" disabled={!classificationEnabled||busy} onClick={()=>execute('/devices/classify','POST',{devices:[{plat_id:row.plat_id,device_id:row.device_id}],only_failed:true})}>重跑分类</Button>}</Space>}]:[]),
       ]}/>
-    <Space wrap style={{margin:'24px 0 12px'}}><h2>定时拉图任务</h2>{!vectorTest&&<><Select aria-label="按项目筛选拉图任务" placeholder="全部项目" allowClear showSearch optionFilterProp="label" style={{width:240}} value={projectFilter} onChange={setProjectFilter} options={projects.map(project=>({value:project.id,label:project.project_name}))}/>
+    <Space wrap style={{margin:'24px 0 12px'}}><h2>定时拉图任务</h2>{!vectorTest&&<><ProjectSearchSelect aria-label="按项目筛选拉图任务" placeholder="全部项目" allowClear style={{width:240}} value={projectFilter} onChange={setProjectFilter} onProject={setFilteredProject}/>
       <Button onClick={()=>setCreatingProject(true)}>新建项目</Button>
-      <Button disabled={projects.find(project=>project.id===projectFilter)?.task_type!=='detection'} title="请选择检测项目后进行预标注与AI审核" onClick={()=>{if(projectFilter&&projects.find(project=>project.id===projectFilter)?.task_type==='detection')openProjectAutomation(projectFilter);}}>预标注与AI审核</Button></>}
+      <Button disabled={!canAutomate} title="请选择检测项目后进行预标注与AI审核" onClick={()=>{if(projectFilter&&canAutomate)openProjectAutomation(projectFilter);}}>预标注与AI审核</Button></>}
     </Space>
-    {creatingProject&&<CreateProjectDialog onClose={()=>setCreatingProject(false)} onCreated={project=>{createdProjects.current=[project,...createdProjects.current];setProjects(previous=>[project,...previous.filter(item=>item.id!==project.id)]);setProjectFilter(project.id);setCreatingProject(false);window.dispatchEvent(new CustomEvent('smarteye:projects-updated',{detail:project}));}}/>}
+    {creatingProject&&<CreateProjectDialog onClose={()=>setCreatingProject(false)} onCreated={project=>{setFilteredProject(project);setProjectFilter(project.id);setCreatingProject(false);}}/>}
     <Table<CaptureSchedule> rowKey="sched_id" dataSource={schedules.filter(schedule=>!projectFilter||schedule.project_id===projectFilter)} scroll={{x:1200}} columns={[
       {title:'名称',dataIndex:'name'}, {title:'设备数',render:(_,row)=>row.devices.length},
-      {title:'关联项目',render:(_,row)=>projectName(row.project_id)},
+      {title:'关联项目',render:(_,row)=>projectName(row)},
       {title:'入库位置',render:(_,row)=>vectorTest?'向量检索测试':collections.find(group=>group.id===row.collection_id)?.name||row.collection_id||'按平台归类'},
       {title:'间隔',render:(_,row)=>`${row.interval_seconds??row.interval_minutes*60} 秒`},
       {title:'状态',render:(_,row)=><Space direction="vertical" size={0}><Tag color={row.running?'processing':row.enabled?'success':'default'}>{row.running?'拉取中':row.enabled?'已启用':'已暂停'}</Tag>{row.enabled&&!row.running&&row.next_run&&<small>下次：{new Date(row.next_run*1000).toLocaleString('zh-CN')}</small>}{row.last_run&&<small>上次：{new Date(row.last_run*1000).toLocaleString('zh-CN')}</small>}{row.last_error&&<span>{[...new Set(row.last_error.split('; '))].join('；')}</span>}</Space>},
@@ -310,7 +330,7 @@ export default function DeviceCapturePage(){
       {title:'开始时间',width:180,render:(_,row)=>row.created_at?new Date(row.created_at).toLocaleString('zh-CN'):'旧记录未记录时间'},
       {title:'执行内容',render:(_,row)=>isRefresh(row)?row.name:<div>{taskKinds[row.kind]}{row.name&&<small style={{display:'block'}}>{row.name}</small>}</div>},
       {title:'状态',render:(_,row)=><Tag color={row.status==='failed'?'error':row.status==='completed'?'success':['running','processing'].includes(row.status)?'processing':'default'}>{taskStatuses[row.status]||row.status}</Tag>},
-      {title:'作用范围',render:(_,row)=>row.check_task_id?'跨项目':row.kind==='device-capture'?projectName(row.project_id):'共享设备（跨项目）'},
+      {title:'作用范围',render:(_,row)=>row.check_task_id?'跨项目':row.kind==='device-capture'?projectName(row):'共享设备（跨项目）'},
       {title:'处理摘要',width:360,render:(_,row)=><div style={{whiteSpace:'normal'}}>{taskSummary(row)}{row.progress!==undefined&&['device-sync','device-scenes'].includes(row.kind)&&<Progress aria-label="执行记录进度" percent={isRefresh(row)?refreshCount(row).percent:row.progress} size="small" status={row.status==='failed'?'exception':['pending','running','processing'].includes(row.status)?'active':'normal'}/>} {['pending','running','processing'].includes(row.status)&&<small style={{display:'block'}}>{isRefresh(row)?'抓图任务进行中':row.kind==='device-scenes'?'分类进行中':`进度 ${row.progress||0}%`}</small>}</div>},
       {title:'操作',render:(_,row)=>['pending','running','processing'].includes(row.status)?<Button disabled={busy} size="small" onClick={event=>{event.stopPropagation();void execute(`/tasks/${encodeURIComponent(row.task_id)}/cancel`);}}>停止执行</Button>:'—'},
     ]}/>
@@ -322,7 +342,7 @@ export default function DeviceCapturePage(){
         <Form.Item name="name" label="任务名称" rules={[{required:true,whitespace:true,max:160}]}><Input maxLength={160}/></Form.Item>
         <Form.Item name="interval_seconds" label="拉取间隔（秒）" extra="每轮完成后等待此间隔再拉取，同一计划不重叠执行。" rules={[{required:true,type:'number',min:1,max:31536000}]}><InputNumber min={1} max={31536000} precision={0}/></Form.Item>
         {vectorTest?<p>入库位置为当前项目的向量检索测试区。</p>:<>
-          <Form.Item name="project_id" label="关联标注项目" extra="选择项目后默认使用项目同名图片集，新增图片自动关联此项目。"><Select aria-label="关联标注项目" allowClear showSearch optionFilterProp="label" options={projects.map(project=>({value:project.id,label:project.project_name}))}/></Form.Item>
+          <Form.Item name="project_id" label="关联标注项目" extra="选择项目后默认使用项目同名图片集，新增图片自动关联此项目。"><ProjectSearchSelect aria-label="关联标注项目" allowClear/></Form.Item>
           <Form.Item name="collection_id" label="目标图片集"><Select aria-label="定时拉图图片集" allowClear showSearch optionFilterProp="label" placeholder="默认使用关联项目名" options={collections.map(group=>({value:group.id,label:group.name}))}/></Form.Item>
         </>}
         <Form.Item name="min_long_edge" label="最小图片长边（像素）" extra={vectorTest?'留空或填 0 时不限制图片尺寸。':'留空使用默认入库规则，0 不限制图片尺寸。'}><InputNumber min={0} max={32768} precision={0}/></Form.Item>

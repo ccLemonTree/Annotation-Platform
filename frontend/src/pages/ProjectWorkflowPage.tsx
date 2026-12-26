@@ -39,6 +39,9 @@ export default function ProjectWorkflowPage({stage}:{stage:'deliver'|'test'|'cap
   if(!project||project.id!==projectId)return <Spin/>;
   if(stage==='test')return <>
     <ProjectWorkflow project={project} active="test"/>
+    {project.task_type==='classification'&&<Alert type="info" showIcon title="图片分类项目仅提供向量检索测试"
+      description="这里使用单独上传或采集的测试图片，无法计算分类准确率。"
+      action={<Link to={`/projects/${project.id}/deliver`}>返回导出与训练</Link>} style={{marginBottom:16}}/>}
     <Suspense fallback={<div role="status"><Spin /> 正在加载测试与评估…</div>}><ModelPreviewPage key={project.id} embeddedProject={project}/></Suspense>
   </>;
   return <>

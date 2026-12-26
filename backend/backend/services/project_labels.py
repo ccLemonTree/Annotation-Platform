@@ -6,13 +6,12 @@ from sqlalchemy.dialects.postgresql import JSONB
 from models import Asset, Annotation, Project, AnnotationEvent
 from services.annotations import IMAGE_FIELDS, save_annotation, validate_image_annotation
 from services.annotation_scope import eligible_assets
-from services.image_library import iter_id_conditions
 from api.asset_routes import scoped_project
 
 
-async def project_used_labels(db, project, *, crops_only: bool | None = None) -> list[str]:
+def _annotation_labels(db, project, crops_only):
     use_crops = ((project.label_schema or {}).get('annotation_scope') == 'crops') if crops_only is None else crops_only
-    base = select(Annotation.annotation_data.label('data')).where(
+    base = select(Annotation.asset_id, Annotation.annotation_data.label('data')).where(
         Annotation.project_id == project.id,
         Annotation.is_latest.is_(True),
     )
@@ -29,7 +28,7 @@ async def project_used_labels(db, project, *, crops_only: bool | None = None) ->
         box_json = cast(box_elems.c.value, JSONB)
         box_label = box_json['label'].as_string()
         q_boxes = (
-            select(box_label.label('label'))
+            select(latest.c.asset_id, box_label.label('label'))
             .select_from(latest.join(box_elems, true()))
             .where(box_json['yolo_class_id'].as_string().is_(None), box_label.is_not(None), box_label != '')
         )
@@ -39,7 +38,7 @@ async def project_used_labels(db, project, *, crops_only: bool | None = None) ->
         )
         lbl_elems = func.jsonb_array_elements_text(labels_arr).table_valued('value')
         q_labels = (
-            select(lbl_elems.c.value.label('label'))
+            select(latest.c.asset_id, lbl_elems.c.value.label('label'))
             .select_from(latest.join(lbl_elems, true()))
             .where(lbl_elems.c.value.is_not(None), lbl_elems.c.value != '')
         )
@@ -52,7 +51,7 @@ async def project_used_labels(db, project, *, crops_only: bool | None = None) ->
         box_label = func.json_extract(box_elems.c.value, '$.label')
         yolo_cid = func.json_extract(box_elems.c.value, '$.yolo_class_id')
         q_boxes = (
-            select(box_label.label('label'))
+            select(latest.c.asset_id, box_label.label('label'))
             .select_from(latest.join(box_elems, true()))
             .where(yolo_cid.is_(None), box_label.is_not(None), box_label != '')
         )
@@ -62,12 +61,16 @@ async def project_used_labels(db, project, *, crops_only: bool | None = None) ->
         )
         lbl_elems = func.json_each(labels_src, '$.labels').table_valued('value')
         q_labels = (
-            select(lbl_elems.c.value.label('label'))
+            select(latest.c.asset_id, lbl_elems.c.value.label('label'))
             .select_from(latest.join(lbl_elems, true()))
             .where(lbl_elems.c.value.is_not(None), lbl_elems.c.value != '')
         )
-    combined = q_boxes.union(q_labels).subquery()
-    rows = (await db.scalars(select(combined.c.label).order_by(combined.c.label))).all()
+    return q_boxes.union_all(q_labels).subquery()
+
+
+async def project_used_labels(db, project, *, crops_only: bool | None = None) -> list[str]:
+    combined = _annotation_labels(db, project, crops_only)
+    rows = (await db.scalars(select(combined.c.label).distinct().order_by(combined.c.label))).all()
     return [str(item) for item in rows if isinstance(item, str) and item]
 
 
@@ -239,18 +242,31 @@ async def remove_project_label(db,project_id,user,request):
     return summary
 
 async def sync_project_labels(db, project, request, user_id):
-    # Lock only the Project row; concurrent annotation writers acquire KEY SHARE on Project and block cleanly.
-    project = await db.scalar(select(Project).where(Project.id == project.id)
-        .with_for_update().execution_options(populate_existing=True))
-    if 'base_label_schema' in request.model_fields_set and request.base_label_schema != project.label_schema:
-        raise HTTPException(409, '项目类别配置已更新，请重新打开编辑窗口')
     mapping = request.label_renames
     if mapping and 'base_label_schema' not in request.model_fields_set:
         raise HTTPException(400, '类别重命名需要原项目配置')
+    crops_scope = (request.label_schema or {}).get('annotation_scope') == 'crops'
+    by_id = {}
+    if mapping:
+        # Writers lock assets before the project. Never wait for an asset while holding the project lock.
+        labels_in_use = _annotation_labels(db, project, crops_scope)
+        if db.get_bind().dialect.name == 'postgresql':
+            sources = select(func.jsonb_object_keys(literal(mapping, type_=JSONB)))
+        else:
+            sources = select(func.json_each(json.dumps(mapping)).table_valued('key').c.key)
+        affected = select(labels_in_use.c.asset_id).where(labels_in_use.c.label.in_(sources))
+        targets = select(Asset).where(Asset.project_id == project.id, Asset.id.in_(affected))
+        rows = await db.scalars(targets.order_by(Asset.id).with_for_update(of=Asset).execution_options(populate_existing=True))
+        by_id = {row.id: row for row in rows}
+    project = await db.scalar(select(Project).where(Project.id == project.id)
+        .with_for_update().execution_options(populate_existing=True))
+    if project is None:
+        raise HTTPException(404, '项目不存在')
+    if 'base_label_schema' in request.model_fields_set and request.base_label_schema != project.label_schema:
+        raise HTTPException(409, '项目类别配置已更新，请重新打开编辑窗口')
     if mapping and project.task_type not in ('detection','classification','caption','vector'):
         raise HTTPException(400, '当前类别同步仅支持检测项目')
     labels = (request.label_schema or {}).get('labels', [])
-    crops_scope = (request.label_schema or {}).get('annotation_scope') == 'crops'
     if not mapping and project.task_type == 'detection':
         used = set(await project_used_labels(db, project, crops_only=crops_scope))
         if any(label not in labels for label in used):
@@ -289,21 +305,18 @@ async def sync_project_labels(db, project, request, user_id):
     for annotation in current:
         boxes = annotation.annotation_data.get('boxes', [])
         image_labels = annotation.annotation_data.get('labels', [])
-        if not any(mapping.get(box['label'], box['label']) != box['label'] for box in boxes) and not any(mapping.get(label, label) != label for label in image_labels):
+        if not any('yolo_class_id' not in box and mapping.get(box['label'], box['label']) != box['label'] for box in boxes) and not any(mapping.get(label, label) != label for label in image_labels):
             continue
         to_update.append(annotation)
-    by_id = {}
-    if to_update:
-        for cond in iter_id_conditions(db, Asset.id, sorted({a.asset_id for a in to_update})):
-            for asset in (await db.scalars(select(Asset).where(cond).order_by(Asset.id).with_for_update().execution_options(populate_existing=True))).all():
-                by_id[asset.id] = asset
+    if any(annotation.asset_id not in by_id for annotation in to_update):
+        raise HTTPException(409, '标注已变化，请刷新后重新同步类别')
     changed = 0
     for annotation in to_update:
         boxes = annotation.annotation_data.get('boxes', [])
         image_labels = annotation.annotation_data.get('labels', [])
         data = {**annotation.annotation_data}
         if 'boxes' in data:
-            data['boxes'] = [{**box, 'label': mapping.get(box['label'], box['label'])} for box in boxes]
+            data['boxes'] = [box if 'yolo_class_id' in box else {**box, 'label': mapping.get(box['label'], box['label'])} for box in boxes]
         if 'labels' in data:
             data['labels'] = list(dict.fromkeys(mapping.get(label, label) for label in image_labels))
         await save_annotation(db, by_id[annotation.asset_id], data, annotation.version, user_id)

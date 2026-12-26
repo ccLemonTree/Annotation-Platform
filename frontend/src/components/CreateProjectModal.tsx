@@ -13,6 +13,8 @@ export interface CreateProjectModalProps {
 interface CreateProjectFormValues {
   project_name: string;
   task_type: TaskType;
+  labels?: string[];
+  classification_mode?: 'single' | 'multi';
 }
 
 const TASK_TYPE_OPTIONS: { value: TaskType; label: string; disabled?: boolean }[] = [
@@ -26,6 +28,7 @@ const TASK_TYPE_OPTIONS: { value: TaskType; label: string; disabled?: boolean }[
 export function CreateProjectModal({ open, onCancel, onSuccess }: CreateProjectModalProps) {
   const formId = useId();
   const [form] = Form.useForm<CreateProjectFormValues>();
+  const task = Form.useWatch('task_type', form) ?? 'detection';
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState('');
   const saving = useRef(false);
@@ -43,9 +46,9 @@ export function CreateProjectModal({ open, onCancel, onSuccess }: CreateProjectM
     setSubmitting(true);
     setError('');
     try {
-      const schema: Record<string, unknown> = { labels: [] };
+      const schema: Record<string, unknown> = { labels: values.labels?.map(label => label.trim()) ?? [] };
       if (['classification', 'caption', 'vector'].includes(values.task_type)) {
-        schema.classification_mode = 'single';
+        schema.classification_mode = values.task_type === 'classification' && values.classification_mode === 'multi' ? 'multi' : 'single';
       }
       const created = await createProject({
         project_name: values.project_name.trim(),
@@ -69,7 +72,9 @@ export function CreateProjectModal({ open, onCancel, onSuccess }: CreateProjectM
     <Modal
       title="新建项目"
       open={open}
-      afterOpenChange={visible => { if (visible) form.focusField('project_name'); }}
+      afterOpenChange={visible => {
+        if (visible && !document.getElementById(formId)?.contains(document.activeElement)) form.focusField('project_name');
+      }}
       destroyOnHidden
       onCancel={handleClose}
       closable={!submitting}
@@ -87,7 +92,7 @@ export function CreateProjectModal({ open, onCancel, onSuccess }: CreateProjectM
       }
     >
       <Form id={formId} form={form} layout="vertical" onFinish={handleSubmit}
-        disabled={submitting} preserve={false} initialValues={{ task_type: 'detection' }}>
+        disabled={submitting} preserve={false} initialValues={{ task_type: 'detection', classification_mode: 'single' }}>
         <Form.Item
           name="project_name"
           label="项目名称"
@@ -107,6 +112,20 @@ export function CreateProjectModal({ open, onCancel, onSuccess }: CreateProjectM
         >
           <Select aria-label="任务类型" options={TASK_TYPE_OPTIONS} />
         </Form.Item>
+
+        {task === 'classification' &&
+          <Form.Item name="classification_mode" label="分类方式">
+            <Select aria-label="分类方式" options={[{ value: 'single', label: '单选分类' }, { value: 'multi', label: '多标签分类' }]} />
+          </Form.Item>}
+        {(task === 'classification' || task === 'detection') &&
+          <Form.Item name="labels" label="标注类别（选填）" extra="按回车添加类别，也可在上传后通过项目设置补充。"
+            rules={[{ validator: (_, labels: string[] = []) => {
+              const names = labels.map(label => label.trim());
+              return names.every(Boolean) && new Set(names).size === names.length
+                ? Promise.resolve() : Promise.reject(new Error('类别不能空白或重复'));
+            } }]}>
+            <Select aria-label="项目标注类别" mode="tags" open={false} suffixIcon={null} tokenSeparators={[',', '，', '、']} placeholder="例如：汽车、行人" />
+          </Form.Item>}
 
         {error && <Alert type="error" showIcon title={error} />}
       </Form>

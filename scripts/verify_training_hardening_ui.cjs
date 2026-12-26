@@ -17,6 +17,8 @@ async page=>{
     const req=route.request(),path=new URL(req.url()).pathname,method=req.method();requests.push({path,method});let data,status=200;
     if(method!=='GET')writes.push({path,method,body:req.postDataJSON()});
     if(path==='/api/auth/me')data=user;
+    else if(path==='/api/training/trainers'||path.endsWith('/annotation-scopes')||path.endsWith('/snapshot-jobs'))data=[];
+    else if(path.endsWith('/stats'))data={total_assets:2,annotated_count:2,reviewed_count:2};
     else if(path===`/api/projects/${projectId}`)data=project;
     else if(path==='/api/training/catalog')data={yolo26:{name:'YOLO26',image:'fixture/yolo',defaults:{epochs:2,batch:4,device:'auto'},environment:{},schema:{properties:{epochs:{type:'integer'},batch:{type:'integer'},device:{type:'string'}}}}};
     else if(path==='/api/training/servers')data=[{id:'default',name:'隔离服务器',enabled:true}];
@@ -71,18 +73,19 @@ async page=>{
     await closeDrawer();
 
     await openRun('任务A');
-    const delayed=gate(logsA),oldLogRequest=requestFor(logsA);
-    await drawer().getByRole('tab',{name:'训练日志',exact:true}).click();const oldLog=await oldLogRequest;
-    const artifactGate=gate(artifactsA),artifactResponse=responseFor(artifactsA),artifactRequest=requestFor(artifactsA);
-    await drawer().getByRole('tab',{name:'模型产物',exact:true}).click();await artifactRequest;
+    const delayed=gate(logsA);
+    const [oldLog]=await Promise.all([requestFor(logsA),drawer().getByRole('tab',{name:'训练日志',exact:true}).click()]);
+    const artifactGate=gate(artifactsA);
+    const [artifactRequest]=await Promise.all([requestFor(artifactsA),drawer().getByRole('tab',{name:'模型产物',exact:true}).click()]);
     check(counts(artifactsA)===1,'日志仍在加载时切产物会立即读取当前产物');
     delayed.release();gates.delete(logsA);await oldLog.response();await settle();
     check((await drawer().getByRole('button',{name:'刷新模型产物',exact:true}).getAttribute('class')).includes('ant-btn-loading'),'旧日志结束不会提前清除当前产物加载状态');
-    artifactGate.release();gates.delete(artifactsA);await artifactResponse;
+    artifactGate.release();gates.delete(artifactsA);await artifactRequest.response();
     await drawer().getByRole('cell',{name:'任务A/best.pt',exact:true}).waitFor();
     check(await drawer().getByRole('tab',{name:'模型产物',exact:true}).getAttribute('aria-selected')==='true','过时日志完成不会切走当前产物标签');
 
-    failNext.add(artifactsA);const failedArtifact=responseFor(artifactsA);await drawer().getByRole('button',{name:'刷新模型产物',exact:true}).click();await failedArtifact;
+    failNext.add(artifactsA);
+    await Promise.all([responseFor(artifactsA),drawer().getByRole('button',{name:'刷新模型产物',exact:true}).click()]);
     await drawer().getByRole('alert').filter({hasText:'任务A产物读取失败'}).waitFor();
     check(true,'产物读取失败显示可恢复错误');
     await drawer().getByRole('button',{name:'刷新模型产物',exact:true}).click();await drawer().getByRole('alert').filter({hasText:'任务A产物读取失败'}).waitFor({state:'hidden'});
@@ -91,14 +94,16 @@ async page=>{
     await drawer().getByRole('button',{name:'刷新日志',exact:true}).click();await drawer().getByText('任务A最新日志内容',{exact:true}).waitFor();
     check(true,'日志读取失败后能刷新恢复');
 
-    const staleLog=gate(logsA),staleLogRequest=requestFor(logsA);
-    await drawer().getByRole('button',{name:'刷新日志',exact:true}).click();const staleLogRead=await staleLogRequest;await closeDrawer();
+    const staleLog=gate(logsA);
+    const [staleLogRead]=await Promise.all([requestFor(logsA),drawer().getByRole('button',{name:'刷新日志',exact:true}).click()]);
+    await closeDrawer();
     await openRun('任务B');await drawer().getByRole('tab',{name:'训练日志',exact:true}).click();await drawer().getByText('任务B最新日志内容',{exact:true}).waitFor();
     staleLog.release();gates.delete(logsA);await staleLogRead.response();await settle();
     check(await drawer().getByText('任务B最新日志内容',{exact:true}).isVisible()&&await drawer().getByText('任务A最新日志内容',{exact:true}).count()===0,'关闭并切任务后旧任务日志响应不会串入新任务');
     await closeDrawer();await openRun('任务A');
-    failNext.add(artifactsA);const staleArtifact=gate(artifactsA),staleArtifactRequest=requestFor(artifactsA);
-    await drawer().getByRole('tab',{name:'模型产物',exact:true}).click();const staleArtifactRead=await staleArtifactRequest;await closeDrawer();
+    failNext.add(artifactsA);const staleArtifact=gate(artifactsA);
+    const [staleArtifactRead]=await Promise.all([requestFor(artifactsA),drawer().getByRole('tab',{name:'模型产物',exact:true}).click()]);
+    await closeDrawer();
     await openRun('任务B');await drawer().getByRole('tab',{name:'模型产物',exact:true}).click();await drawer().getByRole('cell',{name:'任务B/best.pt',exact:true}).waitFor();
     staleArtifact.release();gates.delete(artifactsA);await staleArtifactRead.response();await settle();
     check(await drawer().getByRole('cell',{name:'任务B/best.pt',exact:true}).isVisible()&&await drawer().getByRole('alert').filter({hasText:'任务A产物读取失败'}).count()===0,'旧任务产物失败响应不会污染新任务结果或错误');

@@ -57,9 +57,21 @@ def test_engine_pool_and_pg_timeout_options():
     assert pg_opts["connect_args"]["server_settings"] == PG_SERVER_SETTINGS
     assert pg_opts["connect_args"]["server_settings"]["idle_in_transaction_session_timeout"] == "60000"
     assert pg_opts["connect_args"]["server_settings"]["lock_timeout"] == "15000"
+    assert pg_opts["connect_args"]["server_settings"]["timezone"] == "UTC"
 
     sqlite_opts = build_engine_options("sqlite+aiosqlite:///:memory:")
     assert "connect_args" not in sqlite_opts
+
+
+def test_smarteye_uses_the_same_timezone_as_async_writers(monkeypatch, tmp_path):
+    from config.settings import settings
+    from integrations.smarteye import runtime
+    monkeypatch.setattr(runtime, '_runtime', None)
+    monkeypatch.setattr(settings, 'STORAGE_TYPE', 'local')
+    monkeypatch.setattr(settings, 'STORAGE_LOCAL_PATH', str(tmp_path))
+    monkeypatch.setattr('sqlalchemy.create_engine', lambda url, **options: options)
+    options = runtime.get_runtime().engine
+    assert options['connect_args']['options'] == '-c timezone=' + PG_SERVER_SETTINGS['timezone']
 
 
 def test_annotation_project_validation_uses_postgres_key_share():
@@ -104,7 +116,23 @@ def test_models_init_exports_all_orm_tables():
 
 
 @pytest.mark.asyncio
-async def test_image_content_preview_and_rollback(client, auth_headers, test_db, test_user):
+async def test_image_content_preview_and_rollback(client, auth_headers, test_db, test_user, monkeypatch):
+    from api import image_routes
+
+    scoped, read = image_routes.scoped_image, image_routes.image_content
+    session = None
+
+    async def capture_session(db, *args, **kwargs):
+        nonlocal session
+        session = db
+        return await scoped(db, *args, **kwargs)
+
+    async def read_after_release(image, *args, **kwargs):
+        assert inspect(image).detached and not session.in_transaction()
+        return await read(image, *args, **kwargs)
+
+    monkeypatch.setattr(image_routes, "scoped_image", capture_session)
+    monkeypatch.setattr(image_routes, "image_content", read_after_release)
     raw = _make_jpeg_bytes(1200, 900)
     digest = hashlib.sha256(raw).hexdigest()
     blob_path = f"images/{digest[:2]}/{digest}.jpg"
@@ -129,6 +157,12 @@ async def test_image_content_preview_and_rollback(client, auth_headers, test_db,
     with Image.open(BytesIO(preview_resp.content)) as thumb:
         assert max(thumb.size) == 480
     assert len(preview_resp.content) < len(raw)
+
+    small = client.get(f"/api/images/{img.id}/content?preview=true&thumbnail=true", headers=auth_headers)
+    assert small.status_code == 200 and small.headers["etag"] != preview_resp.headers["etag"]
+    with Image.open(BytesIO(small.content)) as thumb:
+        assert thumb.size == (256, 192)
+    assert client.get(f"/api/images/{img.id}/content?thumbnail=bad", headers=auth_headers).status_code == 422
 
     full_resp = client.get(f"/api/images/{img.id}/content", headers=auth_headers)
     assert full_resp.status_code == 200

@@ -13,7 +13,8 @@ export default function useAnnotationShortcuts(handle:(event:KeyboardEvent,key:s
         .some(element=>element.getClientRects().length>0&&getComputedStyle(element).visibility!=='hidden');
       if(overlay)return;
       const editing=target?.closest('input,textarea,select,[contenteditable]:not([contenteditable="false"]),[role="textbox"],[role="combobox"],[role="radio"],[role="checkbox"],.ant-select');
-      const saving=(event.ctrlKey||event.metaKey)&&!event.shiftKey&&event.key.toLowerCase()==='s';
+      const saving=(event.ctrlKey||event.metaKey)&&!event.shiftKey&&
+        (event.key.toLowerCase()==='s'||(event.key==='Enter'&&target instanceof HTMLTextAreaElement));
       if(editing&&!(saveInInput&&saving)&&!focusedReview)return;
       handle(event,focusedReview?'r':event.key.toLowerCase());
     };

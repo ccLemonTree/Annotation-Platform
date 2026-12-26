@@ -31,6 +31,7 @@ export interface AutomationJobCreate {
 }
 export interface AutomationJob {
   id: string;
+  project_name?: string | null;
   project_id: string;
   kind: AutomationKind;
   status: AutomationJobStatus;

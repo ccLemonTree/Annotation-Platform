@@ -4,6 +4,7 @@
 """
 import logging
 import shutil
+from datetime import timezone
 from fastapi import APIRouter, Depends, HTTPException, status, Query
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy import String, cast, inspect, select, update, delete, func, or_
@@ -43,7 +44,7 @@ from services.project_labels import (
     yolo_mapping_batches,
     project_used_labels,
 )
-from services.project_access import project_condition
+from services.project_access import project_condition, project_name_exists
 from services.storage import LocalStorage, get_storage
 from api.asset_routes import scoped_project, asset_conditions
 from services.annotation_queue import QueueFilter, manage
@@ -126,7 +127,7 @@ async def annotation_scopes(project_id: UUID, db: AsyncSession = Depends(get_db)
                job.options['batch_root'].as_string().is_(None),
                job.options['queue_deleted'].as_boolean().is_not(True), job.options['workflow_hidden'].as_boolean().is_not(True))
         .order_by(job.created_at.desc(), job.id.desc()))
-    return [dict(id=id, operation=op, name=name, title=title, step=step, created_at=created,
+    return [dict(id=id, operation=op, name=name, title=title, step=step, created_at=created.replace(tzinfo=timezone.utc),
                  workflow_id=wid, model_name=model, intermediate=bool(next_id or routes and routes!='[]'))
             for id,op,name,title,step,created,wid,routes,next_id,model in rows]
 
@@ -141,7 +142,8 @@ async def preannotation_batches(project_id: UUID, db: AsyncSession = Depends(get
                job.options['workflow_id'].as_string().is_not(None), job.options['batch_root'].as_string().is_(None),
                job.options['queue_deleted'].as_boolean().is_not(True), job.options['workflow_hidden'].as_boolean().is_not(True))
         .order_by(job.created_at.desc(), job.id.desc()))
-    return [dict(id=id, operation=operation, name=name, created_at=created) for id, operation, name, created in rows]
+    return [dict(id=id, operation=operation, name=name, created_at=created.replace(tzinfo=timezone.utc))
+            for id, operation, name, created in rows]
 
 
 @router.get('/{project_id}/annotation-models')
@@ -172,6 +174,11 @@ async def apply_label_removal(project_id:UUID,request:ProjectLabelRemoval,
     return summary
 
 
+async def check_project_name(db, tenant_id, name):
+    if await project_name_exists(db, tenant_id, name):
+        raise HTTPException(status_code=400, detail="项目名称已存在")
+
+
 @router.post("", response_model=ProjectResponse, status_code=status.HTTP_201_CREATED)
 async def create_project(
     project_data: ProjectCreate,
@@ -186,17 +193,7 @@ async def create_project(
     - **task_type**: 任务类型（detection/classification/segmentation/ocr）
     - **description**: 项目描述
     """
-    # 检查项目名称是否已存在
-    stmt = select(Project).where(
-        Project.tenant_id == tenant_id,
-        Project.project_name == project_data.project_name
-    )
-    result = await db.execute(stmt)
-    if result.scalar_one_or_none():
-        raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST,
-            detail="项目名称已存在"
-        )
+    await check_project_name(db, tenant_id, project_data.project_name)
 
     # 创建项目
     db_project = Project(
@@ -340,6 +337,8 @@ async def update_project(
             detail="无权访问此项目"
         )
 
+    if project_data.project_name is not None and project_data.project_name != project.project_name.strip():
+        await check_project_name(db, tenant_id, project_data.project_name)
     if project_data.convert_plate_ocr:
         from services.plate_conversion import convert_plates
         if (project_data.task_type != TaskType.DETECTION or project_data.label_renames

@@ -170,11 +170,13 @@ async def test_qwen_review_sends_overview_and_separate_crops_with_three_image_li
     else:assert result['rounds'][0]['crops']==[]
 
 
-def test_job_creation_scope_and_parameter_validation(client,auth_headers,ready):
+def test_job_creation_scope_and_parameter_validation(client,auth_headers,ready,test_project):
     response=client.post('/api/automation/jobs',headers=auth_headers,json=ready)
     assert response.status_code==201,response.text
     job=response.json();assert job['total']==1 and job['status']=='pending'
-    assert client.get('/api/automation/jobs',headers=auth_headers).json()['total']==1
+    listed=client.get('/api/automation/jobs',headers=auth_headers).json()
+    assert listed['total']==1 and listed['items'][0]['project_name']==test_project.project_name
+    assert 'models' not in listed['items'][0]
     items=client.get('/api/automation/jobs/'+job['id']+'/items',headers=auth_headers).json()
     assert items['items'][0]['annotation_version']==0
     for config in [dict(auto_approve_confidence=1.1),dict(crop_expansion=-.1),dict(confidence=float('inf'))]:

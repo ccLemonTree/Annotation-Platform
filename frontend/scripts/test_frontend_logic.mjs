@@ -273,6 +273,10 @@ test('resolveAssetContentUrl appends ?preview=true for library images and assets
   assert.equal(assetImageMod.resolveAssetContentUrl({ assetId: 'ast-9' }), '/api/assets/ast-9/content?preview=true');
   assert.equal(assetImageMod.resolveAssetContentUrl({ assetId: 'ast-9', fullSize: true }), '/api/assets/ast-9/content');
   assert.equal(assetImageMod.resolveAssetContentUrl({ contentUrl: '/custom/url' }), '/custom/url');
+  assert.equal(assetImageMod.resolveAssetContentUrl({ assetId: 'a/9', thumbnail: true }), '/api/assets/a%2F9/content?preview=true&thumbnail=true');
+  assert.equal(assetImageMod.resolveAssetContentUrl({ imageId: 'img-1', thumbnail: true }), '/api/images/img-1/content?preview=true&thumbnail=true');
+  assert.equal(assetImageMod.resolveAssetContentUrl({ assetId: 'a', thumbnail: true, fullSize: true }), '/api/assets/a/content');
+  assert.equal(assetImageMod.resolveAssetContentUrl({ contentUrl: '/custom/url', thumbnail: true }), '/custom/url');
 });
 
 const pagerElement = (type, props) => ({ type, props });
@@ -295,6 +299,21 @@ test('CursorPager preserves contextual labels and disables unavailable navigatio
   assert.deepEqual(buttons(1, true).map(button => button.disabled), [true, false]);
   assert.deepEqual(buttons(2, false).map(button => button.disabled), [false, true]);
   assert.deepEqual(buttons(2, true, true).map(button => button.disabled), [true, true]);
+});
+
+test('background project refresh reuses unchanged rows without hiding new counts, schemas or ordering', () => {
+  const { reuseProjectRows } = loadTsModule('src/api/projects.ts', { './client': {} });
+  const rows = [{ id: 'a', reviewed_count: 0 }, { id: 'b', label_schema: { labels: ['car'] } }];
+  const fresh = structuredClone(rows);
+  assert.equal(reuseProjectRows(rows, fresh), rows);
+  fresh[0].reviewed_count++;
+  const changed = reuseProjectRows(rows, fresh);
+  assert.equal(changed[0], fresh[0]);
+  assert.equal(changed[1], rows[1]);
+  fresh[1].label_schema.labels.push('bus');
+  assert.equal(reuseProjectRows(rows, fresh)[1], fresh[1]);
+  assert.deepEqual(reuseProjectRows(rows, [fresh[1], fresh[0]]), [fresh[1], fresh[0]]);
+  assert.deepEqual(reuseProjectRows(rows, []), []);
 });
 
 console.log(`All ${passed} frontend logic test suites passed.`);

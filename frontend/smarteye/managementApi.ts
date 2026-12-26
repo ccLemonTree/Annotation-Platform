@@ -1,5 +1,4 @@
 import { apiFetch } from './network';
-import { getProjects } from '../src/api/projects';
 
 export interface ManagedPlatform {
   plat_id: string; platform_name: string; base_url: string; username: string; login_url?: string;
@@ -13,12 +12,12 @@ export interface Device {
 }
 export interface CaptureSchedule {
   sched_id: string; name: string; devices: {plat_id:string;device_id:string}[];
-  interval_minutes: number; interval_seconds?: number; project_id?: string; collection_id?: string; enabled: boolean;
+  interval_minutes: number; interval_seconds?: number; project_id?: string; project_name?: string | null; collection_id?: string; enabled: boolean;
   running: boolean; last_task_id?: string; last_run?: number; next_run?: number; last_error?: string;
 }
 export interface ManagementTask {
   request?:{capture?:'only'|'classify';device_count?:number};
-  task_id:string;kind:string;status:string;progress?:number;message?:string;project_id?:string;
+  task_id:string;kind:string;status:string;progress?:number;message?:string;project_id?:string;project_name?:string|null;
   platform_results?:TaskResult[];device_results?:TaskResult[];
   vector_test?:boolean;
   stage?:string;check_task_id?:string;
@@ -33,13 +32,6 @@ export async function managementApi<T>(path:string,method='GET',body?:unknown):P
   const result=await response.json();
   if(!response.ok||result.code!==0)throw new Error(result.message||result.detail||`请求失败（${response.status}）`);
   return result.data;
-}
-export async function allProjects() {
-  const items=[];
-  for(let page=1;;page++){
-    const result=await getProjects({page,page_size:100});items.push(...result.items);
-    if(items.length>=result.total||!result.items.length)return items;
-  }
 }
 export const deviceKey=(device:Pick<Device,'plat_id'|'device_id'>)=>JSON.stringify([device.plat_id,device.device_id]);
 export const taskKinds:Record<string,string>={'device-sync':'设备同步','device-scenes':'设备场景分类','device-capture':'设备抓图'};

@@ -4,7 +4,7 @@ import { Link, useSearchParams } from 'react-router-dom';
 import { datasetScope, getAnnotationScopes, getAnnotationStats, type AnnotationStats, type Project, type ScopeStep } from '../api/projects';
 import { useCurrentUser } from './currentUser';
 
-export default function DatasetScopeBar({project,refresh=0,forExport=false}: {project:Project; forExport?:boolean; refresh?:number}) {
+export default function DatasetScopeBar({project,refresh=0,forExport=false,jobName}: {project:Project; jobName?:string|null; forExport?:boolean; refresh?:number}) {
   const [params,setParams]=useSearchParams();
   const {work_job_id:job,image_kind:kind}=datasetScope(params);
   const admin=useCurrentUser()?.role==='admin';
@@ -41,7 +41,7 @@ export default function DatasetScopeBar({project,refresh=0,forExport=false}: {pr
     step.name||'工作流',step.step==null?'':`第 ${step.step+1} 步`,
     step.title||step.operation,step.id.slice(0,8),
   ].filter(Boolean).join(' · ')}));
-  if(job&&!steps.some(step=>step.id===job))options.unshift({value:job,label:'工作流结果 · '+job.slice(0,8)});
+  if(job&&!steps.some(step=>step.id===job))options.unshift({value:job,label:(jobName||'工作流结果')+' · '+job.slice(0,8)});
   const vector=project.task_type==='vector';
   return <section aria-label="标注与冻结范围" style={{marginBottom:18}}>
     <Space wrap style={{marginBottom:14,maxWidth:'100%'}}>

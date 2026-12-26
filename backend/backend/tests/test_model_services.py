@@ -247,6 +247,7 @@ def test_unscored_results_do_not_require_or_filter_a_placeholder(endpoint,score_
 
 @pytest.mark.asyncio
 async def test_embedding_and_chat_use_multimodal_messages_and_validate_results():
+    from fastapi import HTTPException
     from schemas.model_service import ModelServiceConfig
     from services.model_inference import infer
     def handler(request):
@@ -259,6 +260,12 @@ async def test_embedding_and_chat_use_multimodal_messages_and_validate_results()
             base_url='http://embed.test/v1',endpoint='/embeddings',model_name='/models/wemm_embedding_2b')
         result=await infer(model,image.getvalue(),10,10,client=client)
     assert result['embedding_dimensions']==3 and result['embedding_preview']==[.1,.2,.3]
+    for vector in ([10**350], [0., 0.], [True], [1e308] * 4):
+        response = httpx.Response(200, json={'data': [{'embedding': vector}]})
+        async with httpx.AsyncClient(transport=httpx.MockTransport(lambda request: response)) as client:
+            with pytest.raises(HTTPException) as error:
+                await infer(model, image.getvalue(), 10, 10, client=client)
+            assert error.value.status_code == 502
 
 
 @pytest.mark.asyncio
@@ -316,6 +323,8 @@ async def test_invalid_model_responses_and_timeout_do_not_leak_upstream_details(
     from services.model_inference import infer
     model=ModelServiceConfig(**config())
     for data in [{'detections':[{'class':'fire','bbox':[1,1,0,2],'score':.8}]},
+                 {'detections':[{'class':'fire','bbox':[1,1,2,10**350],'score':.8}]},
+                 {'detections':[{'class':'fire','bbox':[1,1,2,2],'score':10**350}]},
                  {'detections':[{'class':'fire','bbox':[1,1,2,2],'score':'secret'}]}, {'unexpected':'secret'}]:
         async with httpx.AsyncClient(transport=httpx.MockTransport(lambda r:httpx.Response(200,json=data))) as client:
             with pytest.raises(HTTPException) as error:await infer(model,b'image',10,10,client=client)

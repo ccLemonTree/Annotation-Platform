@@ -6,11 +6,12 @@ from datetime import datetime, timedelta, timezone
 
 from fastapi import HTTPException
 from sqlalchemy import and_, case, literal, or_, select, cast, String, func, true
-from sqlalchemy.dialects.postgresql import JSONB
-from sqlalchemy.exc import IntegrityError
+from sqlalchemy.dialects.postgresql import JSONB, insert as pg_insert
+from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 
 from models import Annotation, AnnotationEvent, Asset, Project, User
 from models.work_session import WorkActivityInterval
+from services.project_access import project_condition
 from services.work_effort import summarize_operations
 
 MAX_INTERVAL_SECONDS = 30
@@ -25,13 +26,16 @@ async def scoped_project(db, project_id, tenant_id):
 
 
 async def record_activity(db, user, data):
-    asset = await db.scalar(select(Asset).where(Asset.id == data.asset_id, Asset.project_id == data.project_id))
-    if asset is None:
+    interval = WorkActivityInterval
+    key = and_(interval.user_id == user.id, interval.session_id == data.session_id, interval.sequence == data.sequence)
+    # Check access even on retries. A delayed retry may outlive the heartbeat window.
+    check = select(interval.started_at, interval.ended_at).select_from(Asset).join(Project).outerjoin(
+        interval, key).where(Asset.id == data.asset_id, Asset.project_id == data.project_id,
+                            Project.tenant_id == user.tenant_id, project_condition(db))
+    existing = (await db.execute(check)).one_or_none()
+    if existing is None:
         raise HTTPException(404, '项目图片不存在')
-    key = (WorkActivityInterval.user_id == user.id, WorkActivityInterval.session_id == data.session_id,
-           WorkActivityInterval.sequence == data.sequence)
-    existing = await db.scalar(select(WorkActivityInterval).where(*key))
-    if existing is not None:
+    if existing.started_at is not None:
         return dict(duplicate=True, accepted_seconds=(existing.ended_at-existing.started_at).total_seconds())
     now = datetime.now(timezone.utc).replace(tzinfo=None)
     if data.ended_at > now + timedelta(seconds=5) or data.ended_at < now-timedelta(seconds=MAX_HEARTBEAT_AGE_SECONDS):
@@ -40,16 +44,12 @@ async def record_activity(db, user, data):
     start = max(data.started_at, end-timedelta(seconds=MAX_INTERVAL_SECONDS))
     if start >= end:
         raise HTTPException(422, '无有效活跃区间')
-    interval = WorkActivityInterval(project_id=data.project_id, asset_id=data.asset_id, user_id=user.id,
-        session_id=data.session_id, sequence=data.sequence, activity=data.activity, started_at=start, ended_at=end)
-    try:
-        async with db.begin_nested():
-            db.add(interval)
-            await db.flush()
-    except IntegrityError:
-        existing = await db.scalar(select(WorkActivityInterval).where(*key))
-        if existing is None:
-            raise
+    insert = pg_insert if db.get_bind().dialect.name == 'postgresql' else sqlite_insert
+    statement = insert(interval).values(project_id=data.project_id, asset_id=data.asset_id, user_id=user.id,
+        session_id=data.session_id, sequence=data.sequence, activity=data.activity, started_at=start, ended_at=end
+    ).on_conflict_do_nothing(index_elements=['user_id','session_id','sequence']).returning(interval.id)
+    if await db.scalar(statement) is None:
+        existing = (await db.execute(select(interval.started_at, interval.ended_at).where(key))).one()
         return dict(duplicate=True, accepted_seconds=(existing.ended_at-existing.started_at).total_seconds())
     return dict(duplicate=False, accepted_seconds=(end-start).total_seconds())
 
@@ -468,4 +468,11 @@ async def _workload(db, user, scope, project_id, window, dated):
     efficiency['operations'] = operations_total
     efficiency['by_date'] = by_date
     efficiency['by_project'] = by_project
+    project_ids = list(by_project)
+    names = {}
+    for offset in range(0,len(project_ids),2000):
+        rows = await db.execute(select(Project.id,Project.project_name).where(
+            *scope,project_condition(db),Project.id.in_(project_ids[offset:offset+2000])))
+        names.update((str(id),name) for id,name in rows)
+    efficiency['project_names'] = names
     return dict(workload=workload, efficiency=efficiency)

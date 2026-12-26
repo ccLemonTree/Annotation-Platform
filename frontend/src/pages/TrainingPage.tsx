@@ -5,9 +5,9 @@ import { Alert, AutoComplete, Button, Card, Checkbox, Col, Collapse, Description
 import { getGpuResources } from '../api/gpuResources';
 import type { GpuResource, GpuServer } from '../api/gpuResources';
 import ProjectSearchSelect from '../components/ProjectSearchSelect';
-import { getProject } from '../api/projects';
+import { datasetScopeParams, getProject } from '../api/projects';
 import type { Project } from '../api/projects';
-import { createTrainingRun, updateTrainingRun, deleteTrainingRun, downloadTrainingArtifact, getTrainingArtifacts, getTrainingCatalog, getTrainingK8sNodes, getTrainingDefaults, getTrainingLogs, getTrainingRun, getTrainingRuns, getTrainingServers, getTrainingSnapshots, getTrainingTrainers, trainingAction } from '../api/training';
+import { createTrainingRun, updateTrainingRun, deleteTrainingRun, downloadTrainingArtifact, getTrainingArtifacts, getTrainingCatalog, getTrainingK8sNodes, getTrainingDefaults, getTrainingLogs, getTrainingRun, getTrainingRuns, getTrainingServers, getSplitSnapshots, getTrainingTrainers, trainingAction } from '../api/training';
 import { archiveTrainingModel, downloadRepositoryModel, getRepositoryModel, getRepositoryModels } from '../api/modelRepository';
 import type { RepositoryModel } from '../api/modelRepository';
 import { ParameterInput, parameterLabels } from '../components/TrainingParameterInput';
@@ -19,7 +19,7 @@ import TrainingTrainerManager, { parseTrainingParameters } from '../components/T
 import ModelOutputForm from '../components/ModelOutputForm';
 import JsonView from '../components/JsonView';
 import { useCurrentUser } from '../components/currentUser';
-import type { TrainingArtifact, TrainingCheck, TrainingInput, TrainingRun, TrainingSnapshot, TrainingTemplate, TrainingK8sInfo, TrainingTrainer } from '../api/training';
+import type { TrainingArtifact, TrainingCheck, TrainingInput, TrainingRun, SplitSnapshot, TrainingTemplate, TrainingK8sInfo, TrainingTrainer } from '../api/training';
 
 const names: Record<string, string> = { draft: '待启动', starting: '准备中', running: '训练中', stopping: '停止中', unknown: '状态待核对', completed: '已完成', failed: '失败', canceled: '已取消' };
 const envLabels: Record<string, string> = { MAX_PIXELS: '图像像素上限', IMAGE_MAX_TOKEN_NUM: '图像token上限（可选）', NPROC_PER_NODE: '单机进程数', CUDA_VISIBLE_DEVICES: '容器内可见GPU',
@@ -36,15 +36,8 @@ function errorText(error: unknown): string {
   return e.response?.data?.message || e.message || '操作失败，请重试';
 }
 const k8sKinds=['yolo26','yolo_pose','rfdetr_medium','rfdetr_large','rfdetr_2xlarge','wemm'];
-function snapshotSummary(snapshot:TrainingSnapshot) {
-  const assets = snapshot.manifest.assets || [], counts = {train:0,val:0,test:0};
-  let invalid = 0, pending = 0, rejected = 0, unknown = 0;
-  for (const asset of assets) {
-    if (asset.split === 'train' || asset.split === 'val' || asset.split === 'test') counts[asset.split]++; else invalid++;
-    if (asset.review_status === 'pending') pending++;
-    else if (asset.review_status === 'rejected') rejected++;
-    else if (asset.review_status !== 'approved' && !(snapshot.manifest.approved_only === true && !Object.prototype.hasOwnProperty.call(asset,'review_status'))) unknown++;
-  }
+function snapshotSummary(snapshot:SplitSnapshot) {
+  const {counts,invalid,pending,rejected,unknown}=snapshot.manifest.split_summary;
   const problems = [!counts.train && '缺少训练集', !counts.val && '缺少验证集', invalid > 0 && `存在无效划分（${invalid} 张）`, pending > 0 && snapshot.manifest.approved_only !== false && `待审核 ${pending} 张，超出导出时的审核范围`, rejected > 0 && `已驳回 ${rejected} 张`, unknown > 0 && `缺少审核状态 ${unknown} 张`].filter(Boolean);
   return {counts, problems, pending};
 }
@@ -83,7 +76,8 @@ export default function TrainingPage({ embeddedProject }: { embeddedProject?: Pr
     (server.id==='default'?!duplicateDefault:!server.duplicate_of_default||serverId!=='default'));
   const [backend, setBackend] = useState<'docker'|'k8s'>('docker'), [k8sInfo, setK8sInfo] = useState<TrainingK8sInfo>(), [k8sError, setK8sError] = useState(''), [logNode, setLogNode] = useState<string>();
   const nodes = Form.useWatch(['k8s','nodes'], form) as string[] | undefined, gpusPerNode = Form.useWatch(['k8s','gpus_per_node'], form) as number | undefined;
-  const [snapshots, setSnapshots] = useState<TrainingSnapshot[]>([]), [snapshotLoading, setSnapshotLoading] = useState(false);
+  const [snapshots, setSnapshots] = useState<SplitSnapshot[]>([]), [snapshotLoading, setSnapshotLoading] = useState(false);
+  const [snapshotError,setSnapshotError]=useState('');
   const snapshotRequest=useRef<AbortController|null>(null);
   useEffect(()=>{
     if (!open) return;
@@ -128,6 +122,7 @@ export default function TrainingPage({ embeddedProject }: { embeddedProject?: Pr
   const taskType=Form.useWatch(['parameters','task_type'],form),lossType=Form.useWatch(['parameters','loss_type'],form);
   const selectedSnapshotId=Form.useWatch('snapshot_id',form) as string | undefined;
   const selectedProjectId=Form.useWatch('project_id',form) as string | undefined;
+  const scope=selectedProjectId===contextId?datasetScopeParams(params):new URLSearchParams();
   const compatibleSnapshots=useMemo(()=>snapshots.filter(s => trainer ? s.format===trainer.dataset_format :
     allowedFormats ? allowedFormats.some(format => format === s.format) : s.format==='yolo'||kind!=='yolo26'&&s.format==='coco'
   ).map(snapshot=>({snapshot,...snapshotSummary(snapshot)})),[snapshots,kind,trainer,allowedFormats]);
@@ -218,9 +213,9 @@ export default function TrainingPage({ embeddedProject }: { embeddedProject?: Pr
     snapshotRequest.current?.abort();
     const controller=new AbortController();
     snapshotRequest.current=controller;
-    setError('');setSnapshots([]);setSnapshotLoading(true);
-    getTrainingSnapshots(projectId,false,controller.signal,trainerKind==='yolo_classify').then(rows=>{if(!controller.signal.aborted)setSnapshots(rows);})
-      .catch(cause=>{if(!controller.signal.aborted)setError(errorText(cause));}).finally(()=>{if(!controller.signal.aborted)setSnapshotLoading(false);});
+    setSnapshotError('');setSnapshots([]);setSnapshotLoading(true);
+    getSplitSnapshots(projectId,controller.signal,trainerKind==='yolo_classify').then(rows=>{if(!controller.signal.aborted)setSnapshots(rows);})
+      .catch(cause=>{if(!controller.signal.aborted)setSnapshotError(errorText(cause));}).finally(()=>{if(!controller.signal.aborted)setSnapshotLoading(false);});
   };
   const k8sImage = (value:string) => value === 'wemm' ? k8sInfo?.images.wemm || '' : value==='yolo_pose' ? catalog[value]?.image || '' : k8sInfo?.images.detection || catalog[value]?.image || '';
   const modelOptions = catalog[kind]?.model_options;
@@ -229,7 +224,7 @@ export default function TrainingPage({ embeddedProject }: { embeddedProject?: Pr
     if (value === 'wemm') setK8sInfo(undefined);
   };
   const changeKind = (value: string) => {
-    snapshotRequest.current?.abort();setSnapshotLoading(false);
+    snapshotRequest.current?.abort();setSnapshotLoading(false);setSnapshotError('');
     setRestoring(false); setKind(value);setSnapshots([]);
     clearLabels();
     const registered = savedTrainer?.id === value ? savedTrainer : trainers.find(row => row.id === value);
@@ -456,8 +451,13 @@ export default function TrainingPage({ embeddedProject }: { embeddedProject?: Pr
           <Col xs={24} md={12}><Form.Item name="snapshot_id" label="冻结版本" rules={[{ required: true }]} extra={<Space wrap><span>{kind === 'damo_yolo' ? '支持 YOLO 和 COCO 冻结版本。YOLO 在训练启动时转换。' : '选择同时包含训练集和验证集的冻结版本。'}</span><Button type="link" size="small" disabled={!form.getFieldValue('project_id')} loading={snapshotLoading} onClick={()=>loadSnapshots(form.getFieldValue('project_id'))}>重新读取冻结版本</Button></Space>}><Select showSearch optionFilterProp="label" loading={snapshotLoading} onChange={id => { clearLabels(); const available = snapshots.find(s => s.id === id)?.manifest.labels || []; setDatasetLabels(available); form.setFieldValue('selected_labels', available.length ? available : null); }} options={compatibleSnapshots.map(({snapshot:s,problems}) => ({ value: s.id, disabled: !!problems.length, label: `${s.version_label ? s.version_label+' · ' : ''}${s.format.toUpperCase()} · ${new Date(s.created_at).toLocaleString('zh-CN')} · ${s.id.slice(0, 8)}${problems.length ? ' · ' + problems.join('、') : ''}` }))} /></Form.Item></Col>
         </Row>}
         {!swift && !(kind==='yolo_pose'&&poseDatasetPath) && <>
-          {selectedProjectId && !snapshotLoading && !compatibleSnapshots.some(row=>!row.problems.length) && <Alert type="warning" showIcon style={{marginBottom:16}}
-            title="没有可用于当前训练器的冻结版本" description={<Space wrap><span>请重新冻结同时包含训练集和验证集的版本。取消勾选「仅审核通过」可纳入待审核标注。</span><Link to={`/annotations?project_id=${selectedProjectId}&review_status=pending`}>查看待审核</Link>{!context&&<Link to={`/projects/${selectedProjectId}/deliver`}>去项目导出</Link>}</Space>}/>}
+          {snapshotError && <Alert type="error" showIcon title={snapshotError} description="请点击「重新读取冻结版本」重试。" style={{marginBottom:16}}/>}
+          {selectedProjectId && !snapshotLoading && !snapshotError && !compatibleSnapshots.some(row=>!row.problems.length) && <Alert type="warning" showIcon style={{marginBottom:16}}
+            title="没有可用于当前训练器的冻结版本" description={<Space wrap>
+              <span>请先冻结同时包含训练集和验证集的版本。默认仅纳入审核通过的标注。</span>
+              <Link to={`/annotations?project_id=${selectedProjectId}&review_status=pending${scope.size?'&'+scope:''}`}>查看待审核</Link>
+              <Link to={`/projects/${selectedProjectId}/deliver${scope.size?'?'+scope:''}#freeze-data`} onClick={()=>setOpen(false)}>前往项目导出与冻结</Link>
+            </Space>}/>}
           {snapshotInfo && <Alert type={snapshotInfo.problems.length ? 'warning' : 'success'} showIcon title={`训练集 ${snapshotInfo.counts.train} · 验证集 ${snapshotInfo.counts.val} · 测试集 ${snapshotInfo.counts.test}；${snapshotInfo.problems.length ? snapshotInfo.problems.join('；') : snapshotInfo.pending ? `待审核 ${snapshotInfo.pending} 张，可用于训练` : '全部已审核通过'}`} style={{ marginBottom: 16 }} />}
           <Typography.Text type="secondary">平台自动生成训练配置</Typography.Text>
           <Form.Item name="selected_labels" label="训练标签" rules={datasetLabels.length ? [{ required: true, type: 'array', min: kind==='yolo_classify'?2:1, message: kind==='yolo_classify'?'至少选择两个分类标签':'至少选择一个训练标签' }] : []}

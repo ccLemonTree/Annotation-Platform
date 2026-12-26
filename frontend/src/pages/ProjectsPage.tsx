@@ -1,10 +1,12 @@
-import { useState, useEffect, useRef } from 'react';
+import { lazy, memo, Suspense, useCallback, useState, useEffect, useRef, type ReactNode } from 'react';
 import { Link, useNavigate, useParams, useSearchParams } from 'react-router-dom';
 import {
   App,
   Checkbox,
   Card,
   Button,
+  Drawer,
+  Dropdown,
   Pagination,
   Spin,
   Empty,
@@ -19,11 +21,12 @@ import {
 import {
   AimOutlined, AppstoreOutlined, ArrowRightOutlined, BlockOutlined, DeleteOutlined,
   EditOutlined, FileTextOutlined, FolderOutlined, NodeIndexOutlined, PlusOutlined,
-  SearchOutlined, TeamOutlined,
+  MoreOutlined, SearchOutlined, TeamOutlined,
 } from '@ant-design/icons';
 import { isAxiosError } from 'axios';
 import {
   getProjects,
+  reuseProjectRows,
   getProject,
   getProjectUsedLabels,
   updateProject,
@@ -32,10 +35,15 @@ import {
   type ProjectStatus,
 } from '../api/projects';
 
-import CreateProjectModal from '../components/CreateProjectModal';
-import ProjectAssignments from '../components/ProjectAssignments';
 import ProjectWorkflow from '../components/ProjectWorkflow';
+import { getImageCollections, type ImageCollection } from '../api/images';
 import './ProjectsPage.css';
+
+const CreateProjectModal = lazy(() => import('../components/CreateProjectModal'));
+const ProjectAssignments = lazy(() => import('../components/ProjectAssignments'));
+const ImageUploadDialog = lazy(() => import('../components/ImageUploadDialog'));
+const ProjectImagePicker = lazy(() => import('../components/ProjectImagePicker'));
+const AutomationPage = lazy(() => import('./AutomationPage'));
 
 const { TextArea } = Input;
 
@@ -49,7 +57,9 @@ const projectTasks = {
 const projectStatuses = { draft: '草稿', active: '进行中', completed: '已完成', archived: '已归档' };
 const projectNumber = new Intl.NumberFormat('zh-CN');
 
-function ProjectCard({ project }: { project: Project }) {
+const ProjectCard = memo(function ProjectCard({ project, uploadLocked, onAction }: {
+  project: Project; uploadLocked: boolean; onAction: (project: Project, key: string) => void;
+}) {
   const task = projectTasks[project.task_type];
   const TaskIcon = task?.icon ?? FolderOutlined;
   const percent = project.total_assets ? Math.floor(project.reviewed_count * 100 / project.total_assets) : 0;
@@ -75,8 +85,41 @@ function ProjectCard({ project }: { project: Project }) {
           <span className="project-card-enter">{project.total_assets ? '进入项目' : '添加第一批图片'}<ArrowRightOutlined aria-hidden /></span>
         </div>
       </Link>
+      <Dropdown trigger={['click']} placement="bottomRight" menu={{items:[
+        {key:'upload', label:'上传图片', disabled:uploadLocked},
+        {key:'reuse', label:'从已有图片集添加'},
+        {key:'capture', label:<Link to={`/projects/${project.id}/capture`}>定时抓图 / 数据拉取</Link>},
+        ...(project.task_type==='detection'?[{key:'automation', label:'预标注与AI审核'}]:[]),
+        {key:'settings', label:<Link to={`/projects/${project.id}/settings`}>项目设置</Link>},
+      ],onClick:({key})=>onAction(project, key)}}>
+        <Button type="text" className="project-card-actions" aria-label="项目操作" title="项目操作" icon={<MoreOutlined/>}/>
+      </Dropdown>
     </article>
   );
+});
+
+function ProjectSearch({ keyword, onSearch, empty, children }: {
+  keyword: string; onSearch: (value: string) => void; empty: boolean; children: ReactNode;
+}) {
+  const [draft, setDraft] = useState(keyword);
+  const [composing, setComposing] = useState(false);
+  useEffect(() => {
+    const next = draft.trim();
+    if (composing || next === keyword) return;
+    const timer = window.setTimeout(() => onSearch(next), next ? 250 : 0);
+    return () => window.clearTimeout(timer);
+  }, [composing, draft, keyword, onSearch]);
+  if (empty && !draft) return null;
+  return <div className="project-list-toolbar">
+    <Input className="project-list-search" type="search" prefix={<SearchOutlined aria-hidden />}
+      aria-label="搜索项目名称" placeholder="按项目名称搜索" allowClear maxLength={200}
+      value={draft} onChange={event => setDraft(event.target.value)}
+      onCompositionStart={() => setComposing(true)} onCompositionEnd={event => {
+        setDraft(event.currentTarget.value);
+        setComposing(false);
+      }} />
+    {children}
+  </div>;
 }
 
 export default function ProjectsPage() {
@@ -88,13 +131,34 @@ export default function ProjectsPage() {
   const [projects, setProjects] = useState<Project[]>([]);
   const projectRequest = useRef(0);
   const [assignmentProject,setAssignmentProject] = useState<Project>();
+  const [picker,setPicker] = useState<Project>();
+  const [automation,setAutomation] = useState<Project>();
+  const [upload,setUpload] = useState<Project>();
+  const [uploadOpen,setUploadOpen] = useState(false);
+  const [uploadBusy,setUploadBusy] = useState(false);
+  const onProjectAction = useCallback((item: Project, key: string) => {
+    if (key === 'upload' && (!uploadBusy || upload?.id === item.id)) {
+      setUpload(item);
+      setUploadOpen(true);
+    }
+    if (key === 'reuse') setPicker(item);
+    if (key === 'automation' && item.task_type === 'detection') setAutomation(item);
+  }, [uploadBusy, upload?.id]);
+  const [collections,setCollections] = useState<ImageCollection[]>([]);
+  useEffect(() => {
+    if (!uploadOpen) return;
+    const controller = new AbortController();
+    getImageCollections(controller.signal).then(setCollections).catch(() => {
+      if (!controller.signal.aborted) message.warning('图片集读取失败，请关闭上传窗口后重试');
+    });
+    return () => controller.abort();
+  }, [uploadOpen,message]);
   const [loading, setLoading] = useState(true);
   const [createModalVisible, setCreateModalVisible] = useState(false);
   const [modalVisible, setModalVisible] = useState(false);
   const [editingProject, setEditingProject] = useState<Project | null>(null);
   const [pagination, setPagination] = useState({ page: 1, page_size: 10, total: 0 });
-  const [searchText, setSearchText] = useState('');
-  const [composingSearch, setComposingSearch] = useState(false);
+  const [searchReset, setSearchReset] = useState(0);
   const [keyword, setKeyword] = useState('');
   const [statusFilter, setStatusFilter] = useState<ProjectStatus | ''>('');
   const [revision, setRevision] = useState(0);
@@ -119,15 +183,10 @@ export default function ProjectsPage() {
     return () => { active = false; };
   }, [modalVisible, editingProject]);
 
-  useEffect(() => {
-    const next = searchText.trim();
-    if (composingSearch || next === keyword) return;
-    const timer = window.setTimeout(() => {
-      setKeyword(next);
-      setPagination(previous => ({ ...previous, page: 1 }));
-    }, next ? 250 : 0);
-    return () => window.clearTimeout(timer);
-  }, [composingSearch, searchText, keyword]);
+  const onSearch = useCallback((next: string) => {
+    setKeyword(next);
+    setPagination(previous => ({ ...previous, page: 1 }));
+  }, []);
 
   useEffect(() => {
     let pending = false;
@@ -162,10 +221,16 @@ export default function ProjectsPage() {
       });
       if (request !== projectRequest.current) return;
       setLoadError(false);
-      setProjects(response.items);
-      setPagination(prev => ({ ...prev, total: response.total }));
+      setProjects(previous => quiet ? reuseProjectRows(previous, response.items) : response.items);
+      const lastPage = Math.max(1, Math.ceil(response.total / pagination.page_size));
+      setPagination(prev => prev.total === response.total && prev.page <= lastPage
+        ? prev : { ...prev, page: Math.min(prev.page, lastPage), total: response.total });
     } catch (error) {
-      if (request === projectRequest.current && !quiet) setLoadError(true);
+      if (request === projectRequest.current && !quiet) {
+        setProjects([]);
+        setPagination(prev => ({ ...prev, total: 0 }));
+        setLoadError(true);
+      }
     } finally {
       if (request === projectRequest.current) setLoading(false);
     }
@@ -229,7 +294,7 @@ export default function ProjectsPage() {
   const project = projectId ? projects.find(item => item.id === projectId) : undefined;
   const labels = project?.label_schema?.labels;
   const hasFilters = Boolean(keyword || statusFilter);
-  const emptyProjectList = !loading && !loadError && !projects.length && !hasFilters && !searchText && pagination.page === 1;
+  const emptyProjectList = !loading && !loadError && !projects.length && !hasFilters && pagination.page === 1;
   const originalLabels = editingProject?.label_schema?.labels;
   const mappingSources = [...new Set<string>([...(Array.isArray(originalLabels) ? originalLabels : []), ...usedLabels])];
   useEffect(() => {
@@ -242,7 +307,6 @@ export default function ProjectsPage() {
   }, [project, searchParams]);
   return (
     <div>
-      {assignmentProject&&<ProjectAssignments project={assignmentProject} onClose={()=>setAssignmentProject(undefined)}/>}
       {loadError&&<Alert type="error" showIcon title="读取项目失败" action={<Button onClick={()=>setRevision(n=>n+1)}>重试</Button>} style={{marginBottom:16}}/>}
       {projectId ? project ? <>
         <ProjectWorkflow project={project} active="settings"/>
@@ -272,14 +336,7 @@ export default function ProjectsPage() {
           </footer>
         </Card>
       </> : loading ? <Spin/> : null : <>
-        {!emptyProjectList && <div className="project-list-toolbar">
-          <Input className="project-list-search" type="search" prefix={<SearchOutlined aria-hidden />}
-            aria-label="搜索项目名称" placeholder="按项目名称搜索" allowClear maxLength={200}
-            value={searchText} onChange={event=>setSearchText(event.target.value)}
-            onCompositionStart={()=>setComposingSearch(true)} onCompositionEnd={event=>{
-              setSearchText(event.currentTarget.value);
-              setComposingSearch(false);
-            }} />
+        <ProjectSearch key={searchReset} keyword={keyword} onSearch={onSearch} empty={emptyProjectList}>
           <Select<ProjectStatus | ''> className="project-list-status" aria-label="按项目状态筛选"
             value={statusFilter} onChange={value => {
               setStatusFilter(value);
@@ -290,14 +347,16 @@ export default function ProjectsPage() {
             {!loading && !loadError && `${hasFilters ? '匹配' : '共'} ${projectNumber.format(pagination.total)} 个项目`}
           </span>
           <Button type="primary" icon={<PlusOutlined aria-hidden />} onClick={handleCreate}>新建项目</Button>
-        </div>}
+        </ProjectSearch>
+        {uploadBusy&&upload&&!uploadOpen&&<Alert type="info" showIcon title={`${upload.project_name} 正在上传图片，离开本页将暂停传输`}
+          action={<Button size="small" onClick={()=>setUploadOpen(true)}>查看上传进度</Button>} style={{marginBottom:12}}/>}
         <Spin spinning={loading}>
           <div className="project-list-results" aria-busy={loading}>
             {!projects.length && !loading && !loadError ? (
               <Empty className="project-list-empty" image={Empty.PRESENTED_IMAGE_SIMPLE}
                 description={hasFilters ? '未找到匹配的项目' : '还没有项目'}>
                 {hasFilters ? <Button onClick={() => {
-                  setSearchText('');
+                  setSearchReset(n => n + 1);
                   setKeyword('');
                   setStatusFilter('');
                   setPagination(previous => ({ ...previous, page: 1 }));
@@ -305,24 +364,36 @@ export default function ProjectsPage() {
                   <Button type="primary" onClick={handleCreate}>创建第一个项目</Button>}
               </Empty>
             ) : <div className="project-card-grid">
-              {projects.map(item => <ProjectCard key={item.id} project={item} />)}
+              {projects.map(item => <ProjectCard key={item.id} project={item} uploadLocked={uploadBusy&&upload?.id!==item.id}
+                onAction={onProjectAction}/>)}
             </div>}
           </div>
         </Spin>
-        {(pagination.total > 10 || pagination.page > 1) && <div className="project-list-pagination">
+        {!loadError && (pagination.total > 10 || pagination.page > 1) && <div className="project-list-pagination">
           <Pagination current={pagination.page} pageSize={pagination.page_size} total={pagination.total} showSizeChanger
             responsive onChange={(page,pageSize)=>setPagination(previous=>({...previous,page,page_size:pageSize}))} />
         </div>}
       </>}
 
-      <CreateProjectModal
-        open={createModalVisible}
-        onCancel={() => setCreateModalVisible(false)}
-        onSuccess={created => {
-          setCreateModalVisible(false);
-          navigate(`/projects/${created.id}/images`);
-        }}
-      />
+      <Suspense fallback={<Spin/>}>
+        {assignmentProject&&<ProjectAssignments project={assignmentProject} onClose={()=>setAssignmentProject(undefined)}/>}
+        {createModalVisible && <CreateProjectModal open onCancel={() => setCreateModalVisible(false)}
+          onSuccess={created => {
+            setCreateModalVisible(false);
+            navigate(`/projects/${created.id}/images`);
+          }} />}
+        {upload&&<ImageUploadDialog key={upload.id} open={uploadOpen} onClose={()=>setUploadOpen(false)}
+          projectId={upload.id} projectName={upload.project_name} initialName={upload.project_name} taskType={upload.task_type}
+          collections={collections} onBusyChange={setUploadBusy} onImported={()=>setRevision(n=>n+1)} />}
+        {picker&&<ProjectImagePicker key={picker.id} fromCollection projectId={picker.id} projectName={picker.project_name} taskType={picker.task_type}
+          onClose={()=>setPicker(undefined)} onAdded={(count,summary)=>{
+            setPicker(undefined);setRevision(n=>n+1);
+            message.success(summary||(count?`已添加 ${count} 张图片到 ${picker.project_name}`:'所选图片已在项目中'));
+          }}/>}
+      </Suspense>
+      {automation&&<Drawer open title={`预标注与AI审核 · ${automation.project_name}`} size="min(1100px, 100vw)" onClose={()=>setAutomation(undefined)}>
+        <Suspense fallback={<Spin/>}><AutomationPage key={automation.id} embeddedProject={automation} allowCreate/></Suspense>
+      </Drawer>}
 
       <Modal
         title="编辑项目"
@@ -347,7 +418,7 @@ export default function ProjectsPage() {
             name="project_name"
             label="项目名称"
             rules={[
-              { required: true, message: '请输入项目名称' },
+              { required: true, whitespace: true, message: '请输入项目名称' },
               { max: 200, message: '项目名称不能超过200个字符' },
             ]}
           >
@@ -369,7 +440,7 @@ export default function ProjectsPage() {
             rules={[{ type: 'array', required: true, min: 1, message: '请至少设置一个类别' },
               { validator: (_, labels: string[]=[]) => labels.every(label => label.trim()) && new Set(labels.map(label => label.trim())).size === labels.length
                 ? Promise.resolve() : Promise.reject(new Error('类别不能空白或重复')) }]}>
-            <Select aria-label="项目标注类别" mode="tags" tokenSeparators={[',', '，']} />
+            <Select aria-label="项目标注类别" mode="tags" tokenSeparators={[',', '，', '、']} />
           </Form.Item>}
 
           {editingProject&&<>

@@ -19,7 +19,8 @@ async page => {
     else if(path.endsWith('/check'))data={...platform,connection_status:'error',connection_error:'连接超时'};
     else if(path.startsWith('/api/smarteye/managed-platforms/')){if(method==='DELETE')platforms=platforms.filter(item=>!path.endsWith('/'+item.plat_id));data=platform;}
     else if(path==='/api/smarteye/devices')data={items:devices,total:2};
-    else if(path==='/api/smarteye/platform-list')data=[];
+    else if(path==='/api/smarteye/platform-list')data=[{value:'fixture',label:'隔离查询平台'}];
+    else if(path==='/api/smarteye/platforms')data={total:1,pages:1,records:[{platName:'隔离查询平台',deviceName:'隔离设备'}]};
     else if(path==='/api/smarteye/device-scenes/config')data={scenes:['工厂','河边'],classification_enabled:true};
     else if(path==='/api/smarteye/device-capture/schedules'){
       if(method==='POST')schedules=[{...request.postDataJSON(),sched_id:'schedule-fixture',running:false}];
@@ -32,14 +33,27 @@ async page => {
     }else if(path==='/api/smarteye/tasks')data=tasks;
     else if(path.endsWith('/cancel')){tasks[0].status='cancelled';data={};}
     else if(path.endsWith('/scene'))data={scene_labels:request.postDataJSON().scene_labels};
-    else if(path.startsWith('/api/smarteye/'))data={task_id:'task-fixture'};
-    else return route.fulfill({json:[]});
+    else if(path==='/api/projects/project-fixture')data={id:'project-fixture',project_name:'测试标注项目',task_type:'detection'};
+    else if(method==='POST'&&(path==='/api/smarteye/devices/classify'||path==='/api/smarteye/download'))data={task_id:'task-fixture'};
+    else return route.fulfill({status:599,json:{detail:'未配置的隔离接口'}});
     await route.fulfill({json:{code:0,data}});
   });
   try{
     await page.setViewportSize({width:1440,height:1000});
     await page.goto('http://localhost:3000/smarteye?project_id=project-fixture');
     const frame=page.frameLocator('iframe[title="SmartEye 数据拉取"]');
+    const narrow=async(width,label)=>{
+      await page.setViewportSize({width,height:844});
+      if(await page.evaluate(()=>{
+        const root=document.documentElement,main=document.querySelector('.platform-main');
+        const title=document.querySelector('.platform-header h1'),header=document.querySelector('.platform-header');
+        return root.scrollWidth>root.clientWidth+1||main.getBoundingClientRect().left>1||title.clientHeight>header.clientHeight;
+      }))throw Error(label+' 移动端外层溢出 '+width);
+      if(await frame.locator('html').evaluate(element=>element.scrollWidth>element.clientWidth+1))throw Error(label+' 移动端内容溢出 '+width);
+      const more=frame.getByRole('menuitem',{name:'更多功能',exact:true});
+      await more.waitFor();
+      return more;
+    };
     await frame.getByRole('heading',{name:'设备抓图与场景'}).waitFor();
     await frame.locator('thead').first().getByRole('checkbox').check();
     await frame.getByRole('button',{name:'创建定时拉图'}).click();
@@ -49,8 +63,6 @@ async page => {
     await modal.waitFor({state:'hidden'});
     const create=writes.find(write=>write.path.endsWith('/schedules'));
     if(create?.body.project_id!=='project-fixture'||create.body.devices.length!==2||create.body.devices[0].plat_id===create.body.devices[1].plat_id)throw Error('项目预选或设备复合标识丢失');
-    const embedded=page.frames().find(frame=>frame.url().includes('/smarteye/index.html'));
-    await embedded.evaluate(async()=>{const network=await import('/smarteye/network.ts');network.setDestination({purpose:'annotation',projectId:''});});
     await frame.getByRole('button',{name:/^暂\s*停$/}).click();
     await frame.getByRole('button',{name:/^启\s*用$/}).click();
     const start=writes.find(write=>write.path.endsWith('/schedule-fixture/start'));
@@ -91,27 +103,33 @@ async page => {
     await frame.getByRole('row').filter({has:frame.getByRole('cell',{name:'新平台',exact:true})}).getByRole('button',{name:'删除平台'}).click();
     await frame.getByRole('button',{name:/^确\s*定$/}).click();
     if(!writes.some(write=>write.method==='DELETE'&&write.path.endsWith('/new-platform')))throw Error('删除平台未提交');
-    await page.setViewportSize({width:390,height:844});
-    if(await frame.locator('html').evaluate(element=>element.scrollWidth>element.clientWidth+1))throw Error('平台管理移动端溢出');
+    await narrow(390,'平台管理');
     await page.screenshot({path:'output/playwright/platform-management-mobile.png',fullPage:true});
     await page.setViewportSize({width:1440,height:1000});
     await frame.getByRole('menuitem').filter({hasText:'设备抓图'}).click();
     await frame.getByRole('heading',{name:'设备抓图与场景'}).waitFor();
-    await page.setViewportSize({width:390,height:844});
-    if(await frame.locator('html').evaluate(element=>element.scrollWidth>element.clientWidth+1))throw Error('设备抓图移动端溢出');
+    await page.waitForFunction(()=>getComputedStyle(document.querySelector('.platform-main')).marginLeft==='216px');
+    await narrow(390,'设备抓图');
     await page.screenshot({path:'output/playwright/device-capture-mobile.png',fullPage:true});
     await page.setViewportSize({width:1440,height:1000});
+    await page.waitForFunction(()=>getComputedStyle(document.querySelector('.platform-main')).marginLeft==='216px');
     await page.screenshot({path:'output/playwright/device-capture-desktop.png',fullPage:true});
+    const more=await narrow(320,'设备抓图');
+    await more.click();
     await frame.getByRole('menuitem').filter({hasText:'检测查询'}).click();
+    await frame.getByRole('heading',{name:'目标检测结果查询'}).waitFor();
+    await page.setViewportSize({width:1440,height:1000});
     await frame.getByText('直接用于标注',{exact:true}).waitFor();
-    await frame.locator('html').evaluate(async()=>{
-      const network=await import('/smarteye/network.ts');
-      await network.apiFetch('/api/smarteye/download',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({platName:'fixture'})});
-    });
+    await frame.getByRole('button',{name:'选择查询平台'}).click();
+    await frame.getByText('隔离查询平台',{exact:true}).click();
+    await frame.getByRole('heading',{name:'目标检测结果查询'}).click();
+    await frame.getByRole('button',{name:'查询',exact:true}).click();
+    await Promise.all([page.waitForResponse(r=>new URL(r.url()).pathname==='/api/smarteye/download'),
+      frame.getByRole('button',{name:'下载所有图片'}).click()]);
     const projectPull=writes.find(write=>write.path==='/api/smarteye/download');
     if(projectPull?.headers['x-smarteye-project']!=='project-fixture'||projectPull.headers['x-smarteye-purpose']!=='annotation')throw Error('项目上下文未传递给旧页拉取');
     if(errors.length)throw Error(errors.join(';'));
-    return {checks:['所有 API 均使用隔离响应','同设备ID跨平台独立选择','项目入口预选并持久绑定','批量分类与人工修正','平台连接失败可见、密码不回显'],writes};
+    return {checks:['所有 API 均使用隔离响应','同设备ID跨平台独立选择','项目入口预选并持久绑定','批量分类与人工修正','平台连接失败可见、密码不回显','320/390 像素切换无横向溢出','窄屏能从更多功能进入检测查询'],writes};
   }catch(error){await page.screenshot({path:'output/playwright/device-management-failure.png',fullPage:true});throw error;
   }finally{page.off('pageerror',onError);await page.goto('about:blank');await page.unroute(apiPattern);await page.setViewportSize({width:1440,height:1000});}
 }

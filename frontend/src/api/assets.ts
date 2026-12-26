@@ -1,5 +1,6 @@
 // 资产管理API
 import apiClient from './client';
+import { preloadImageBlob } from '../utils/imageBlobCache';
 import type {AttributeFilters} from './objectAttributes';
 import type { AnnotationKind } from './annotations';
 export type AssetAttributeFilters=Pick<AttributeFilters,'attribute_key'|'attribute_value'|'attribute_state'>;
@@ -55,7 +56,7 @@ export interface AssetUploadResponse {
 }
 
 // 获取资产列表
-export const getAssets = async (params?: {
+type AssetQuery = {
   project_id?: string;
   annotation_status?: string;
   annotation_source?: string;
@@ -77,7 +78,9 @@ export const getAssets = async (params?: {
   platform_name?:string;device_name?:string;
   page?: number;
   page_size?: number;
-}&AssetAttributeFilters, signal?:AbortSignal): Promise<PaginatedResponse<Asset>> => {
+}&AssetAttributeFilters;
+
+async function assetPage(params?: AssetQuery & {include_total?: false}, signal?: AbortSignal) {
   const response = await apiClient.get('/api/assets', { params,paramsSerializer:{indexes:null},signal,skipErrorToast:!!signal });
   // Older backends ignore unknown query parameters; never present an unfiltered queue as filtered.
   if(params?.annotation_filter && params.annotation_filter!=='all' && response.headers['x-annotation-input-filter']!=='1')throw Error('后台尚未启用标注筛选');
@@ -94,7 +97,18 @@ export const getAssets = async (params?: {
   if(params?.work_job_id&&response.headers['x-asset-work-filter']!=='1')throw Error('后台尚未启用处理结果筛选');
   if(params?.crop_job_id&&response.headers['x-asset-crop-batch-filter']!=='1')throw Error('后台尚未启用切图批次筛选');
   return response.data;
-};
+}
+
+export const getAssets = (params?: AssetQuery, signal?: AbortSignal): Promise<PaginatedResponse<Asset>> =>
+  assetPage(params, signal);
+
+export async function getAssetAt(params: AssetQuery, signal?: AbortSignal): Promise<Asset | undefined> {
+  const token=globalThis.localStorage?.getItem('token');
+  const {items}=await assetPage({...params, page_size:1, include_total:false}, signal);
+  const asset: Asset | undefined=items[0];
+  if (asset && !signal?.aborted && token===globalThis.localStorage?.getItem('token')) preloadAsset(asset.id,asset);
+  return asset;
+}
 
 export function queueSearch(params:URLSearchParams) {
   return {
@@ -104,18 +118,18 @@ export function queueSearch(params:URLSearchParams) {
   };
 }
 
-export async function firstAnnotationImage(projectId:string,search:URLSearchParams,imageKind:AssetImageKind){
+export async function firstAnnotationImage(projectId:string,search:URLSearchParams,imageKind:AssetImageKind,signal?:AbortSignal){
   const status=search.get('review_status');
   const attributeState=search.get('attribute_state');
   const attributes=search.get('kind')==='image'&&search.has('attribute_key')?{
     attribute_key:search.get('attribute_key')||undefined,attribute_value:search.get('attribute_value')||undefined,
     attribute_state:attributeState as AssetAttributeFilters['attribute_state']||undefined,
   }:{};
-  return (await getAssets({...queueSearch(search),project_id:projectId,scope:'annotation',
+  return getAssetAt({...queueSearch(search),project_id:projectId,scope:'annotation',
     ai_pending:search.get('ai_pending')==='1'||undefined,annotation_kind:search.get('kind')==='detection'?'detection':'image',image_kind:imageKind,work_job_id:search.get('work_job_id')||undefined,
     collection_id:search.get('collection_id')||undefined,label:search.get('label')||undefined,crop_label:search.getAll('crop_label'),
     annotation_filter:readAnnotationFilter(search.get('annotation_filter')),keypoint_status:readKeypointStatus(search.get('keypoint_status')),
-    review_status:status==='pending'||status==='approved'||status==='rejected'?status:undefined,...attributes,page:1,page_size:1})).items[0];
+    review_status:status==='pending'||status==='approved'||status==='rejected'?status:undefined,...attributes,page:1},signal);
 }
 
 // 上传单个文件
@@ -163,26 +177,33 @@ export const uploadAssetsBatch = async (
 // Keep only recently prefetched metadata. Regular detail reads can refresh after edits.
 const prefetchedAssets = new Map<string, { expires: number; request: Promise<Asset> }>();
 const assetCacheKey = (assetId: string) => `${globalThis.localStorage?.getItem('token') ?? ''}:${assetId}`;
-const fetchAsset = async (assetId: string, skipErrorToast: boolean): Promise<Asset> =>
-  (await apiClient.get(`/api/assets/${assetId}`, {skipErrorToast})).data;
+export const getAsset = async (assetId: string, skipErrorToast=false, signal?: AbortSignal): Promise<Asset> =>
+  (await apiClient.get(`/api/assets/${assetId}`, {skipErrorToast,signal})).data;
 
-export function preloadAsset(assetId: string) {
+export function preloadAsset(assetId: string, known?: Asset) {
   const key = assetCacheKey(assetId);
-  if ((prefetchedAssets.get(key)?.expires ?? 0) > Date.now()) return;
-  const entry = {expires:Date.now()+30000, request:fetchAsset(assetId,true)};
+  const cached=prefetchedAssets.get(key);
+  if (!known && cached && cached.expires>Date.now()) return cached;
+  const entry = {expires:Date.now()+30000, request:known ? Promise.resolve(known) : getAsset(assetId,true)};
   prefetchedAssets.set(key,entry);
   if (prefetchedAssets.size>12) prefetchedAssets.delete(prefetchedAssets.keys().next().value!);
   void entry.request.catch(()=>{if(prefetchedAssets.get(key)===entry)prefetchedAssets.delete(key);});
+  return entry;
 }
 
-export const getAsset = async (assetId: string,skipErrorToast=false): Promise<Asset> => {
-  const key=assetCacheKey(assetId), cached=prefetchedAssets.get(key);
-  prefetchedAssets.delete(key);
-  if(cached && cached.expires>Date.now()){
-    try{return await cached.request;}catch{/* Retry through the normal request. */}
+export function preloadWorkspaceAsset(assetId: string, known?: Asset) {
+  preloadImageBlob(`/api/assets/${assetId}/content?preview=true`);
+  preloadAsset(assetId, known);
+}
+
+// Only reuse display metadata during navigation. Always read annotation versions separately.
+export async function getWorkspaceAsset(assetId: string) {
+  const pending = prefetchedAssets.get(assetCacheKey(assetId));
+  if (pending && pending.expires>Date.now()) {
+    try { return await pending.request; } catch { /* Retry failed prefetch on demand. */ }
   }
-  return fetchAsset(assetId,skipErrorToast);
-};
+  return preloadAsset(assetId).request;
+}
 
 export interface AssetNeighbors {
   position: number|null;
@@ -192,8 +213,8 @@ export interface AssetNeighbors {
   matched?:boolean;
 }
 
-export const getAssetNeighbors = async (assetId: string,label?:string,review_status?:'pending'|'approved'|'rejected',collection_id?:string,attributes:AssetAttributeFilters&Partial<ReturnType<typeof queueSearch>>&{quick?:boolean;annotation_filter?:AnnotationFilter;work_job_id?:string;image_kind?:AssetImageKind;annotation_kind?:'detection'|'image';ai_pending?:boolean;crop_label?:string[];keypoint_status?:KeypointStatus}={}): Promise<AssetNeighbors> => {
-  const response=await apiClient.get(`/api/assets/${assetId}/neighbors`,{params:{label,review_status,collection_id,...attributes},paramsSerializer:{indexes:null}});
+export const getAssetNeighbors = async (assetId: string,label?:string,review_status?:'pending'|'approved'|'rejected',collection_id?:string,attributes:AssetAttributeFilters&Partial<ReturnType<typeof queueSearch>>&{quick?:boolean;annotation_filter?:AnnotationFilter;work_job_id?:string;image_kind?:AssetImageKind;annotation_kind?:'detection'|'image';ai_pending?:boolean;crop_label?:string[];keypoint_status?:KeypointStatus}={},signal?:AbortSignal): Promise<AssetNeighbors> => {
+  const response=await apiClient.get(`/api/assets/${assetId}/neighbors`,{params:{label,review_status,collection_id,...attributes},paramsSerializer:{indexes:null},signal,skipErrorToast:!!signal});
   if(attributes.q&&response.headers['x-asset-filename-filter']!=='1')throw Error('后台尚未启用文件名搜索');
   if(attributes.annotation_source&&response.headers['x-annotation-source-filter']!=='1')throw Error('后台尚未启用标注来源筛选');
   if(attributes.scene&&response.headers['x-asset-scene-filter']!=='1')throw Error('后台尚未启用场景筛选');

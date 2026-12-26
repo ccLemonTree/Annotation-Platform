@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useEffectEvent, useLayoutEffect, useRef, useState } from 'react';
+import { memo, useCallback, useEffect, useEffectEvent, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import type { PointerEvent as ReactPointerEvent,ReactNode } from 'react';
 import { Button, Space, Tag } from 'antd';
 import { DetectionKeypoint, DetectionOutline } from './DetectionBoxOverlay';
@@ -12,6 +12,22 @@ type Props = {
   onSelect: (index: number) => void; onChange: (boxes: Box[], markedPoint?: string) => void; onDragging: (value: boolean) => void;
 };
 type Drag = { pointerId: number; mode: 'pan' | 'draw' | 'move' | 'resize' | 'keypoint'; handle: string | null; start: { x: number; y: number }; view: View; pointName?: string; inverse: DOMMatrix; index: number; before: Box[] };
+const CanvasKeypoint = memo(DetectionKeypoint);
+
+const BoxMarker = memo(function BoxMarker({ box, index, selected, stroke, color, alignEnd }: {
+  box: Box; index: number; selected: boolean; stroke: number; color: string; alignEnd: boolean;
+}) {
+  const lineWidth = selected ? stroke * 2 : stroke;
+  return <g>
+    <DetectionOutline box={box} fill="none" stroke="#000" strokeWidth={lineWidth + 4 * stroke} />
+    <DetectionOutline box={box} fill="none" stroke="#fff" strokeWidth={lineWidth + 2 * stroke} />
+    <DetectionOutline box={box} fill="rgba(22,119,255,.08)" stroke={color} strokeWidth={lineWidth} />
+    <text x={box.x + stroke * 2} textAnchor={alignEnd ? 'end' : 'start'}
+      y={Math.max(stroke * 10, box.y - stroke * 3)} fill="#fff" stroke="#000" strokeWidth={stroke * 1.6}
+      paintOrder="stroke" strokeLinejoin="round" fontSize={stroke * 8} pointerEvents="none">{index + 1} · {boxCaption(box)}</text>
+  </g>;
+});
+
 export default function DetectionCanvas({ image, width, height, boxes, selected, label, tool, keypoint, keypointNames, focusKeypoints, onFocusKeypoints, disabled, labels, ariaLabel='检测画框区域', toolbarExtra, onZoomIn, onSelect, onChange, onDragging }: Props) {
   const svg = useRef<SVGSVGElement>(null);
   const drag = useRef<Drag | null>(null);
@@ -62,7 +78,7 @@ export default function DetectionCanvas({ image, width, height, boxes, selected,
     if (!event.isPrimary || ![0, 1].includes(event.button)) return;
     svg.current!.focus(); event.preventDefault();
     const raw = point(event.clientX, event.clientY), p = clamp(raw);
-    const before = boxes.map(b => ({ ...b }));
+    const before = boxes.slice();
     const handle = (event.target as Element).getAttribute('data-resize');
     let mode: Drag['mode'], index = selected;
     let pointName: string | undefined;
@@ -96,12 +112,12 @@ export default function DetectionCanvas({ image, width, height, boxes, selected,
   };
   const move = (event: ReactPointerEvent<SVGSVGElement>) => {
     const d = drag.current; if (!d || d.pointerId !== event.pointerId) return;
-    const raw = point(event.clientX, event.clientY);
     if (d.mode === 'pan') {
       const fixed = svg.current!.createSVGPoint(); fixed.x = event.clientX; fixed.y = event.clientY;
       const local = fixed.matrixTransform(d.inverse);
       setView({ ...d.view, x: d.view.x + d.start.x - local.x, y: d.view.y + d.start.y - local.y }); return;
     }
+    const raw = point(event.clientX, event.clientY);
     const p = clamp(raw);
     let b = { ...d.before[d.index] };
     if (d.mode === 'draw') {
@@ -139,7 +155,8 @@ export default function DetectionCanvas({ image, width, height, boxes, selected,
   const displayed = previewBoxes || boxes;
   const active = displayed[selected];
   const stroke = Math.max(view.width / 450, 1), handle = Math.max(view.width / 80, 1);
-  return <div className="detection-canvas">
+  const focusDisabled = disabled || (!boxes.length && !focusKeypoints) || !!drag.current;
+  const toolbar = useMemo(() => (
     <Space wrap style={{ marginBottom: 12 }}>
       <Button aria-label="缩小图片" onClick={() => setView(v => zoomView(v, { x: v.x + v.width / 2, y: v.y + v.height / 2 }, 1 / 1.2, width, height))}>−</Button>
       <Tag aria-label="图片缩放比例" title="相对完整适应标注区的缩放比例">{view.x===0&&view.y===0&&view.width===width&&view.height===height?'适应 · ':''}{Math.round(width / view.width * 100)}%</Tag>
@@ -149,7 +166,7 @@ export default function DetectionCanvas({ image, width, height, boxes, selected,
         setView({ x: 0, y: 0, width, height });
       }}>适应图片</Button>
       {onFocusKeypoints && <Button type={focusKeypoints ? 'primary' : 'default'} aria-pressed={!!focusKeypoints}
-        disabled={disabled || (!boxes.length && !focusKeypoints) || !!drag.current}
+        disabled={focusDisabled}
         title="标齐当前框后自动聚焦下一个缺少关键点的框"
         onClick={() => {
           onFocusKeypoints(!focusKeypoints);
@@ -157,6 +174,9 @@ export default function DetectionCanvas({ image, width, height, boxes, selected,
         }}>{focusKeypoints ? '退出连续聚焦' : '连续聚焦标注关键点'}</Button>}
       {toolbarExtra}
     </Space>
+  ), [width, height, view, onZoomIn, focusKeypoints, onFocusKeypoints, focusDisabled, toolbarExtra]);
+  return <div className="detection-canvas">
+    {toolbar}
     <svg ref={svg} className="workspace-canvas" aria-label={ariaLabel} role="img" tabIndex={0}
       viewBox={`${view.x} ${view.y} ${view.width} ${view.height}`}
       style={{ width: '100%', aspectRatio: `${width} / ${height}`, maxHeight: '70dvh', display: 'block', marginInline: 'auto', background: '#111', touchAction: 'none', cursor: tool !== 'select' ? 'crosshair' : 'default' }}
@@ -171,14 +191,10 @@ export default function DetectionCanvas({ image, width, height, boxes, selected,
         }
       }}>
       <image href={image} width={width} height={height} preserveAspectRatio="none" />
-      {displayed.map((b, i) => <g key={i}>
-        <DetectionOutline box={b} fill="none" stroke="#000" strokeWidth={(i === selected ? 2 : 1) * stroke + 4 * stroke} />
-        <DetectionOutline box={b} fill="none" stroke="#fff" strokeWidth={(i === selected ? 2 : 1) * stroke + 2 * stroke} />
-        <DetectionOutline box={b} fill="rgba(22,119,255,.08)" stroke={labelColor(b.label, labels)} strokeWidth={i === selected ? stroke * 2 : stroke} />
-        <text x={b.x + stroke * 2}
-          textAnchor={(b.plate_review || (b.keypoints?.length === 4 && b.description)) && b.x > view.x + view.width * .6 ? 'end' : 'start'} y={Math.max(stroke * 10, b.y - stroke * 3)} fill="#fff" stroke="#000" strokeWidth={stroke * 1.6} paintOrder="stroke" strokeLinejoin="round" fontSize={stroke * 8} pointerEvents="none">{i + 1} · {boxCaption(b)}</text>
-      </g>)}
-      {displayed.map((box, i) => box.keypoints?.map(point => <DetectionKeypoint key={i + ':' + point.name}
+      {displayed.map((box, i) => <BoxMarker key={i} box={box} index={i} selected={i === selected}
+        stroke={stroke} color={labelColor(box.label, labels)}
+        alignEnd={!!(box.plate_review || (box.keypoints?.length === 4 && box.description)) && box.x > view.x + view.width * .6} />)}
+      {displayed.map((box, i) => box.keypoints?.map(point => <CanvasKeypoint key={i + ':' + point.name}
         point={point} radius={stroke * (i === selected ? 4 : 3)} interactive={i === selected && (tool === 'keypoint' || !!plateCorners(box)) && !disabled && (!keypointNames || keypointNames.includes(point.name))} />))}
       {active && !plateCorners(active) && !disabled && tool !== 'keypoint' && ([['nw',0,0],['n',.5,0],['ne',1,0],['e',1,.5],['se',1,1],['s',.5,1],['sw',0,1],['w',0,.5]] as const).map(([direction,x,y]) =>
         <rect key={direction} data-resize={direction} aria-label={`调整框 ${direction}`} x={active.x + active.width * x - handle / 2} y={active.y + active.height * y - handle / 2}

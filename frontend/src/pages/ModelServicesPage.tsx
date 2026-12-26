@@ -187,7 +187,7 @@ export default function ModelServicesPage() {
   const closeTrial = () => { clearTrialResult(); setTrial(undefined); };
 
   return <>
-    {params.get('project_id')&&<div className="platform-related" style={{marginBottom:12}}><Link to={`/projects/${encodeURIComponent(params.get('project_id')!)}/prepare`}>← 返回当前项目的标注准备</Link></div>}
+    {params.get('project_id')&&<div className="platform-related" style={{marginBottom:12}}><Link to={`/projects/${encodeURIComponent(params.get('project_id')!)}/prepare`}>← 返回当前项目的批量处理</Link></div>}
     <Card>
       <div className="page-toolbar">
         <Typography.Title level={4} style={{ margin: 0 }}>模型服务</Typography.Title>

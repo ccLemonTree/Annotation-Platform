@@ -133,7 +133,8 @@ def install_hooks(app):
 
     @app.route('/tasks', methods=['GET'])
     def list_tasks():
-        return jsonify(code=0, data=get_runtime().list(tenant_id=actor.get()['tenant_id']))
+        runtime, tenant_id = get_runtime(), actor.get()['tenant_id']
+        return jsonify(code=0, data=runtime.with_project_names(runtime.list(tenant_id=tenant_id), tenant_id))
 
     @app.route('/tasks/<task_id>', methods=['GET'])
     def task_detail(task_id):

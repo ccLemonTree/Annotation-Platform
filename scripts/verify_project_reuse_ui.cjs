@@ -3,7 +3,7 @@ async page=>{
   const source={...target,id:'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb',project_name:'来源检测项目'};
   const image={id:'cccccccc-cccc-4ccc-8ccc-cccccccccccc',original_name:'reuse.jpg',scene_labels:['工厂'],scene_status:'completed',collection_names:['历史集'],has_imported_annotation:true,file_size:1024};
   const pattern=/^http:\/\/localhost:3000\/api\//;const reads=[],writes=[];
-  const uploadImage='dddddddd-dddd-4ddd-8ddd-dddddddddddd';let uploadAttempts=0,attached=false;
+  const uploadImage='dddddddd-dddd-4ddd-8ddd-dddddddddddd';let uploadAttempts=0,attached=false,fileKey;
   const upload={id:'upload-fixture',filename:'batch.png',collection_id:'collection-fixture',status:'completed',size:10,uploaded_parts:[],uploaded_bytes:10,chunk_size:1024,min_long_edge:0,result:{imported:0,duplicates:1,filtered:0,invalid:0,ignored:0,errors:[]}};
   await page.addInitScript(()=>{if(location.protocol==='http:')localStorage.setItem('token','isolated-reuse-token');});
   await page.route(pattern,async route=>{
@@ -17,7 +17,15 @@ async page=>{
           labels:labels.map(row=>({...row,images:1,image_ids:[image.id],count:1}))}});
       }
       const body=request.postDataJSON();writes.push({path,body});
-      if(path==='/api/image-uploads')return route.fulfill({json:upload});
+      if(path==='/api/image-uploads/batches'){
+        if(body.project_id!==target.id||body.file_keys.length!==1)throw Error('上传批次项目错误');
+        fileKey=body.file_keys[0];
+        return route.fulfill({json:{id:'batch',completed_keys:uploadAttempts?[fileKey]:[]}});
+      }
+      if(path==='/api/image-uploads'){
+        if(body.batch_id!=='batch'||body.file_key!==fileKey)throw Error('上传未绑定批次');
+        return route.fulfill({json:upload});
+      }
       if(path==='/api/images/associate'&&body.image_ids.includes(uploadImage)){
         uploadAttempts++;if(uploadAttempts===1)return route.fulfill({status:503,json:{detail:'隔离测试：关联中断'}});
         attached=true;
@@ -34,11 +42,14 @@ async page=>{
     else if(path==='/api/images/selection')data=url.searchParams.has('review_status')?{image_ids:[image.id],total:1}:{image_ids:[image.id,'empty'],total:2};
     else if(path==='/api/image-uploads/config')data={chunk_size:1024,max_file_size:100000,max_image_size:100000,max_expanded_size:100000,max_entries:100,retention_days:1};
     else if(path==='/api/image-uploads/upload-fixture/images')data={image_ids:[uploadImage],total:1,page:1,page_size:1000};
+    else if(path==='/api/image-uploads/batches')data=fileKey?[{id:'batch',created_at:target.created_at,collection_name:'历史集',total:1,completed:1,failed:0,remaining:0,pending:0,processing:0}]:[];
+    else if(path==='/api/image-uploads/batches/batch/files')data=[{file_key:fileKey,status:'completed',upload_id:upload.id,result:upload.result}];
     else if(path==='/api/image-uploads')data=[];
     else if(path==='/api/images/ingest-settings')data={min_long_edge:0,classification_enabled:false};
+    else if(path==='/api/assets/collections'||path==='/api/images/source-platforms')data=[];
     else if(path==='/api/assets')data={items:attached?[{...image,id:'uploaded-asset',project_id:target.id,annotation_status:'pending',scene_status:'unclassified',scene_metadata:{basis:'device_name',device_scene_status:'pending'},device_info:{sources:[{device_name:'工厂南门摄像头'},{device_name:'仓库通道摄像头'}]}}]:[],total:attached?1:0};
     else if(path.endsWith('/content'))return route.fulfill({contentType:'image/svg+xml',body:'<svg xmlns="http://www.w3.org/2000/svg" width="10" height="10"/>'});
-    else data=[];
+    else throw Error('Unexpected read '+path);
     await route.fulfill({headers:{'X-Annotation-Label-Filter':'1','X-Asset-Scene-Filter':'1'},json:data});
   });
   const choose=async(name,text)=>{const field=page.getByRole('combobox',{name,exact:true});await field.click();await page.locator('.ant-select-dropdown:visible :is(.ant-select-item-option-content,.ant-select-tree-title)').getByText(text,{exact:true}).click();};
@@ -83,7 +94,13 @@ async page=>{
     const yolo=writes.at(-1).body;
     if(yolo.image_ids.length!==1||yolo.image_ids[0]!==image.id||!yolo.include_imported_annotations||yolo.include_empty_annotations||
       yolo.label_mapping['name:person']!=='人'||yolo.label_mapping['id:foo:0']!=='人')throw Error('YOLO 映射或图片范围错误');
-    await choose('项目标注标签','人');await page.getByRole('combobox',{name:'项目图片场景'}).fill('工厂');await page.getByRole('combobox',{name:'项目图片场景'}).press('Enter');
+    await drawer.waitFor({state:'hidden'});
+    await page.getByText('筛选与批量管理',{exact:true}).click();
+    await choose('筛选标注标签','人');
+    await Promise.all([
+      page.waitForRequest(r=>{const url=new URL(r.url());return url.pathname==='/api/assets'&&url.searchParams.get('label')==='人'&&url.searchParams.get('scene')==='工厂';}),
+      choose('项目图片场景','工厂'),
+    ]);
     if(!reads.some(value=>{const url=new URL(value);return url.pathname==='/api/assets'&&url.searchParams.get('label')==='人'&&url.searchParams.get('scene')==='工厂';}))throw Error('项目标签与场景未共同筛选');
     const link=page.getByRole('link',{name:'项目数据拉取'});if(!(await link.getAttribute('href')).includes(target.id))throw Error('拉取入口丢项目');
     await page.getByRole('button',{name:'上传到项目',exact:true}).click();
@@ -91,14 +108,15 @@ async page=>{
     await modal.getByLabel('上传图片集名称',{exact:true}).fill('历史集');
     await modal.getByLabel('上传图片或压缩包',{exact:true}).setInputFiles({name:'batch.png',mimeType:'image/png',buffer:Buffer.from('fixture')});
     await modal.getByRole('button',{name:'开始 / 继续上传',exact:true}).click();
-    await modal.getByRole('alert').filter({hasText:'503'}).waitFor();
-    await modal.getByRole('button',{name:'开始 / 继续上传',exact:true}).click();
-    await modal.getByText(/已关联“目标检测项目”新增 1 张/).waitFor();
+    await modal.getByRole('alert').filter({hasText:'隔离测试：关联中断'}).waitFor();
+    await modal.getByRole('button',{name:'重试失败 / 继续上传',exact:true}).click();
+    await modal.getByText(/项目新增 1 张/).first().waitFor();
+    if(writes.filter(x=>x.path==='/api/image-uploads').length!==1)throw Error('关联重试不应再次上传文件');
     const uploadWrites=writes.filter(write=>write.path==='/api/images/associate'&&write.body.image_ids.includes(uploadImage));
     if(uploadWrites.length!==2||uploadWrites.some(write=>write.body.project_id!==target.id||write.body.image_ids.length!==1||write.body.image_ids.includes(image.id)))throw Error('上传未精确按批次关联或失败后未重试');
     await modal.getByRole('button',{name:'关闭',exact:true}).click();
     await page.getByText('待设备分类',{exact:true}).waitFor();
-    await page.getByText('按设备名',{exact:true}).waitFor();
+    await page.getByText('设备标签来自设备名',{exact:true}).waitFor();
     await page.getByRole('cell',{name:'工厂南门摄像头、仓库通道摄像头',exact:true}).waitFor();
     await page.getByText('隔离测试：关联中断',{exact:true}).waitFor({state:'hidden'});
     await page.locator('.ant-spin-spinning').waitFor({state:'hidden'});
@@ -114,7 +132,7 @@ async page=>{
     await page.goto('http://localhost:3000/projects');
     if(await page.getByRole('menuitem',{name:'共享数据源',exact:true}).count())throw Error('共享数据源仍作为一级菜单');
     await page.getByRole('link',{name:'共享数据源',exact:true}).first().waitFor();
-    await page.getByRole('button',{name:'进入项目',exact:true}).first().waitFor();
+    await page.getByRole('link',{name:'进入项目 '+target.project_name,exact:true}).first().waitFor();
     await page.locator('.ant-spin-spinning').waitFor({state:'hidden'});
     await page.screenshot({path:'output/playwright/project-entry-desktop.png',fullPage:true,animations:'disabled'});
     return {checks:['项目内复用入口','来源标签+场景组合全选','仅approved标注显式复制确认','YOLO模式互斥','已有标注保护计数','项目标签场景筛选与拉取上下文','项目上传仅关联实际批次且失败可重试'],scope:'全部根/api隔离，无真实图片或标注改动'};

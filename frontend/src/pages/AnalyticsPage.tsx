@@ -1,11 +1,11 @@
 import { useEffect, useState } from 'react';
 import { useSearchParams } from 'react-router-dom';
-import { Alert, Button, Card, Col, DatePicker, Popover, Row, Segmented, Select, Space, Statistic, Table, Typography } from 'antd';
+import { Alert, Button, Card, Col, DatePicker, Popover, Row, Segmented, Space, Statistic, Table, Typography } from 'antd';
 import { isAxiosError } from 'axios';
 import dayjs from 'dayjs';
 import { getAnalytics } from '../api/analytics';
 import type { Analytics, AnalyticsFilters, Operations } from '../api/analytics';
-import { getProjects, type Project } from '../api/projects';
+import ProjectSearchSelect from '../components/ProjectSearchSelect';
 import WorkloadCharts from '../components/WorkloadCharts';
 import { duration, hourlyRate } from '../utils/workEffort';
 
@@ -26,8 +26,8 @@ function combinedEffort(operations:Operations) {
   };
 }
 
-function Workload({workload:w, efficiency:e, projects, range}: Pick<Analytics, 'workload'|'efficiency'> & {
-  projects:Project[]; range:[dayjs.Dayjs,dayjs.Dayjs]|null;
+function Workload({workload:w, efficiency:e, range}: Pick<Analytics, 'workload'|'efficiency'> & {
+  range:[dayjs.Dayjs,dayjs.Dayjs]|null;
 }) {
   const totals=e.operations;
   const total=combinedEffort(totals);
@@ -75,7 +75,7 @@ function Workload({workload:w, efficiency:e, projects, range}: Pick<Analytics, '
         <br/>实测从图片就绪到提交，切到后台或空闲 60 秒暂停。历史按同一成员在同一项目的相邻操作间隔估算，可能包含加载等待。
       </Typography.Paragraph>
     </Card>
-    <WorkloadCharts efficiency={e} projects={projects} range={range}/>
+    <WorkloadCharts efficiency={e} range={range}/>
     <Card title="模型与其他操作" size="small">
       <Space wrap size="large">
         <span>模型生成 {countText(w.automatic_annotation_events)} 次</span><span>自动审核结论 {countText(w.automatic_review_events)} 次</span>
@@ -99,29 +99,13 @@ function Quality({quality:q}: Pick<Analytics,'quality'>) {
 
 export default function AnalyticsPage() {
   const [params,setParams]=useSearchParams();
-  const [projects,setProjects]=useState<Project[]>([]);
   const projectId=params.get('project_id')||undefined;
   const [section,setSection]=useState<'workload'|'quality'>('workload');
   const [range,setRange]=useState<[dayjs.Dayjs,dayjs.Dayjs]|null>(()=>[dayjs(),dayjs()]);
   const [data,setData]=useState<Partial<Analytics>>();
   const [loading,setLoading]=useState(true);
   const [error,setError]=useState('');
-  const [projectError,setProjectError]=useState('');
   const [reload,setReload]=useState(0);
-  useEffect(()=>{
-    let active=true;
-    (async()=>{
-      const items:Project[]=[];
-      let page=1,total=1;
-      while(items.length<total){
-        const result=await getProjects({page:page++,page_size:100});
-        items.push(...result.items);total=result.total;
-        if(!result.items.length||!active)break;
-      }
-      if(active)setProjects(items);
-    })().catch(()=>{if(active)setProjectError('项目列表读取失败，请刷新重试');});
-    return ()=>{active=false;};
-  },[]);
   useEffect(()=>{
     const controller=new AbortController();
     setLoading(true);setError('');setData(undefined);
@@ -143,9 +127,8 @@ export default function AnalyticsPage() {
       <Space wrap>
         <Segmented aria-label="分析内容" options={[{value:'workload',label:'人工效率'},{value:'quality',label:'标注质量'}]}
           value={section} onChange={value=>setSection(value as 'quality'|'workload')}/>
-        <Select aria-label="统计项目" allowClear showSearch optionFilterProp="label" placeholder="全部项目" style={{width:220}} value={projectId}
-          onChange={id=>{const next=new URLSearchParams(params);if(id)next.set('project_id',id);else next.delete('project_id');setParams(next);}}
-          options={projects.map(p=>({value:p.id,label:p.project_name}))}/>
+        <ProjectSearchSelect aria-label="统计项目" allowClear placeholder="全部项目" style={{width:220}} value={projectId}
+          onChange={id=>{const next=new URLSearchParams(params);if(id)next.set('project_id',id);else next.delete('project_id');setParams(next);}}/>
         <DatePicker.RangePicker style={{maxWidth:'100%'}} aria-label="统计日期" allowClear value={range} placeholder={['不限开始日期','不限结束日期']}
           presets={[{label:'今天',value:[today,today]},{label:'近 7 天',value:[today.subtract(6,'day'),today]},
             {label:'近 30 天',value:[today.subtract(29,'day'),today]}]}
@@ -161,11 +144,10 @@ export default function AnalyticsPage() {
         {section==='workload'?' · 按操作时间统计，自动生成和导入不计入人工工作量。':' · 按最新标注的创建日期筛选。流程通过率反映已审核图片的通过比例，不能用于评估模型准确率。'}
       </Typography.Text></div>
     </Card>
-    {projectError&&<Alert type="warning" showIcon title={projectError}/>}
     {error&&<Alert type="error" showIcon title={error} action={<Button onClick={()=>setReload(n=>n+1)}>重试</Button>}/>}
     {loading&&<Card loading/>}
     {!loading && section==='workload' && data?.workload && data.efficiency &&
-      <Workload workload={data.workload} efficiency={data.efficiency} projects={projects} range={range}/>}
+      <Workload workload={data.workload} efficiency={data.efficiency} range={range}/>}
     {!loading && section==='quality' && data?.quality && <Quality quality={data.quality}/>}
   </Space>;
 }

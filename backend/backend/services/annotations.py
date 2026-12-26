@@ -4,7 +4,6 @@ from copy import deepcopy
 from datetime import datetime
 from fastapi import HTTPException
 from sqlalchemy import select, update, func
-from api.asset_routes import scoped_asset
 from models import Annotation, Asset, Project, AnnotationEvent, User
 from models.annotation import ReviewClaim
 from services.annotation_scope import require_annotation_asset
@@ -99,13 +98,14 @@ async def check_claim(db, asset_id, user_id, token=None):
 
 
 async def locked_annotation(db, annotation_id, tenant_id):
-    asset_id = await db.scalar(select(Annotation.asset_id).join(Asset).join(Project).where(
-        Annotation.id == annotation_id, Project.tenant_id == tenant_id,project_condition(db)))
-    if asset_id is None:
+    asset = await db.scalar(select(Asset).join(Project).join(Annotation, Annotation.asset_id == Asset.id)
+        .where(Annotation.id == annotation_id, Project.tenant_id == tenant_id, project_condition(db))
+        .with_for_update(of=Asset).execution_options(populate_existing=True))
+    if asset is None:
         raise HTTPException(404, '标注不存在')
-    asset = await scoped_asset(db, asset_id, tenant_id, for_update=True)
+    # A concurrent writer can replace the latest version while we wait for the asset lock.
     annotation = await db.get(Annotation, annotation_id, populate_existing=True)
-    if annotation is None:
+    if annotation is None or annotation.asset_id != asset.id:
         raise HTTPException(404, '标注不存在')
     if not annotation.is_latest:
         raise HTTPException(409, '此版本已过期，请重新打开最新标注')
@@ -120,9 +120,10 @@ async def sync_state(db, asset):
     await db.flush()
     project=await db.get(Project,asset.project_id)
     kind='detection' if project.task_type=='detection' else 'image'
-    latest = await db.scalar(select(Annotation).where(Annotation.asset_id == asset.id, Annotation.is_latest.is_(True),
-        Annotation.has_project_format(project.task_type)))
-    after = 'pending' if latest is None else ('reviewed' if latest.status_for(kind) == 'approved' else 'completed')
+    latest = (await db.execute(select(Annotation.status_for_query(kind)).where(
+        Annotation.asset_id == asset.id, Annotation.is_latest.is_(True),
+        Annotation.has_project_format(project.task_type)))).one_or_none()
+    after = 'pending' if latest is None else ('reviewed' if latest[0] == 'approved' else 'completed')
     asset.annotation_status = after
     delta = int(after in ('completed', 'reviewed')) - int(before in ('completed', 'reviewed'))
     reviewed_delta = int(after == 'reviewed') - int(before == 'reviewed')
@@ -256,11 +257,11 @@ async def review(db, annotation, asset, approved, comment, user_id, source='manu
     if approved and kind=='detection' and any('yolo_class_id' in box for box in annotation.annotation_data['boxes']):
         raise HTTPException(400,'请先为所有导入框设置类别')
     negative=kind=='detection' and annotation.annotation_data.get('boxes')==[]
-    queued=await db.scalar(select(AutomationItem.id).where(AutomationItem.annotation_id==annotation.id,
-        AutomationItem.annotation_version==annotation.version,AutomationItem.status=='needs_review').limit(1))
     if negative and source!='manual':
         raise HTTPException(403,'负样本必须由人工审核')
-    if queued and kind!='image' and not negative:
+    if kind!='image' and not negative and await db.scalar(select(AutomationItem.id).where(
+        AutomationItem.annotation_id==annotation.id, AutomationItem.annotation_version==annotation.version,
+        AutomationItem.status=='needs_review').limit(1)):
         actor=await db.get(User,user_id)
         if source=='ai' or actor is None or actor.role!='admin':
             raise HTTPException(403,'AI转管理员的非负样本必须由管理员最终审核')
@@ -277,7 +278,7 @@ async def review(db, annotation, asset, approved, comment, user_id, source='manu
         annotation.review_status=status
     annotation.review_comment = comment
     annotation.reviewer_id = user_id if source=='manual' else None
-    annotation.reviewed_at = datetime.utcnow()
+    annotation.updated_at = annotation.reviewed_at = datetime.utcnow()
     record_event(db, asset, user_id, 'approve' if approved else 'reject', {
         'annotation_id': str(annotation.id), 'version': annotation.version, 'comment': comment,'source':source,'kind':kind,
         **({'work_session': work_session.model_dump(mode='json')} if work_session else {})})

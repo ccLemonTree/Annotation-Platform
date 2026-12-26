@@ -1,6 +1,7 @@
 async page=>{
   page.setDefaultTimeout(12000);
   const origin='http://localhost:3000',id='11111111-1111-4111-8111-111111111111';
+  const job='55555555-5555-4555-8555-555555555555';
   const checks=[],requests=[],writes=[],unexpected=[],errors=[],snapshotReads={detection:0,caption:0};
   let taskType='detection',saved;
   const project=()=>({id,project_name:'隔离训练项目',task_type:taskType,status:'active',label_schema:{labels:['car']},total_assets:2,annotated_count:2,reviewed_count:2,created_at:'2026-11-06T00:00:00Z'});
@@ -19,9 +20,10 @@ async page=>{
     if(method!=='GET')writes.push({path,method,body});
     let data,status=200;
     if(path==='/api/auth/me')data=user;
+    else if(path==='/api/training/trainers'||path.endsWith('/annotation-scopes')||path.endsWith('/snapshot-jobs'))data=[];
     else if(path===`/api/projects/${id}`)data=project();
     else if(path==='/api/projects')data=pageData([project()]);
-    else if(path===`/api/projects/${id}/stats`)data={total_assets:2,annotated_count:2,reviewed_count:2};
+    else if(path===`/api/projects/${id}/stats`)data={work_job_id:url.searchParams.get('work_job_id'),image_kind:url.searchParams.get('image_kind')||'all',total_assets:2,annotated_count:2,reviewed_count:2};
     else if(path==='/api/training/catalog')data={
       yolo26:{name:'YOLO26',image:'fixture/yolo:isolated',defaults:{epochs:2,batch:4,device:'auto'},environment:{CUDA_VISIBLE_DEVICES:'auto'},schema:{properties:{epochs:{type:'integer'},batch:{type:'integer'},device:{type:'string'}}}},
       swift_sft:{name:'Swift 大模型SFT',image:'fixture/swift:isolated',defaults:{task_type:'causal_lm',loss_type:null,num_train_epochs:1},environment:{CUDA_VISIBLE_DEVICES:'auto'},schema:{properties:{task_type:{type:'string',enum:['causal_lm','embedding']},num_train_epochs:{type:'number'}}}}};
@@ -30,9 +32,10 @@ async page=>{
     else if(path==='/api/gpu-resources')data={server_name:'fixture',collected_at:'2026-11-06T00:00:00Z',cached:true,processes_complete:true,warnings:[],
       gpus:[{uuid:'GPU-fixture-1',index:0,name:'隔离GPU',memory_free_mib:24576}],processes:[]};
     else if(path===`/api/export/projects/${id}/snapshots`){
+      if(url.searchParams.has('summary_only'))return route.fulfill({json:[]});
       snapshotReads[taskType]++;
       if(snapshotReads[taskType]===1){status=503;data={detail:'隔离冻结列表暂时不可用，请重试'};}
-      else data=[snapshot()];
+      else data=taskType==='detection'&&snapshotReads.detection===2?[]:[snapshot()];
     }else if(path==='/api/training/runs'&&method==='POST'){
       saved={id:'44444444-4444-4444-8444-444444444444',name:body.name,kind:body.kind,status:'draft',config:body,
         source:{kind:'snapshot',id:body.snapshot_id,project_id:id,sha256:'a'.repeat(64),format:snapshot().format},
@@ -47,13 +50,14 @@ async page=>{
   };
   const onError=error=>errors.push(error.message);
   page.on('pageerror',onError);
-  await page.addInitScript(user=>{localStorage.setItem('token','isolated-project-training');localStorage.setItem('user',JSON.stringify(user));},user);
+  await page.addInitScript(user=>{if(location.origin!=='http://localhost:3000')return;localStorage.setItem('token','isolated-project-training');localStorage.setItem('user',JSON.stringify(user));},user);
   await page.route(api,handler);
   try{
     await page.setViewportSize({width:1440,height:1000});
     for(const type of ['detection','caption']){
       taskType=type;saved=undefined;
-      await page.goto(origin+`/projects/${id}/deliver`);
+      const scope=type==='detection'?'?work_job_id='+job+'&image_kind=originals':'';
+      await page.goto(origin+`/projects/${id}/deliver`+scope);
       await page.getByRole('button',{name:'创建训练任务',exact:true}).waitFor();
       addCheck(await page.getByRole('dialog').count()===0,`${type}：进入项目先显示任务列表，不自动创建`);
       const query=requests.filter(row=>row.path==='/api/training/runs'&&row.method==='GET').at(-1);
@@ -67,22 +71,41 @@ async page=>{
       const failure=type==='caption'?'读取冻结版本失败，请点击“重新读取冻结版本”重试':'隔离冻结列表暂时不可用，请重试';
       await dialog.getByText(failure,{exact:true}).first().waitFor();
       addCheck(snapshotReads[type]===1,`${type}：首次冻结版本请求503后显示恢复提示`);
-      if(type==='caption')addCheck(await dialog.getByRole('button',{name:'冻结当前标注',exact:true}).isEnabled(),'caption：读取旧版本失败仍可冻结当前标注');
-      await dialog.getByRole('button',{name:'重新读取冻结版本'}).click();
+      if(type==='caption')addCheck((await dialog.getByRole('link',{name:'前往项目导出与冻结'}).getAttribute('href'))==='/projects/'+id+'/deliver#freeze-data','caption：旧版本读取失败时可前往本项目重新冻结');
+      const empty=dialog.getByText('没有可用于当前训练器的冻结版本',{exact:true});
+      if(type==='detection')addCheck(!await empty.count(),'冻结列表读取失败时不会同时误报没有可用版本');
+      const retry=dialog.getByRole('button',{name:'重新读取冻结版本'});
+      await retry.click();
+      if(type==='detection'){
+        await empty.waitFor();
+        const review=new URL(await dialog.getByRole('link',{name:'查看待审核'}).getAttribute('href'),origin);
+        const freeze=await dialog.getByRole('link',{name:'前往项目导出与冻结'}).getAttribute('href');
+        addCheck(!await dialog.getByText(failure,{exact:true}).count()&&review.searchParams.get('project_id')===id&&
+          review.searchParams.get('work_job_id')===job&&review.searchParams.get('image_kind')==='originals'&&review.searchParams.get('review_status')==='pending'&&
+          freeze==='/projects/'+id+'/deliver'+scope+'#freeze-data','确认没有冻结版本后，去审核和冻结均保留工作流及图片类型');
+        await retry.click();
+      }
       const snapshotPicker=dialog.getByRole('combobox',{name:type==='caption'?'平台数据冻结版本':'冻结版本'});
       await snapshotPicker.click();
       await page.locator('.ant-select-dropdown:visible').getByText(type==='caption'?/swift_sft · 图片描述配对 · 2 条/:/YOLO ·/).click();
-      addCheck(snapshotReads[type]===2,`${type}：锁定项目重试成功并可选择冻结版本`);
+      addCheck(snapshotReads[type]===(type==='detection'?3:2),`${type}：锁定项目重试成功并可选择冻结版本`);
       await dialog.getByRole('textbox',{name:'任务名称'}).fill(`${type}隔离冻结训练`);
       const gpu=dialog.getByRole('combobox',{name:'物理GPU（明确分配）'});
-      await gpu.click();await page.locator('.ant-select-dropdown:visible').getByText(/隔离GPU · 空闲24GiB/).click();await page.keyboard.press('Escape');
-      await dialog.getByRole('textbox',{name:'服务器基础权重文件或模型目录'}).waitFor();
+      await gpu.click();
+      const gpuLabel='0 · 隔离GPU · 空闲24GiB';
+      await page.locator('.ant-select-dropdown:visible .ant-select-item-option-content').filter({hasText:gpuLabel}).waitFor();
+      await gpu.press('Enter');
+      await dialog.getByText(gpuLabel,{exact:true}).waitFor();
+      await gpu.press('Escape');
+      await dialog.getByText('高级配置（权重路径、镜像与训练参数）',{exact:true}).click();
+      await dialog.getByRole('textbox',{name:/服务器基础权重文件/}).waitFor();
       await page.screenshot({path:`output/playwright/project-training-${type}-retry.png`,fullPage:true,animations:'disabled'});
       const before=writes.length;
       await dialog.getByRole('button',{name:'保存任务配置',exact:true}).click();
       await dialog.waitFor({state:'hidden'});
       const write=writes.slice(before).find(row=>row.path==='/api/training/runs'&&row.method==='POST');
       addCheck(!!write&&write.body.snapshot_id===snapshot().id&&write.body.dataset_path==='',`${type}：保存只提交所选平台冻结版本`);
+      addCheck(write.body.gpu_uuids?.length===1&&write.body.gpu_uuids[0]==='GPU-fixture-1',`${type}：保存的物理 GPU 与页面选择一致`);
       addCheck(write.body.kind===(type==='caption'?'swift_sft':'yolo26'),`${type}：默认选择适用训练器`);
       addCheck(saved?.status==='draft',`${type}：保存为待启动任务`);
       await page.screenshot({path:`output/playwright/project-training-${type}-saved.png`,fullPage:true,animations:'disabled'});

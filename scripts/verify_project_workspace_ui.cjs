@@ -3,14 +3,14 @@ async page=>{
   const origin='http://localhost:3000',id='11111111-1111-4111-8111-111111111111',newId='22222222-2222-4222-8222-222222222222';
   const checks=[],requests=[],writes=[],unexpected=[],errors=[],layoutFailures=[];
   let role='admin',emptyProjects=false,project={id,project_name:'隔离工作流项目',task_type:'detection',status:'active',description:'隔离验收',label_schema:{labels:['car']},total_assets:12,annotated_count:8,reviewed_count:6,created_at:'2026-11-06T00:00:00Z'};
-  let created;
+  let created,searchFailures=1,shrunk=false;
   const annotation={id:'annotation-fixture',asset_id:'asset-fixture',annotation_data:{boxes:[{label:'car',x:1,y:1,width:2,height:2}]},annotation_source:'manual',version:1,is_latest:true,review_status:'pending',created_at:'2026-11-06T00:00:00Z',updated_at:'2026-11-06T00:00:00Z'};
   const asset={id:'asset-fixture',project_id:id,original_name:'fixture.jpg',width:1280,height:720,source_type:'upload',annotation_status:'completed'};
   const snapshot={id:'snapshot-fixture',format:'yolo',content_hash:'a'.repeat(64),manifest:{labels:['car'],approved_only:true,assets:[{split:'train',review_status:'approved'},{split:'val',review_status:'approved'}]},created_at:'2026-11-06T00:00:00Z'};
   const pageData=items=>({items,total:items.length,page:1,page_size:100});
   const addCheck=(ok,label)=>{if(!ok)throw Error(label);checks.push(label);};
   page.on('pageerror',error=>errors.push(error.message));
-  await page.addInitScript(()=>localStorage.setItem('token','isolated-project-workspace'));
+  await page.addInitScript(()=>{if(location.origin==='http://localhost:3000')localStorage.setItem('token','isolated-project-workspace');});
   const api=/^https?:\/\/[^/]+\/api\//;
   const handler=async route=>{
     const req=route.request(),url=new URL(req.url()),path=url.pathname,method=req.method();
@@ -18,26 +18,38 @@ async page=>{
     requests.push({path,method,search:url.search});
     if(method!=='GET')writes.push({path,method,body});
     let data,status=200;
-    if(path==='/api/auth/me')data={id:role==='admin'?1:2,username:role==='admin'?'fixture-admin':'fixture-member',role,tenant_id:1,is_active:true};
+    if(path==='/api/auth/public-config')data={allow_public_register:false};
+    else if(path==='/api/auth/me')data={id:role==='admin'?1:2,username:role==='admin'?'fixture-admin':'fixture-member',role,tenant_id:1,is_active:true};
     else if(path==='/api/projects'&&method==='POST'){
       created={...project,...body,id:newId,project_name:body.project_name,total_assets:0,annotated_count:0,reviewed_count:0,label_schema:{labels:[]}};
       data=created;status=201;
-    }else if(path==='/api/projects')data=pageData(emptyProjects?[]:[project]);
+    }else if(path==='/api/projects'&&method==='GET'){
+      if(url.searchParams.get('q')==='隔离工作'){
+        if(searchFailures){searchFailures--;status=503;data={detail:'查询失败'};}
+        else if(url.searchParams.get('page')==='2'){shrunk=true;data={items:[],total:1,page:2,page_size:10};}
+        else data={...pageData([project]),total:shrunk?1:11,page_size:10};
+      }else data=pageData(emptyProjects?[]:[project]);
+    }
     else if(path===`/api/projects/${id}`&&method==='GET')data=project;
     else if(path===`/api/projects/${newId}`&&method==='GET')data=created||{...project,id:newId,project_name:'新建隔离项目',total_assets:0,annotated_count:0,reviewed_count:0,label_schema:{labels:[]}};
     else if(path===`/api/projects/${id}`&&method==='PUT'){project={...project,...body};data=project;}
     else if(path===`/api/projects/${newId}`&&method==='PUT'){created={...created,...body};data=created;}
     else if(path===`/api/projects/${id}/stats`||path===`/api/projects/${newId}/stats`)data={total_assets:project.total_assets,annotated_count:project.annotated_count,reviewed_count:project.reviewed_count};
+    else if(path==='/api/training/trainers'||path.endsWith('/annotation-scopes')||path.endsWith('/snapshot-jobs')||path.endsWith('/preannotation-batches'))data=[];
     else if(path.endsWith('/assignments'))data=method==='PUT'?body:{user_ids:[2]};
     else if(path==='/api/users')data=pageData([{id:2,username:'成员甲',full_name:'成员甲',role:'user',is_active:true,tenant_id:1}]);
     else if(path==='/api/assets/collections')data=[];
     else if(path==='/api/assets'&&req.resourceType()==='image')return route.fulfill({contentType:'image/svg+xml',body:'<svg xmlns="http://www.w3.org/2000/svg" width="1280" height="720"/>'});
     else if(path.startsWith('/api/assets/')&&path.endsWith('/content'))return route.fulfill({contentType:'image/svg+xml',body:'<svg xmlns="http://www.w3.org/2000/svg" width="1280" height="720"/>'});
-    else if(path==='/api/assets')data=pageData([asset]);
+    else if(path==='/api/assets')return route.fulfill({json:pageData([asset]),headers:{'x-asset-work-filter':'1'}});
     else if(path==='/api/assets/asset-fixture')data=asset;
     else if(path==='/api/images/ingest-settings')data={classification_enabled:false,scenes:[],min_long_edge:0};
     else if(path==='/api/annotations')data=pageData([annotation]);
     else if(path===`/api/annotations/${annotation.id}`)data=annotation;
+    else if(path==='/api/attribute-templates'||path==='/api/workflow-templates'||path.endsWith('/work/workflows')&&method==='GET'||path.endsWith('/used-labels'))data=[];
+    else if(path==='/api/model-services/workflow-model')data={model_id:null};
+    else if(path.endsWith('/input-sources'))data={items:[],has_more:false};
+    else if(path.endsWith('/work/workflows')&&method==='POST')data={id:'fixture-workflow'};
     else if(path==='/api/model-services')data=[{id:'quality-model',name:'隔离质检模型',kind:'caption',protocol:'openai_chat',revision:1,enabled:true,connection_check:{status:'online',detail:'fixture',checked_at:'2026-11-06T00:00:00Z',checked_revision:1}}];
     else if(path==='/api/model-services/prompt-defaults')data={caption:'',attributes:'',detection:'',quality:''};
     else if(path===`/api/projects/${id}/work/jobs`)data=[];
@@ -82,19 +94,30 @@ async page=>{
     if(projectListWidth[0]>projectListWidth[1]+1)layoutFailures.push(`项目列表 ${projectListWidth[0]}/${projectListWidth[1]}`);else checks.push('390px项目列表无横向溢出');
     await page.screenshot({path:'output/playwright/project-workspace-list-390.png',fullPage:true,animations:'disabled'});
     await page.setViewportSize({width:1440,height:1000});
+    const search=page.getByLabel('搜索项目名称');
+    const projectLink=page.getByRole('link',{name:'进入项目 '+project.project_name,exact:true});
+    await search.fill('隔离工作');
+    await page.getByText('读取项目失败').waitFor();
+    addCheck(!await projectLink.isVisible(),'搜索失败后不再展示上次结果的项目操作');
+    await page.getByRole('button',{name:/重\s*试/}).click();
+    await projectLink.waitFor();
+    addCheck(await search.inputValue()==='隔离工作'&&requests.filter(r=>r.path==='/api/projects'&&new URLSearchParams(r.search).get('q')==='隔离工作').length===2,'重试保留搜索条件');
+    await page.locator('.project-list-pagination').getByText('2',{exact:true}).click();
+    await page.getByText('匹配 1 个项目',{exact:true}).waitFor();
+    await projectLink.waitFor();
+    addCheck(shrunk&&!await page.locator('.project-list-pagination').isVisible(),'项目缩减时回到有数据的页');
     await page.getByRole('button',{name:/新建项目/}).click();
     const create=page.getByRole('dialog',{name:'新建项目',exact:true});await create.waitFor();
     await create.getByRole('textbox',{name:/项目名称/}).fill('新建隔离项目');
-    await create.getByRole('combobox',{name:/任务类型/}).click();
-    await page.getByText('目标检测',{exact:true}).last().click();
-    addCheck(await create.getByRole('combobox').count()===1&&await create.getByRole('textbox').count()===1,'创建表单仅含项目名称和任务类型');
+    await create.getByText('目标检测',{exact:true}).waitFor();
+    addCheck(await create.getByRole('textbox',{name:/项目名称/}).isVisible()&&await create.getByText(/标注类别（选填）/).isVisible(),'检测项目可先命名并跳过选填类别');
     await create.getByRole('button',{name:'创建项目',exact:true}).click();
     await page.waitForURL(`**/projects/${newId}/images`);
     addCheck(writes.some(item=>item.path==='/api/projects'&&item.method==='POST'&&item.body.project_name==='新建隔离项目'&&item.body.task_type==='detection'),'创建成功后直接进入新项目图片页并提交必需字段');
     await page.getByRole('navigation',{name:'项目导航'}).waitFor();
     const projectNav=page.getByRole('navigation',{name:'项目导航'});
-    for(const label of ['数据','标注与审核','导出与训练','测试与评估'])await projectNav.getByRole('link',{name:label,exact:true}).waitFor();
-    addCheck(await projectNav.getByRole('link').count()===4,'项目内主导航包含数据、标注与审核、导出与训练、测试与评估四项');
+    for(const label of ['接入数据','批量处理','标注与审核','导出与训练','测试与评估'])await projectNav.getByRole('link',{name:label,exact:true}).waitFor();
+    addCheck(await projectNav.getByRole('link').count()===5,'项目内主导航包含接入、批量处理、标注与审核、导出与训练、测试与评估五项');
     await page.getByRole('row',{name:/fixture\.jpg/}).waitFor();
     addCheck(unexpected.length===0,`图片页无未配置API：${unexpected.join(', ')}`);
     await page.screenshot({path:'output/playwright/project-workspace-images-1440.png',fullPage:true,animations:'disabled'});
@@ -120,38 +143,48 @@ async page=>{
     if(reviewPageWidth[0]>reviewPageWidth[1]+1)layoutFailures.push(`标注审核页 ${reviewPageWidth[0]}/${reviewPageWidth[1]}`);else checks.push('390px标注审核页无横向溢出');
     await page.screenshot({path:'output/playwright/project-workspace-review-390.png',fullPage:true,animations:'disabled'});
     await page.setViewportSize({width:1440,height:1000});
-    const prep=page.getByText(/数据处理与标注准备/).first();
-    await prep.waitFor();await prep.click();
-    await page.getByRole('link',{name:/AI预标注与审核/}).waitFor();
-    await page.goto(origin+`/annotations?project_id=${id}`);
-    project={...project,task_type:'caption'};
-    await page.reload();await page.getByRole('link',{name:/目标属性分析/}).waitFor();
-    addCheck(true,'标注页保留开始标注、检测AI与目标属性入口');
-    project={...project,task_type:'detection'};
-
+    const choose=async(name,label)=>{
+      const select=page.getByRole('combobox',{name,exact:true});
+      await select.click();await select.fill(name==='节点处理方式'?'图片质量':label);
+      await page.locator('.ant-select-dropdown:visible .ant-select-item-option-content').filter({hasText:label}).click();
+    };
+    await page.getByRole('button',{name:/开始标注|继续标注/}).first().waitFor();
+    await nav.getByRole('link',{name:'批量处理'}).click();
+    const node=page.getByRole('button',{name:/^步骤 1 /});
+    await node.click();
+    const operation=page.getByRole('combobox',{name:'节点处理方式'});
+    await operation.click();
+    const choices=page.locator('.ant-select-dropdown:visible .ant-select-item-option-content');
+    for(const label of ['目标检测预标注','AI 审核','目标属性分析']){
+      await operation.fill(label.slice(0,4));
+      await choices.filter({hasText:label}).waitFor();
+    }
+    addCheck(true,'项目工作流包含检测预标注、AI审核与目标属性操作');
     await page.goto(origin+`/projects/${id}/prepare?operation=quality`);
     await page.waitForURL(url=>url.pathname==='/annotations'&&url.searchParams.get('project_id')===id&&url.searchParams.get('prepare')==='1'&&url.searchParams.get('operation')==='quality');
-    const processing=page.getByRole('combobox',{name:'处理方式'});
-    await processing.waitFor();
-    addCheck(await page.getByText('图片质量检查',{exact:true}).count()>0,'旧质检入口带参重定向后自动选择图片质量检查');
-    const modelPicker=page.getByRole('combobox',{name:'处理模型'});
-    await modelPicker.click();await page.getByText('隔离质检模型 · r1',{exact:true}).click();
-    await page.getByRole('row',{name:/fixture\.jpg/}).getByRole('checkbox').check();
-    const qualityButton=page.getByRole('button',{name:/开始质检并删除不合格图片/});
+    await page.getByRole('tab',{name:'历史任务',selected:true}).waitFor();
+    await page.getByRole('tab',{name:'处理工作流'}).click();
+    await node.click();
+    await choose('节点处理方式','大模型图片质量分析');
+    await choose('步骤推理模型','隔离质检模型');
+    await page.getByText(/明确判为不合格的图片及其标注会从本项目删除/).waitFor();
+    await page.getByRole('dialog',{name:/配置节点/}).locator('.ant-drawer-close').click();
+    await operation.waitFor({state:'hidden'});
+    await node.getByText(/隔离质检模型/).waitFor();
+    await page.getByText('匹配 1 张',{exact:true}).waitFor();
+    const start=page.getByRole('button',{name:'启动工作流'});
     const beforeCancel=writes.length;
-    await qualityButton.click();
-    await page.getByText(/将检查所选 1 张图片，不合格的项目图片及标注会直接删除/).waitFor();
-    await page.locator('.ant-popover').getByRole('button').filter({hasText:/取\s*消|取消/}).click();
-    addCheck(writes.length===beforeCancel,'质检删除确认弹窗可取消且不发送写请求');
-    const preparation=page.getByText(/数据处理与标注准备/).first();
-    await preparation.click();
-    await page.getByRole('combobox',{name:'处理模型'}).waitFor({state:'hidden'});
-    await preparation.click();
-    await page.getByRole('combobox',{name:'处理模型'}).waitFor();
-    await page.getByRole('combobox',{name:'项目审核状态'}).click();
-    await page.locator('.ant-select-dropdown:visible').getByText('待审核',{exact:true}).click();
-    addCheck(await page.getByText('隔离质检模型 · r1',{exact:true}).count()>0,'折叠重开及审核状态筛选后质检模型选择保留');
-    addCheck(new URL(page.url()).searchParams.get('operation')==='quality'&&new URL(page.url()).searchParams.get('prepare')==='1','质检折叠状态与审核筛选保留工作参数');
+    await start.click();
+    const confirmation=page.getByRole('dialog',{name:'确认启动含质量检查的工作流？'});
+    await confirmation.getByText(/不合格.*标注.*删除/).waitFor();
+    await confirmation.getByRole('button',{name:/取\s*消/}).click();
+    await confirmation.waitFor({state:'hidden'});
+    addCheck(writes.length===beforeCancel,'质检删除确认可取消且不发送写请求');
+    await node.click();
+    await page.getByRole('dialog',{name:/配置节点/}).getByText('隔离质检模型',{exact:true}).waitFor();
+    await page.getByRole('dialog',{name:/配置节点/}).locator('.ant-drawer-close').click();
+    await operation.waitFor({state:'hidden'});
+    addCheck(true,'取消后保留当前步骤模型与配置');
     await page.screenshot({path:'output/playwright/project-workspace-quality-1440.png',fullPage:true,animations:'disabled'});
     await page.setViewportSize({width:390,height:844});await page.waitForTimeout(200);
     await page.screenshot({path:'output/playwright/project-workspace-quality-390.png',fullPage:true,animations:'disabled'});
@@ -159,6 +192,11 @@ async page=>{
     if(qualityOverflow.html[0]>qualityOverflow.html[1]+1)layoutFailures.push(`质检工作区 ${JSON.stringify(qualityOverflow)}`);else checks.push('390px质检工作区无横向溢出');
     await page.setViewportSize({width:1440,height:1000});
 
+    await start.click();
+    await confirmation.getByRole('button',{name:'确认启动'}).click();
+    await page.getByRole('tab',{name:'历史任务',selected:true}).waitFor();
+    const starts=writes.slice(beforeCancel).filter(write=>write.path.endsWith('/work/workflows'));
+    addCheck(starts.length===1&&starts[0].body.steps[0].operation==='quality'&&starts[0].body.steps[0].model_id==='quality-model','确认后仅按选定质检模型提交一次');
     await page.goto(origin+`/projects/${id}/settings`);
     await page.getByRole('navigation',{name:'项目导航'}).waitFor();
     await page.getByText('项目设置',{exact:true}).first().waitFor();

@@ -76,6 +76,20 @@ async def response_json(client, method, url, retry_transient=False, **kwargs):
             raise HTTPException(502, '模型返回格式无效')
 
 
+def embedding_norm(value, max_dimensions):
+    if not isinstance(value, list) or not 0 < len(value) <= max_dimensions or any(
+        isinstance(v, bool) or not isinstance(v, (int, float)) for v in value
+    ):
+        raise ValueError(f'模型必须返回完整有限数值向量，最多{max_dimensions}维')
+    try:
+        norm = math.hypot(*value)
+    except OverflowError:
+        raise ValueError('模型向量数值超出可计算范围') from None
+    if not math.isfinite(norm) or not norm:
+        raise ValueError('模型返回零向量或无效范数')
+    return norm
+
+
 def detection_result(data, config, width, height):
     rows = data.get('detections')
     if not isinstance(rows, list) or len(rows) > 5000:
@@ -106,7 +120,7 @@ def detection_result(data, config, width, height):
                 continue
             boxes.append(dict(label=config.label_mapping.get(label, label), x=x1, y=y1, width=x2-x1, height=y2-y1,
                               **({} if unscored else {'score': score})))
-        except (KeyError, TypeError, ValueError):
+        except (KeyError, TypeError, ValueError, OverflowError):
             raise HTTPException(502, '模型检测框坐标、类别或置信度无效')
     if not boxes:
         warnings.append('模型未检出目标，不等于人工确认负样本')
@@ -159,8 +173,7 @@ async def infer(config, content, width, height, prompt='', client=None):
         try:
             if config.protocol == 'openai_embedding':
                 vector = data['data'][0]['embedding']
-                if not isinstance(vector, list) or not vector or len(vector) > 65536 or any(isinstance(v, bool) or not isinstance(v, (int, float)) or not math.isfinite(v) for v in vector):
-                    raise ValueError()
+                embedding_norm(vector, 65536)
                 return dict(kind=config.kind, boxes=[], warnings=[], embedding_dimensions=len(vector), embedding_preview=vector[:8])
             caption = data['choices'][0]['message']['content']
         except (KeyError, IndexError, TypeError, ValueError):

@@ -87,10 +87,14 @@ export interface TrainingRun {
     startup?:{state:'queued'|'running'|'complete'|'failed'|'interrupted'|'canceled';phase:string;steps:string[];archive_bytes?:number;events:{phase:string;message:string;time:string}[]} };
 }
 export interface TrainingArtifact { path: string; bytes: number; role: string }
+interface SplitSummary {
+  counts: Record<'train'|'val'|'test',number>;
+  invalid:number; pending:number; rejected:number; unknown:number;
+}
 export interface TrainingSnapshot {
   id: string; format: string; content_hash: string;
   version_label?: string;
-  manifest: { labels?: string[]; approved_only?: boolean; assets?: { split: string; review_status?: string | null }[]; distribution?: { images_by_split?: Record<string, number> }; training?:{format:string;source:string;samples:number;negative_strategy?:'explicit'} };
+  manifest: { labels?: string[]; approved_only?: boolean; split_summary?: SplitSummary; training?:{format:string;source:string;samples:number;negative_strategy?:'explicit'} };
   created_at: string;
 }
 export interface TrainingK8sInfo {
@@ -170,7 +174,31 @@ export const getTrainingLogs = async (id: string, node?:string, options?:{signal
   (await apiClient.get(`/api/training/runs/${id}/logs`, { timeout: 360000, params: node ? {node} : undefined, ...options })).data;
 export const getTrainingArtifacts = async (id: string, options?:{signal?:AbortSignal;skipErrorToast?:boolean}): Promise<{ files: TrainingArtifact[]; truncated: boolean; cached?: boolean }> =>
   (await apiClient.get(`/api/training/runs/${id}/artifacts`, { timeout: 360000, ...options })).data;
-export const getTrainingSnapshots = async (project: string, trainingOnly: boolean, signal?: AbortSignal, classificationOnly=false): Promise<TrainingSnapshot[]> =>
-  (await apiClient.get(`/api/export/projects/${project}/snapshots`, {
-    params: classificationOnly ? { classification_only: true } : trainingOnly ? { training_only: true } : { detection_only: true }, signal, skipErrorToast: true,
+export const getTrainingSnapshots = async (project: string, signal?: AbortSignal): Promise<TrainingSnapshot[]> =>
+  (await apiClient.get(`/api/export/projects/${encodeURIComponent(project)}/snapshots`, {
+    params: { training_only: true }, signal, skipErrorToast: true,
   })).data;
+
+type LegacyManifest = TrainingSnapshot['manifest'] & {assets?: {split:string;review_status?:string|null}[]};
+function readSplitSummary(manifest: LegacyManifest):SplitSummary {
+  if (manifest.split_summary) return manifest.split_summary;
+  // Older servers return the full manifest even when split_summary is requested.
+  const counts = {train:0,val:0,test:0};
+  let invalid = 0, pending = 0, rejected = 0, unknown = 0;
+  for (const asset of manifest.assets || []) {
+    if (asset.split === 'train' || asset.split === 'val' || asset.split === 'test') counts[asset.split]++; else invalid++;
+    if (asset.review_status === 'pending') pending++;
+    else if (asset.review_status === 'rejected') rejected++;
+    else if (asset.review_status !== 'approved' && !(manifest.approved_only === true && !Object.prototype.hasOwnProperty.call(asset,'review_status'))) unknown++;
+  }
+  return {counts,invalid,pending,rejected,unknown};
+}
+
+export type SplitSnapshot = TrainingSnapshot & {manifest:{split_summary:SplitSummary}};
+export async function getSplitSnapshots(project:string, signal?:AbortSignal, classificationOnly=false):Promise<SplitSnapshot[]> {
+  const format=classificationOnly ? {classification_only:true} : {detection_only:true};
+  const {data}=await apiClient.get<TrainingSnapshot[]>(`/api/export/projects/${encodeURIComponent(project)}/snapshots`, {
+    params:{...format,split_summary:true},signal,skipErrorToast:true,
+  });
+  return data.map(row=>({...row,manifest:{...row.manifest,split_summary:readSplitSummary(row.manifest)}}));
+}

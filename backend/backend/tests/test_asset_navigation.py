@@ -8,6 +8,47 @@ from models import Asset, Project, Tenant
 from services.storage import get_storage
 
 
+def test_asset_lookup_skips_count_only_when_requested(client, auth_headers, test_project, test_asset, test_engine):
+    from sqlalchemy import event
+    statements = []
+    def capture(conn, cursor, sql, params, context, many):
+        statements.append(sql.lower())
+
+    params = {'project_id': str(test_project.id), 'scope': 'annotation', 'page_size': 1}
+    event.listen(test_engine.sync_engine, 'before_cursor_execute', capture)
+    try:
+        result = client.get('/api/assets', headers=auth_headers, params={**params, 'include_total': False})
+        assert result.status_code == 200
+        assert result.json()['total'] is None
+        assert result.json()['items'][0]['id'] == str(test_asset.id)
+        assert not any('count(' in sql and 'from assets' in sql for sql in statements)
+        assert client.get('/api/assets', headers=auth_headers, params=params).json()['total'] == 1
+        assert client.get('/api/assets', headers=auth_headers, params={**params, 'include_total': 'bad'}).status_code == 422
+    finally:
+        event.remove(test_engine.sync_engine, 'before_cursor_execute', capture)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('operation,error', [('file_exists', ValueError), ('save_file', PermissionError)])
+async def test_local_preview_cache_failure_still_returns_preview(client,auth_headers,test_asset,monkeypatch,operation,error):
+    storage=get_storage()
+    image=BytesIO()
+    Image.new('RGB',(240,120),'blue').save(image,'PNG')
+    await storage.save_file(BytesIO(image.getvalue()),test_asset.blob_path)
+    original=getattr(storage,operation)
+
+    async def unavailable(*args):
+        if args[-1].startswith('.previews/'):
+            raise error('preview cache unavailable')
+        return await original(*args)
+
+    monkeypatch.setattr(storage,operation,unavailable)
+    url=f'/api/assets/{test_asset.id}/content'
+    response=client.get(url,headers=auth_headers,params={'preview':'true'})
+    assert response.status_code==200 and Image.open(BytesIO(response.content)).size==(240,120)
+    assert client.get(url,headers=auth_headers).content==image.getvalue()
+
+
 @pytest.mark.asyncio
 async def test_annotation_image_preview_keeps_original_bytes(client,auth_headers,test_asset):
     buffer=BytesIO()
@@ -25,9 +66,17 @@ async def test_annotation_image_preview_keeps_original_bytes(client,auth_headers
     assert client.get(url,headers=auth_headers).content==original
     etag=preview.headers['etag']
     assert preview.headers['cache-control']=='private, max-age=86400, immutable'
+    small=client.get(url,headers={**auth_headers,'If-None-Match':etag},params={'preview':True,'thumbnail':True})
+    assert small.status_code==200 and small.headers['etag']!=etag
+    with Image.open(BytesIO(small.content)) as picture:
+        assert picture.size==(256,128)
+    assert client.get(url,headers=auth_headers,params={'thumbnail':'bad'}).status_code==422
+    assert client.get(url,params={'thumbnail':True}).status_code in (401,403)
     storage=get_storage()
     assert list((storage.base_path/'.previews').rglob('*_1280.jpg'))
+    assert list((storage.base_path/'.previews').rglob('*_256.jpg'))
     await storage.delete_file(test_asset.blob_path)
+    assert client.get(url,headers=auth_headers,params={'thumbnail':True}).content==small.content
     assert client.get(url,headers=auth_headers,params={'preview':'true'}).content==preview.content
     conditional=client.get(url,headers={**auth_headers,'If-None-Match':etag},params={'preview':'true'})
     assert conditional.status_code==304 and not conditional.content

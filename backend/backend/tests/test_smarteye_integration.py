@@ -59,6 +59,35 @@ def test_annotation_destination_validated_before_task(client, auth_headers):
     assert response.status_code == 400
     assert get_runtime().list() == []
 
+def test_task_list_reads_all_matching_states_in_one_query(client):
+    from sqlalchemy import event
+    from integrations.smarteye.runtime import DurableTasks, execution
+    runtime = get_runtime()
+    for i in range(20):
+        runtime.create(str(i), 'detection', {'status': 'running', 'progress': i},
+                       {'tenant_id': 1 if i else 2, 'user_id': 1})
+    runtime.create('other', 'watch', {}, {'tenant_id': 1, 'user_id': 1})
+    calls = []
+    def record(*_):
+        calls.append(1)
+    event.listen(runtime.engine, 'before_cursor_execute', record)
+    try:
+        rows = runtime.list(tenant_id=1, kind='detection')
+        assert len(calls) == 1
+        assert sorted(row['progress'] for row in rows) == list(range(1,20))
+        tasks = DurableTasks('detection')
+        token = execution.set(('5', 3))
+        try:
+            assert dict(tasks.items())['5'].attempt == 3
+            assert len(tasks.values()) == 20
+            assert len(calls) == 3
+        finally:
+            execution.reset(token)
+    finally:
+        event.remove(runtime.engine, 'before_cursor_execute', record)
+    assert next(row for row in rows if row['task_id']=='5') == runtime.get('5')
+
+
 def test_task_list_cancel_and_retry_contract(client, auth_headers, monkeypatch):
     from integrations.smarteye import app
     runtime = get_runtime()

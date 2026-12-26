@@ -4,7 +4,7 @@ import type { PaginatedResponse } from './projects';
 import type { Box } from '../components/detectionEditor';
 
 export interface ValidationSet {
-  id: string; name: string; project_id: string | null; labels: string[]; total: number;
+  id: string; name: string; project_id: string | null; project_name?:string|null; labels: string[]; total: number;
   source: Record<string, unknown>; created_at: string;
 }
 export interface ValidationSetCreate {
@@ -48,10 +48,6 @@ export interface ValidationItem {
   evaluation: { tp?: number; fp?: number; fn?: number; ignored_duplicates?: number[]; unmatched_truth?: number[]; unmatched_predictions?: number[] } | null; error: string | null;
 }
 export interface ValidationView { mode: 'standard' | 'target'; target_overlap?: number }
-export interface ValidationSnapshot {
-  id: string; format: string; created_at: string;
-  manifest: { labels: string[]; assets: { split: string }[]; split_evidence?: unknown };
-}
 export const validationStatusLabels: Record<string, string> = { pending: '等待中', running: '执行中', completed: '已完成', failed: '失败', canceled: '已取消' };
 export const activeValidationRun = (run: ValidationRun) => run.status === 'pending' || run.status === 'running';
 const root = '/api/validation';
@@ -60,8 +56,6 @@ export const getValidationSets = async (params: { project_id?:string;page: numbe
 export const createValidationSet = async (data: ValidationSetCreate): Promise<ValidationSet> => (await apiClient.post(`${root}/sets`, data, { timeout: 120000 })).data;
 export const refreshValidationSet = async(id:string):Promise<ValidationSet> => (await apiClient.post(`${root}/sets/${encodeURIComponent(id)}/refresh`, undefined, { timeout: 120000 })).data;
 export const deleteValidationSet = async(id:string):Promise<void> => {await apiClient.delete(`${root}/sets/${encodeURIComponent(id)}`);};
-export const getValidationSnapshots = async (projectId: string, signal?: AbortSignal): Promise<ValidationSnapshot[]> =>
-  (await apiClient.get(`/api/export/projects/${encodeURIComponent(projectId)}/snapshots`, { signal })).data;
 export const getValidationRuns = async (params: { project_id?:string;set_id?: string; page: number; page_size: number }, signal?: AbortSignal): Promise<PaginatedResponse<ValidationRun>> =>
   (await apiClient.get(`${root}/runs`, { params, signal })).data;
 export const createValidationRun = async (data: { set_id: string; model_id?: string; checkpoint?: CheckpointInput; name?: string; config: ValidationConfig }): Promise<ValidationRun> =>
