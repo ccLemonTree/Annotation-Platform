@@ -26,7 +26,16 @@ import WorkActivityTracker, {type FinishWork} from '../components/WorkActivityTr
 import {AnnotationFullscreenButton,AnnotationToolbar} from '../components/AnnotationStage';
 import { useCurrentUser } from '../components/currentUser';
 
-type Event = { id: string; action: string; user_id: number; created_at: string; detail: { version?: number; source?: string; comment?: string } };
+type Event = { id: string; action: string; user_id: number; username?: string | null; created_at: string; detail: { version?: number; source?: string; comment?: string } };
+
+function eventTitle(event: Event) {
+  const { action, detail } = event;
+  if (detail.source === 'bulk_label_delete') return '批量删除类别框';
+  if (action === 'ai_review') return 'AI 审核';
+  const operation = {create:'创建标注',update:'修改标注',approve:'审核通过',reject:'驳回',delete:'删除标注'}[action] || action;
+  const prefix = detail.source === 'ai' ? 'AI ' : detail.source === 'auto' ? '自动' : '';
+  return prefix + operation;
+}
 
 type ToolMode = DetectionTool | 'focus';
 export default function DetectionWorkspace({initial,cropLabels,imageView,setImageView,mode,setTool,pointName,setPointName}:{
@@ -747,9 +756,14 @@ export default function DetectionWorkspace({initial,cropLabels,imageView,setImag
         {historical && <Button disabled={loading} onClick={() => accept(latest)}>返回最新版本</Button>}
         <h3>操作记录</h3>
         {auditError && <Button size="small" onClick={() => setNavigationReload(value=>value+1)}>重试读取操作记录</Button>}
-        <div style={{ maxHeight: 180, overflow: 'auto', fontSize: 12 }}>
+        <div style={{ maxHeight: 180, overflow: 'auto', fontSize: 12, overflowWrap: 'anywhere' }}>
           {!events && !auditError && <span className="workspace-help">正在读取操作记录…</span>}
-          {events?.map(e => <p key={e.id}>{e.detail.source==='bulk_label_delete'?'批量删除类别框':{create:'创建标注',update:'修改标注',approve:'审核通过',reject:'驳回',delete:'删除标注'}[e.action] || e.action} · 用户{e.user_id} · v{e.detail.version || '-'}{e.detail.comment ? ` · ${e.detail.comment}` : ''}<br />{new Date(e.created_at).toLocaleString()}</p>)}
+          {events?.map(e => <p key={e.id}>
+            {eventTitle(e)} · <strong>{e.username || `用户${e.user_id}`}</strong>
+            {e.username && `（ID ${e.user_id}）`} · v{e.detail.version || '-'}
+            {e.detail.comment && ` · ${e.detail.comment}`}<br />
+            {new Date(e.created_at).toLocaleString()}
+          </p>)}
         </div>
       </div>
     </div>

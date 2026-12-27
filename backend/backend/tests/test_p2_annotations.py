@@ -60,6 +60,36 @@ def test_negative_sample_and_audit(client, auth_headers, test_asset):
     assert records.json()[0]['action'] == 'create' and records.json()[0]['user_id'] == 1
     assert records.json()[0]['created_at'].endswith('+00:00') or records.json()[0]['created_at'].endswith('Z')
 
+def test_event_actors_follow_each_version_and_review(client, auth_headers, test_asset, test_superuser):
+    from services.auth import create_access_token
+    token = create_access_token(dict(user_id=test_superuser.id, tenant_id=test_superuser.tenant_id,
+                                     username=test_superuser.username))
+    reviewer = {'Authorization': f'Bearer {token}'}
+    first = save(client, auth_headers, test_asset).json()
+    changed = client.put('/api/annotations/' + first['id'], headers=auth_headers, json={
+        'base_version': 1, 'annotation_data': {'boxes': [{**BOX, 'x': 8}]}}).json()
+    path = '/api/annotations/' + changed['id'] + '/review'
+    assert client.post(path, headers=reviewer, json={'approved': False}).status_code == 200
+    events = client.get(f'/api/annotations/assets/{test_asset.id}/events', headers=auth_headers).json()
+    assert {e['action']: e['username'] for e in events} == {
+        'create': 'testadmin', 'update': 'testadmin', 'reject': test_superuser.username}
+
+
+@pytest.mark.asyncio
+async def test_event_keeps_id_without_exposing_other_tenant(client, auth_headers, test_asset, test_db, test_user):
+    from models import AnnotationEvent, Tenant, User
+    test_db.add(Tenant(id=2, tenant_name='other'))
+    await test_db.flush()
+    test_db.add(User(id=21, tenant_id=2, username='other-user', email='other@example.com',
+                     password_hash=test_user.password_hash, role='user', is_active=True))
+    for actor in (21, 0):
+        test_db.add(AnnotationEvent(project_id=test_asset.project_id, asset_id=test_asset.id,
+                                    user_id=actor, action='create', detail={'version':1}))
+    await test_db.commit()
+    events = client.get(f'/api/annotations/assets/{test_asset.id}/events', headers=auth_headers).json()
+    assert {e['user_id']: e['username'] for e in events} == {21: None, 0: None}
+
+
 def test_missing_base_version_cannot_overwrite(client, auth_headers, test_asset):
     first = save(client, auth_headers, test_asset).json()
     result = client.put('/api/annotations/' + first['id'], headers=auth_headers,

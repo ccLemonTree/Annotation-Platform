@@ -186,9 +186,15 @@ async def list_annotations(asset_id: UUID | None = None, project_id: UUID | None
 @router.get('/assets/{asset_id}/events')
 async def annotation_events(asset_id: UUID, db: AsyncSession = Depends(get_db), user: User = Depends(get_current_user)):
     await scoped_asset(db, asset_id, user.tenant_id)
-    events = (await db.execute(select(AnnotationEvent).where(AnnotationEvent.asset_id == asset_id)
-        .order_by(AnnotationEvent.created_at.desc(), AnnotationEvent.id))).scalars().all()
-    return [dict(id=str(e.id), user_id=e.user_id, action=e.action, detail=e.detail, created_at=e.created_at.replace(tzinfo=timezone.utc)) for e in events]
+    events = await db.execute(
+        select(AnnotationEvent, User.username)
+        .outerjoin(User, (User.id == AnnotationEvent.user_id) & (User.tenant_id == user.tenant_id))
+        .where(AnnotationEvent.asset_id == asset_id)
+        .order_by(AnnotationEvent.created_at.desc(), AnnotationEvent.id)
+    )
+    return [dict(id=str(e.id), user_id=e.user_id, username=username, action=e.action,
+                 detail=e.detail, created_at=e.created_at.replace(tzinfo=timezone.utc))
+            for e, username in events]
 
 @router.post('', response_model=AnnotationResponse, status_code=201)
 async def create_annotation(annotation_data: AnnotationCreate, db: AsyncSession = Depends(get_db),

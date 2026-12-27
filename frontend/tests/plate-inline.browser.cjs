@@ -30,6 +30,11 @@ const { chromium } = require(process.env.PLAYWRIGHT_MODULE || 'playwright');
       if (p==='/api/projects/project') return json({id:'project',project_name:'测试',task_type:'detection',label_schema:{labels:['plate'],keypoints:names}});
       if (p==='/api/assets/image/content') return route.fulfill({contentType:'image/svg+xml',body:'<svg xmlns="http://www.w3.org/2000/svg" width="640" height="360"/>'});
       if (p==='/api/assets/image/neighbors') return json({matched:true,position:1,total:1});
+      if (p==='/api/annotations/assets/image/events') return json([
+        {id:'review',user_id:2,username:'reviewer',action:'approve',detail:{version:2},created_at:'2026-12-25T00:02:00Z'},
+        {id:'edit',user_id:1,username:'editor',action:'update',detail:{version:2},created_at:'2026-12-25T00:01:00Z'},
+        {id:'model',user_id:0,action:'create',detail:{version:1,source:'auto'},created_at:'2026-12-25T00:00:00Z'}
+      ]);
       if (p==='/api/annotations') return json({items:[ann],total:1});
       if (p==='/api/annotations/ann' && route.request().method()==='PUT') {
         if (failSave) return route.fulfill({status:409,json:{detail:'版本冲突'}});
@@ -48,6 +53,9 @@ const { chromium } = require(process.env.PLAYWRIGHT_MODULE || 'playwright');
     const second = page.getByRole('textbox',{name:'第2框车牌号码'});
     assert.equal(await second.inputValue(),'浙B12345');
     await page.locator('svg polygon[points="50,50 170,58 170,100 50,100"]').first().waitFor();
+    await page.locator('p').filter({hasText:'审核通过 · reviewer（ID 2） · v2'}).waitFor();
+    await page.locator('p').filter({hasText:'修改标注 · editor（ID 1） · v2'}).waitFor();
+    await page.locator('p').filter({hasText:'自动创建标注 · 用户0 · v1'}).waitFor();
     await second.fill('浙');
     await second.press('x');
     assert.equal(await second.inputValue(),'浙x');
