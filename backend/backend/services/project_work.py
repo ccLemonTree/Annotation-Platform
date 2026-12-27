@@ -15,7 +15,7 @@ from uuid import UUID
 import httpx
 from PIL import Image,PngImagePlugin
 from fastapi import HTTPException
-from sqlalchemy import and_, case, event, select, update, func, or_
+from sqlalchemy import and_, case, event, select, update, func, or_, literal
 from sqlalchemy.orm import Session
 from sqlalchemy.exc import DBAPIError
 from models import Asset, Project, Annotation, AnnotationEvent, User, LibraryImage
@@ -284,7 +284,15 @@ async def _summaries(db, jobs_list):
         job_scope_ids[job.id] = scope_ids
         all_target_job_ids.update(scope_ids)
 
-    operation = ProjectWorkJob.operation
+    # Single-operation polls need neither a job join nor metrics from unrelated steps.
+    operations = {job.operation for job in jobs_list}
+    single = next(iter(operations)) if len(operations)==1 and not batch_roots else None
+    def metric(kinds, condition, value=1):
+        if single and single not in kinds:
+            return literal(0)
+        if not single:
+            condition = and_(ProjectWorkJob.operation.in_(kinds), condition)
+        return func.sum(case((condition, value), else_=0))
     passed_col = ProjectWorkItem.result['passed'].as_boolean()
     skipped_col = ProjectWorkItem.result['attribute_skipped'].as_boolean()
     is_completed = ProjectWorkItem.status == 'completed'
@@ -297,22 +305,20 @@ async def _summaries(db, jobs_list):
     per_job_retrying: dict[UUID, int] = defaultdict(int)
 
     for cond in iter_id_conditions(db, ProjectWorkItem.job_id, sorted(all_target_job_ids)):
-        agg_rows = (await db.execute(
-            select(
-                ProjectWorkItem.job_id,
-                ProjectWorkItem.status,
-                func.count(),
-                func.sum(case((operation.in_(('crop','detect_attributes')),ProjectWorkItem.result['filtered_count'].as_integer()))),
-                func.sum(case((and_(is_completed, operation.in_(('quality','detect','filter','img_filter','box_clean')), passed_col.is_(True)), 1), else_=0)),
-                func.sum(case((and_(is_completed, operation=='quality', passed_col.is_(False)), 1), else_=0)),
-                func.sum(case((and_(is_completed, operation=='script', passed_col.is_not(False)), 1), else_=0)),
-                func.sum(case((and_(is_completed, operation=='attributes', skipped_col.is_(True)), 1), else_=0)),
-                func.sum(case((and_(ProjectWorkItem.status.in_(('failed','retry_wait')),retrying_items()), 1), else_=0)),
-            )
-            .join(ProjectWorkJob,ProjectWorkJob.id==ProjectWorkItem.job_id)
-            .where(cond)
-            .group_by(ProjectWorkItem.job_id, ProjectWorkItem.status)
-        )).all()
+        query=select(
+            ProjectWorkItem.job_id,
+            ProjectWorkItem.status,
+            func.count(),
+            metric(('crop','detect_attributes'), True, ProjectWorkItem.result['filtered_count'].as_integer()),
+            metric(('quality','detect','filter','img_filter','box_clean'), is_completed & passed_col.is_(True)),
+            metric(('quality',), is_completed & passed_col.is_(False)),
+            metric(('script',), is_completed & passed_col.is_not(False)),
+            metric(('attributes',), is_completed & skipped_col.is_(True)),
+            func.sum(case((and_(ProjectWorkItem.status.in_(('failed','retry_wait')),retrying_items()), 1), else_=0)),
+        )
+        if not single:
+            query=query.join(ProjectWorkJob,ProjectWorkJob.id==ProjectWorkItem.job_id)
+        agg_rows=(await db.execute(query.where(cond).group_by(ProjectWorkItem.job_id, ProjectWorkItem.status))).all()
         for jid, st, cnt, filt, p_true, p_false, p_not_false, a_skip, r_cnt in agg_rows:
             per_job_status[jid][st] = per_job_status[jid].get(st, 0) + (cnt or 0)
             per_job_filtered[jid] += filt or 0
@@ -498,22 +504,25 @@ async def _summaries(db, jobs_list):
     return results
 
 
-async def summary(db,job,details=False,page=1):
+async def summary(db,job,details=False,page=1,*,result=None):
     from services.project_workflow import batch_jobs
-    result = (await summaries(db, [job]))[0]
+    if result is None:
+        result = (await summaries(db, [job]))[0]
     if details:
-        jobs = batch_jobs(job) if 'batch_root' in job.options else select(ProjectWorkJob.id).where(ProjectWorkJob.id == job.id)
+        scope = ProjectWorkItem.job_id.in_(batch_jobs(job)) if 'batch_root' in job.options else ProjectWorkItem.job_id == job.id
         definition = job.options.get('attribute_schema')
         attribute_templates = job.options.get('attribute_templates')
         if definition and job.options.get('workflow_id'):result['attribute_schema']=definition
         if attribute_templates:result['attribute_templates']=attribute_templates
         if job.operation=='crop':result['crop_from_originals']=await crop_accepts_originals(db,job)
-        items=(await db.execute(select(ProjectWorkItem,retrying_items()).where(ProjectWorkItem.job_id.in_(jobs))
-            .order_by(ProjectWorkItem.id).offset((page-1)*20).limit(20))).all()
-        assets={asset.id:asset for asset in (await db.scalars(select(Asset).where(Asset.project_id==job.project_id,Asset.id.in_([item.asset_id for item,_ in items if item.asset_id])))).all()}
-        result.update(page=page,items=[dict(id=str(i.id),asset_id=str(i.asset_id) if i.asset_id else None,original_name=assets[i.asset_id].original_name if i.asset_id in assets else (i.result or {}).get('original_name'),
+        page_ids=select(ProjectWorkItem.id).where(scope).order_by(ProjectWorkItem.id).offset((page-1)*20).limit(20)
+        items=(await db.execute(select(ProjectWorkItem,retrying_items(),Asset.original_name)
+            .outerjoin(Asset,and_(Asset.id==ProjectWorkItem.asset_id,Asset.project_id==job.project_id))
+            .where(ProjectWorkItem.id.in_(page_ids)).order_by(ProjectWorkItem.id))).all()
+        result.update(page=page,items=[dict(id=str(i.id),asset_id=str(i.asset_id) if i.asset_id else None,
+            original_name=name if name is not None else (i.result or {}).get('original_name'),
             status='failed' if i.status=='retry_wait' else i.status,attempt=i.attempt,result=i.result,error=i.error,
-            auto_retry=bool(retrying and result.get('retrying_count'))) for i,retrying in items])
+            auto_retry=bool(retrying and result.get('retrying_count'))) for i,retrying,name in items])
         if job.operation=='attributes':
             parent=(await db.execute(select(ProjectWorkJob.id,Asset.original_name).join(ProjectWorkItem,ProjectWorkItem.job_id==ProjectWorkJob.id)
                 .outerjoin(Asset,Asset.id==ProjectWorkItem.asset_id).where(ProjectWorkJob.project_id==job.project_id,

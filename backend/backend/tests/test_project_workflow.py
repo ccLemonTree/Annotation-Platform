@@ -49,6 +49,34 @@ async def test_large_workflow_start_persists_snapshot_before_enqueue(client, aut
 
 
 @pytest.mark.asyncio
+async def test_history_details_reuse_one_aggregate_and_stay_scoped(client,auth_headers,work_env,monkeypatch):
+    from services import project_work
+    from uuid import uuid4
+    env=work_env
+    base=f'/api/projects/{env.project.id}/work'
+    url=f'{base}/workflows'
+    run=client.post(url,headers=auth_headers,json={'name':'检查明细','steps':[
+        {'operation':'crop','model_id':str(env.models[0].id),'labels':['person']}]}).json()
+    job=run['id']
+    single=client.get(f'{base}/jobs/{job}',headers=auth_headers).json()
+    calls=[]
+    original=project_work.summaries
+    async def track(db,jobs):
+        calls.append(len(jobs))
+        return await original(db,jobs)
+    monkeypatch.setattr(project_work,'summaries',track)
+    def step(**kw):
+        response=client.get(url,headers=auth_headers,params=kw)
+        assert response.status_code==200,response.text
+        return response.json()[0]['steps'][0]
+    assert step(detail_job_id=job)==single
+    assert calls==[1]
+    assert step(detail_job_id=job,detail_page=2)['items']==[]
+    assert 'items' not in step() and 'items' not in step(detail_job_id=str(uuid4()))
+    assert client.get(url,headers=auth_headers,params={'detail_job_id':job,'detail_page':0}).status_code==422
+
+
+@pytest.mark.asyncio
 async def test_history_reads_saved_workflow_configuration(client,auth_headers,work_env):
     env=work_env
     url=f'/api/projects/{env.project.id}/work/workflows'

@@ -1,6 +1,6 @@
 import {preloadWorkspaceAsset,queueSearch} from '../api/assets';
-import { memo,useCallback,useEffect,useMemo,useRef,useState } from 'react';
-import JsonView from '../components/JsonView';
+import { useCallback,useEffect,useMemo,useRef,useState } from 'react';
+import AnnotationHistory from '../components/AnnotationHistory';
 import AnnotationLabelFilter from '../components/AnnotationLabelFilter';
 import { Link,useBlocker,useNavigate,useSearchParams } from 'react-router-dom';
 import { Spin,Alert,App,AutoComplete,Button,Card,Checkbox,Input,InputNumber,Modal,Radio,Select,Space,Tag,Typography } from 'antd';
@@ -10,7 +10,7 @@ import { getAssetNeighbors,getAssetAt,getProjectAssetCollections,readAssetImageK
 import type { Project } from '../api/projects';
 import WorkActivityTracker, {type FinishWork} from '../components/WorkActivityTracker';
 import { useReviewQueue } from '../components/ReviewQueue';
-import { annotationAccessError,createAnnotation,readAnnotationHistory,historyError,updateAnnotation,annotationReviewStatus, reviewAnnotation,type Annotation } from '../api/annotations';
+import { annotationAccessError,createAnnotation,getAnnotations,readAnnotationHistory,historyError,updateAnnotation,annotationReviewStatus, reviewAnnotation,type Annotation } from '../api/annotations';
 import AnnotationImageViewer, {AnnotationCropLabelSelect,AnnotationImageKindSelect} from '../components/AnnotationImageViewer';
 import type {ImageView} from '../components/useAnnotationImageView';
 import useFittedImageColumn from '../components/useFittedImageColumn';
@@ -28,15 +28,6 @@ import './ImageAnnotationWorkspace.css';
 type Data={description:string;labels:string[];skipped?:boolean;attribute_schema?:AttributeSchema;attributes?:AttributeValues};
 type QueueFilters=AssetAttributeFilters&{label?:string;crop_label?:string[];review_status?:Annotation['review_status'];collection_id?:string;image_kind?:AssetImageKind};
 const empty:Data={description:'',labels:[]};
-const VersionHistory=memo(function VersionHistory({versions}:{versions:Annotation[]}){
-  const [open,setOpen]=useState(false);
-  return <details onToggle={event=>setOpen(event.currentTarget.open)}>
-    <summary>历史版本（{versions.length}）</summary>
-    {open&&versions.map(ann=><div key={ann.id}><Tag>v{ann.version}</Tag>{new Date(ann.created_at).toLocaleString('zh-CN')}
-      <JsonView label={`标注历史 v${ann.version}`} value={ann.annotation_data}/></div>)}
-  </details>;
-});
-
 export default function ImageAnnotationWorkspace({asset,project,initialHistory,routeAssetId,cropLabels,suggestions={},suggestionsError,onRefreshSuggestions,imageView,setImageView}:{asset:Asset;project:Project;initialHistory?:ReturnType<typeof readAnnotationHistory>;routeAssetId?:string;cropLabels:string[];suggestions?:Record<string,string[]>;suggestionsError?:string;onRefreshSuggestions?:()=>void;imageView:ImageView;setImageView:(view:ImageView)=>void}){
   const canvasPanels=useFittedImageColumn();
   const admin=useCurrentUser()?.role==='admin';
@@ -60,7 +51,7 @@ export default function ImageAnnotationWorkspace({asset,project,initialHistory,r
   const fromVector=params.get('from')==='vector';
   const fromAttributes=params.get('from')==='attributes'&&admin;
   const back=workJobId&&admin?`/projects/${project.id}/images?work_job_id=${workJobId}&kind=image`:fromAttributes?`/projects/${project.id}/prepare`:(fromReview||fromAnnotation)?`/annotations?${returnParams}`:project.task_type==='vector'?`/annotate/project/${project.id}${fromVector?`?${returnParams}`:''}`:admin?`/projects/${project.id}/images`:`/annotations?project_id=${project.id}`;
-  const [versions,setVersions]=useState<Annotation[]>([]),[current,setCurrent]=useState<Annotation>(),[draft,setDraft]=useState<Data>(empty);
+  const [current,setCurrent]=useState<Annotation>(),[draft,setDraft]=useState<Data>(empty);
   const [descriptionCollapsed,setDescriptionCollapsed]=useState(false);
   const [attributesCollapsed,setAttributesCollapsed]=useState(false);
   const savedData=current?.annotation_data;
@@ -91,7 +82,7 @@ export default function ImageAnnotationWorkspace({asset,project,initialHistory,r
     if(routeAssetId && routeAssetId!==asset.id)return;
     const controller=new AbortController();
     rememberAnnotationProgress(asset);
-    setComment('');setError('');setReviewDestination(undefined);setJumping(false);setCurrent(undefined);setVersions([]);setDraft(empty);setOriginal('');
+    setComment('');setError('');setReviewDestination(undefined);setJumping(false);setCurrent(undefined);setDraft(empty);setOriginal('');
     const history=session.history;
     const initialRead=!readAttempt && history?.some(a=>a.asset_id===asset.id && a.is_latest)
       ? Promise.resolve({items:history}) : !readAttempt&&initialHistory||readAnnotationHistory(asset.id,controller.signal);
@@ -101,7 +92,7 @@ export default function ImageAnnotationWorkspace({asset,project,initialHistory,r
           ...(saved.skipped?{skipped:true}:{}),...(!classification&&saved.attribute_schema?{attribute_schema:saved.attribute_schema,attributes:saved.attributes}:{})};
         setDescriptionCollapsed(!!data.attribute_schema&&!!data.attributes&&!data.description.trim());
         setAttributesCollapsed(false);
-        setVersions(response.items);setCurrent(latest);setDraft(data);setOriginal(JSON.stringify(data));setLoadedAssetId(asset.id);})
+        setCurrent(latest);setDraft(data);setOriginal(JSON.stringify(data));setLoadedAssetId(asset.id);})
       .catch(cause=>{if(!controller.signal.aborted)setReadError(historyError(cause));});
     return()=>controller.abort();
   },[asset,initialHistory,routeAssetId,classification,readAttempt]);
@@ -130,7 +121,7 @@ export default function ImageAnnotationWorkspace({asset,project,initialHistory,r
   const saveDraft=async(work_session=finishWork.current?.())=>{
     const data=draft.skipped?{labels:[],description:'',skipped:true}:draft;
     const ann=current?await updateAnnotation(current.id,{kind:'image',base_version:current.version,annotation_data:data,work_session,claim_token:session.token,expected_status:annotationReviewStatus(current,'image')}):await createAnnotation({asset_id:asset.id,kind:'image',base_version:0,annotation_data:data,work_session,claim_token:session.token});
-    setCurrent(ann);setVersions(rows=>[ann,...rows.map(row=>({...row,is_latest:false}))]);setOriginal(JSON.stringify(data));setDraft(data);
+    setCurrent(ann);setOriginal(JSON.stringify(data));setDraft(data);
     return ann;
   };
   const savingSkip=blocker.state==='blocked'&&!!draft.skipped&&/^\/annotate\/[^/]+$/.test(blocker.location.pathname);
@@ -143,7 +134,7 @@ export default function ImageAnnotationWorkspace({asset,project,initialHistory,r
   const reviewBlocked=loading||!imageReady||busy||jumping;
   const review=async(approved:boolean)=>{if(!current||!hasImageAnnotation||reviewBlocked||writing.current||dirty||annotationReviewStatus(current,'image')===(approved?'approved':'rejected'))return;writing.current=true;setBusy(true);setError('');try{
     const work_session=finishWork.current?.();
-    const updated=await reviewAnnotation(current.id,{kind:'image', approved,review_comment:comment,next_queue:session.nextQueue,work_session,claim_token:session.token,expected_status:annotationReviewStatus(current,'image')});setCurrent(updated);setVersions(rows=>rows.map(a=>a.id===updated.id?updated:a));session.next?.(updated.next_claim);setNavigationReload(value=>value+1);
+    const updated=await reviewAnnotation(current.id,{kind:'image', approved,review_comment:comment,next_queue:session.nextQueue,work_session,claim_token:session.token,expected_status:annotationReviewStatus(current,'image')});setCurrent(updated);session.next?.(updated.next_claim);setNavigationReload(value=>value+1);
   }catch(error){fail(error);}finally{writing.current=false;setBusy(false);}};
   const go=useCallback((id:string,query=params)=>navigate(`/annotate/${id}?${query}`),[navigate,params]);
   const canApproveNext=!reviewBlocked&&(!!draft.skipped||(classification?!!draft.labels.length:
@@ -167,7 +158,7 @@ export default function ImageAnnotationWorkspace({asset,project,initialHistory,r
       const ann=dirty||!current||!hasImageAnnotation?await saveDraft(work_session):current;
       if(annotationReviewStatus(ann,'image')!=='approved'){
         const updated=await reviewAnnotation(ann.id,{kind:'image', approved:true,review_comment:comment,next_queue:session.nextQueue,work_session,claim_token:session.token,expected_status:annotationReviewStatus(ann,'image')});
-        setCurrent(updated);setVersions(rows=>rows.map(row=>row.id===updated.id?updated:row));
+        setCurrent(updated);
         if(session.next){session.next(updated.next_claim);return;}
       }
       if(session.next){session.next();return;}
@@ -252,7 +243,25 @@ export default function ImageAnnotationWorkspace({asset,project,initialHistory,r
     window.addEventListener('keydown',onDigit);
     return()=>window.removeEventListener('keydown',onDigit);
   },[classification,multiple,loading,busy,jumping,showShortcuts,draft.skipped,labels]);
-  const preannotations=useMemo(()=>versions.find(row=>row.annotation_source==='auto'&&JSON.stringify(row.annotation_data.attribute_schema)===JSON.stringify(draft.attribute_schema))?.annotation_data.attributes as AttributeValues|undefined,[versions,draft.attribute_schema]);
+  const [predicted,setPredicted]=useState<{id:string;schema:string;values?:AttributeValues}>();
+  const schemaKey=JSON.stringify(draft.attribute_schema);
+  useEffect(()=>{
+    if(!current || !schemaKey || current.annotation_source==='auto' || current.version<2)return;
+    const controller=new AbortController();
+    const lookup=async()=>{
+      for(let page=1;!controller.signal.aborted;page++){
+        const {items,total}=await getAnnotations({asset_id:current.asset_id,annotation_source:'auto',latest_only:false,page,page_size:20},controller.signal);
+        if(controller.signal.aborted)return;
+        const found=items.find(row=>row.annotation_source==='auto'&&JSON.stringify(row.annotation_data.attribute_schema)===schemaKey);
+        if(found){setPredicted({id:current.id,schema:schemaKey,values:found.annotation_data.attributes});return;}
+        if(items.length<20||page*20>=total)return;
+      }
+    };
+    void lookup().catch(()=>{if(!controller.signal.aborted)setError('历史预标注提示读取失败，仍可编辑当前标注。');});
+    return()=>controller.abort();
+  },[current,schemaKey]);
+  const preannotations=current?.annotation_source==='auto'&&JSON.stringify(current.annotation_data.attribute_schema)===schemaKey
+    ? current.annotation_data.attributes : predicted&&predicted.id===current?.id&&predicted.schema===schemaKey?predicted.values:undefined;
   const projectFields=(project.label_schema?.object_attributes as AttributeSchema|undefined)?.fields||[];
   const attributeFields=[...projectFields,...(draft.attribute_schema?.fields||[]).filter(field=>!projectFields.some(current=>current.key===field.key))];
   const attributeValueDisabled=filtersDisabled||!attributeKey||attributeState==='unknown'||attributeState==='missing';
@@ -343,7 +352,7 @@ export default function ImageAnnotationWorkspace({asset,project,initialHistory,r
         setDraft({...draft,attribute_schema:schema,attributes:Object.fromEntries(schema.fields.map(field=>[field.key,{value:null,reason:'待人工核验'}]))});
         setAttributesCollapsed(false);
       }}>填写目标属性</Button>)}
-      <VersionHistory versions={versions}/>
+      <AnnotationHistory key={current?.id} latest={current}/>
     </Space></section><div className="image-annotation-review-actions" aria-label="审核操作">
       {advanceOnReview&&<Button block type="primary" aria-label="保存并通过，下一张" aria-busy={busy} onClick={()=>void approveNext()} loading={busy} disabled={!canApproveNext} title={draft.skipped?'R：保存跳过状态、审核通过并进入下一张，不作负样本':'R：保存修改、人工通过并转到当前筛选的下一张'}>保存并通过，下一张</Button>}
       {!session.token&&<Button block aria-keyshortcuts="Control+Enter Meta+Enter" disabled={!canSave||!neighbors?.next_id}

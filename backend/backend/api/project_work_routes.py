@@ -148,7 +148,8 @@ async def ai_generate_workflow_script(request:WorkflowAiScriptRequest,ctx=Depend
 
 @router.get('/{project_id}/work/workflows')
 async def list_workflows(page:int=Query(1,ge=1),lightweight:bool=False,q:str=Query('',max_length=150),
-                         run_ids:list[UUID]|None=Query(None,max_length=10),ctx=Depends(context)):
+                         run_ids:list[UUID]|None=Query(None,max_length=10),detail_job_id:UUID|None=None,
+                         detail_page:int=Query(1,ge=1),ctx=Depends(context)):
     from collections import defaultdict
     db,_,project=ctx
     workflow=ProjectWorkJob.options['workflow_id'].as_string()
@@ -185,7 +186,11 @@ async def list_workflows(page:int=Query(1,ge=1),lightweight:bool=False,q:str=Que
     all_jobs=(await db.scalars(jobs)).all()
     summary_by_id={row['id']:row for row in await service.summaries(db,all_jobs)}
     for job in all_jobs:
-        steps_by_workflow[job.options['workflow_id']].append(summary_by_id[str(job.id)])
+        step_summary=summary_by_id[str(job.id)]
+        if job.id==detail_job_id:
+            await service.scoped_job(db,project,job.id,lock=False)
+            await service.summary(db,job,True,detail_page,result=step_summary)
+        steps_by_workflow[job.options['workflow_id']].append(step_summary)
     return [dict(id=str(root.id),name=root.name,steps=steps_by_workflow.get(str(root.id),[])) for root in roots]
 
 

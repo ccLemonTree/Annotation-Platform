@@ -27,6 +27,7 @@ from services.storage import LocalStorage, get_storage
 from services.auth import create_access_token, decode_access_token
 from services.snapshot_manifests import manifest_summary, read_manifest, selection_manifest, write_manifest
 from services.annotation_export import DEFAULT_CLASSIFICATION_VAL_RATIO
+from services.project_read_counts import cached_project_summary
 from services.detection_export import detection_summary, training_package, export_rows, category_labels, coco_document, preview_splits, preview_simple_split
 from services.validation_upload import stage_archive, load_upload
 from services.annotation_scope import eligible_assets
@@ -50,7 +51,8 @@ async def export_summary(project_id: UUID, work_job_id:UUID|None=None, image_kin
                          db: AsyncSession = Depends(get_db), user: User = Depends(get_current_user)):
     project = await scoped_project(db, project_id, user.tenant_id)
     scope=await dataset_scope(db,project,work_job_id,image_kind)
-    return await detection_summary(db,project,scope)
+    key=('detection_export',user.role,work_job_id,image_kind)
+    return await cached_project_summary(db,project,key,lambda: detection_summary(db,project,scope))
 
 
 @router.get("/projects/{project_id}/export")

@@ -10,6 +10,7 @@ const { chromium } = require(process.env.PLAYWRIGHT_MODULE || 'playwright');
     const context = await browser.newContext({ serviceWorkers: 'block' });
     const page = await context.newPage();
     const requests = [];
+    const confirms = [];
     const failed = [];
     const optionUrls = ['/api/assets/collections', '/api/images/collections',
       '/api/images/source-platforms', '/api/images/ingest-settings'];
@@ -33,6 +34,17 @@ const { chromium } = require(process.env.PLAYWRIGHT_MODULE || 'playwright');
         return json({ items, total: items.length });
       }
       if (url.pathname === '/api/images') return json({ items: [], total: 0 });
+      if (url.pathname === '/api/assets/selection') {
+        assert.equal(url.searchParams.get('preview'),'true');
+        assert.equal(url.searchParams.get('q'),'filtered');
+        const keep=url.searchParams.getAll('keep_ids');
+        return json({total:100000-keep.length,preview_token:(keep.length?'b':'a').repeat(64)},
+          {'x-asset-filename-filter':'1','x-asset-keep-filter':'1'});
+      }
+      if (url.pathname === '/api/assets/selection/delete') {
+        confirms.push([url.searchParams.get('q'),url.searchParams.getAll('keep_ids'),route.request().postDataJSON()]);
+        return route.fulfill({status:409,json:{detail:'范围已变化，请重新预览'}});
+      }
       if (url.pathname === '/api/assets') {
         if (url.searchParams.get('page') === '2') return;
         const name = url.searchParams.has('q') ? 'filtered.png' : 'first.png';
@@ -71,6 +83,22 @@ const { chromium } = require(process.env.PLAYWRIGHT_MODULE || 'playwright');
     await page.getByText('filtered.png', { exact: true }).waitFor();
     assert(failed.some(url => url.pathname === '/api/assets' && url.searchParams.get('page') === '2'));
     assert.deepEqual(listRequests().map(url => url.searchParams.get('page')), ['1', '2', '1']);
+    await page.getByRole('row').filter({hasText:'filtered.png'}).getByRole('checkbox').check();
+    await page.getByRole('button',{name:'删除筛选结果图片'}).click();
+    const confirm=page.getByRole('dialog').getByRole('button',{name:'确认删除全部图片'});
+    await page.getByText(/共 100000 张图片/).waitFor();
+    assert.deepEqual(confirms,[]);
+    await page.getByRole('dialog').getByRole('checkbox',{name:/保留已勾选/}).check();
+    await page.getByText(/共 99999 张图片/).waitFor();
+    await confirm.click();
+    await page.getByRole('dialog').getByText(/范围已变化/).waitFor();
+    assert.deepEqual(confirms,[['filtered',['filtered.png'],{preview_token:'b'.repeat(64)}]]);
+    assert(await confirm.isDisabled());
+    await page.getByRole('button',{name:'重新读取范围'}).click();
+    await page.getByText(/共 99999 张图片/).waitFor();
+    await page.getByRole('dialog').getByRole('button',{name:/取\s*消/}).click();
+    await page.getByRole('dialog').waitFor({state:'hidden'});
+    assert.equal(confirms.length,1);
     const projectQueries = () => requests.filter(url => url.pathname === '/api/projects');
     await page.getByText('复用已有数据', { exact: true }).click();
     const source = page.getByRole('combobox', { name: '复用来源项目' });

@@ -128,21 +128,23 @@ async def export_rows(db, project, approved_only, lock=True, *, scope=(), exclud
 
 async def detection_summary(db,project,scope):
     state=Annotation.status_for_query('detection')
-    query=select(Asset.width,Asset.height,Annotation.annotation_data,state).join(
+    query=select(Asset.width,Asset.height,Annotation.annotation_data['boxes'],state).join(
         Annotation,Annotation.asset_id==Asset.id).where(Asset.project_id==project.id,eligible_assets(project),
-        *scope,Annotation.is_latest==true(),state.in_(('pending','approved')))
+        *scope,Annotation.project_id==project.id,Annotation.is_latest==true(),state.in_(('pending','approved')))
     total=approved=0
     by_label,approved_by_label=Counter(),Counter()
-    async for width,height,data,status in await db.stream(query.execution_options(yield_per=2000)):
-        if 'boxes' not in data or any('yolo_class_id' in box for box in data['boxes']):
-            continue
-        detection_boxes(data,width,height)
-        labels={box['label'] for box in data['boxes']}
-        total+=1
-        by_label.update(labels)
-        if status=='approved':
-            approved+=1
-            approved_by_label.update(labels)
+    result=await db.stream(query.execution_options(yield_per=2000))
+    async for batch in result.partitions(2000):
+        for width,height,boxes,status in batch:
+            if boxes is None or isinstance(boxes,list) and any(isinstance(box,dict) and 'yolo_class_id' in box for box in boxes):
+                continue
+            detection_boxes({'boxes':boxes},width,height)
+            labels={box['label'] for box in boxes}
+            total+=1
+            by_label.update(labels)
+            if status=='approved':
+                approved+=1
+                approved_by_label.update(labels)
     return dict(labels=_category_names(project,by_label,None),
                 all=dict(images=total,images_by_label=dict(by_label)),
                 approved=dict(images=approved,images_by_label=dict(approved_by_label)))

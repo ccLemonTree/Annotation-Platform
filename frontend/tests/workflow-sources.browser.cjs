@@ -30,9 +30,12 @@ const { chromium } = require(process.env.PLAYWRIGHT_MODULE || 'playwright');
         if (searchParams.get('lightweight') === 'true')
           return json([{ id: 'synthetic-run', name: '新建车牌任务', created_at: source.created_at, steps: ['四角点识别'] }]);
         if (poll++ > 0) {
+          const detail=searchParams.get('detail_job_id')==='plate' ? {
+            page:1,items:[{id:'fixture',original_name:'fixture-plate.jpg',status:'pending',attempt:0}]
+          } : {};
           const counts = poll === 2 ? { pending: 6082 } : { completed: 10, running: 2, pending: 6070 };
           return json([{ id: 'synthetic-run', name: '新建车牌任务', steps: [{
-            id: 'plate', operation: 'plate_ocr', total: 6082, counts, created_at: source.created_at
+            id: 'plate', operation: 'plate_ocr', total: 6082, counts, ...detail, created_at: source.created_at
           }, {
             id: 'stopped', operation: 'filter', total: 100, counts: { completed: 20, pending: 80 },
             workflow_cancelled: true, created_at: source.created_at
@@ -102,6 +105,13 @@ const { chromium } = require(process.env.PLAYWRIGHT_MODULE || 'playwright');
     await page.getByText(/保留队列 80/).waitFor();
     await page.getByText('执行中', { exact: true }).waitFor();
     await page.getByText(/张.*分钟.*当前队列预计剩余/).first().waitFor();
+    let duplicates=0;
+    page.on('request',req=>{if(new URL(req.url()).pathname.endsWith('/work/jobs/plate'))duplicates++;});
+    await page.getByRole('button',{name:'查看明细',exact:true}).first().click();
+    await page.getByText('fixture-plate.jpg',{exact:true}).waitFor();
+    await page.waitForRequest(req=>new URL(req.url()).searchParams.get('detail_job_id')==='plate');
+    assert.equal(duplicates,0,'列表与明细共用一次刷新');
+    await page.getByRole('button',{name:'关闭明细'}).click();
     await page.getByText('新建车牌任务',{exact:true}).first().click();
     const dialog = page.getByRole('dialog');
     const node = dialog.getByRole('button',{name:/步骤 1/});

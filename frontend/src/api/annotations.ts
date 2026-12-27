@@ -79,6 +79,8 @@ export const getAnnotations = async (params?: {
   project_id?: string;
   scope?: 'all' | 'annotation';
   latest_only?: boolean;
+  summary_only?: boolean;
+  after_id?: string;
   review_status?: string;
   q?: string;
   label?: string;
@@ -89,15 +91,16 @@ export const getAnnotations = async (params?: {
   image_kind?: 'all'|'originals'|'crops';
   page?: number;
   page_size?: number;
-}): Promise<PaginatedResponse<Annotation>> => {
-  const response = await apiClient.get('/api/annotations', { params });
+}, signal?: AbortSignal): Promise<PaginatedResponse<Annotation>> => {
+  const response = await apiClient.get('/api/annotations', { params, signal });
   return response.data;
 };
 
 // Only replay reads. A lost response to a save or review may already have committed.
-export async function readAnnotationHistory(assetId: string, signal?: AbortSignal) {
+export const historyPageSize = 20;
+export async function readAnnotationHistory(assetId: string, signal?: AbortSignal, page?:number) {
   const request = () => apiClient.get<PaginatedResponse<Annotation>>('/api/annotations', {
-    params: { asset_id: assetId, latest_only: false, page_size: 100 },
+    params: { asset_id: assetId, latest_only: !page, summary_only: page ? true : undefined, page, page_size: page ? historyPageSize : 1 },
     signal, timeout: 10000, skipErrorToast: true,
   });
   try {
@@ -144,8 +147,8 @@ export const createAnnotation = async (
 };
 
 // 获取标注详情
-export const getAnnotation = async (annotationId: string): Promise<Annotation> => {
-  const response = await apiClient.get(`/api/annotations/${annotationId}`);
+export const getAnnotation = async (annotationId: string, signal?:AbortSignal): Promise<Annotation> => {
+  const response = await apiClient.get(`/api/annotations/${annotationId}`, {signal});
   return response.data;
 };
 

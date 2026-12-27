@@ -565,7 +565,9 @@ export default function ProjectProcessingWorkflow({
       try {
         const updating=lastRows.filter(changing);
         const partial=updating.length>0&&updating.length<lastRows.length&&++refreshCount%10!==0;
-        const fresh=await getWorkflows(projectId,page,controller.signal,historyQuery,partial?updating.map(run=>run.id):undefined);
+        const includeDetails=openJob&&(!partial||updating.some(run=>run.steps.some(job=>job.id===openJob)));
+        const fresh=await getWorkflows(projectId,page,controller.signal,historyQuery,partial?updating.map(run=>run.id):undefined,
+          includeDetails?{detail_job_id:openJob,detail_page:detailPage}:undefined);
         const rows=partial?lastRows.map(old=>fresh.find(row=>row.id===old.id)??old):fresh;
         lastRows=rows;
         if (!active)return;
@@ -586,6 +588,14 @@ export default function ProjectProcessingWorkflow({
         setProgress(rows);
         setProgressError('');
         shouldPoll = rows.some(changing);
+        if (includeDetails) {
+          const detail=fresh.flatMap(run=>run.steps).find((job):job is WorkDetail =>
+            job.id===openJob && 'items' in job && Array.isArray(job.items));
+          // Older servers return only summaries, and an open job may have moved off this page.
+          const current=detail??await getWork(projectId,openJob,detailPage,controller.signal);
+          if (active) setDetails(current);
+          shouldPoll ||= running(current)||!!current.follow_uploads||waitingToStart(current);
+        }
       } catch (cause) {
         if (active) setProgressError(errorText(cause));
       } finally {
@@ -595,26 +605,7 @@ export default function ProjectProcessingWorkflow({
     void read();
     const timer = setInterval(() => { if (shouldPoll && !document.hidden) void read(); }, 3500);
     return () => { active = false; controller.abort(); clearInterval(timer); };
-  }, [projectId, page, revision, history, visible, historyQuery]);
-
-  useEffect(()=>{
-    if(!history||!visible||!openJob)return;
-    let active=true,pending=false,shouldPoll=true;
-    const read=async()=>{
-      if(pending||document.hidden)return;
-      pending=true;
-      try{
-        const detail=await getWork(projectId,openJob,detailPage);
-        shouldPoll=running(detail)||!!detail.follow_uploads||waitingToStart(detail);
-        if(active)setDetails(detail);
-      }catch(cause){
-        if(active)setError(errorText(cause));
-      }finally{pending=false;}
-    };
-    void read();
-    const timer=setInterval(()=>{if(shouldPoll)void read();},3500);
-    return ()=>{active=false;clearInterval(timer);};
-  }, [projectId, revision, openJob, detailPage, history, visible]);
+  }, [projectId, page, revision, history, visible, historyQuery, openJob, detailPage]);
 
   useEffect(() => {
     if (!configRun) return;
@@ -762,6 +753,7 @@ export default function ProjectProcessingWorkflow({
   };
 
   const inspect = (id: string) => {
+    if(openJob===id && detailPage===1)return;
     setOpenJob(id);
     setDetails(undefined);
     setDetailPage(1);
@@ -1292,7 +1284,7 @@ export default function ProjectProcessingWorkflow({
             loading={!details}
             dataSource={details?.items || []}
             scroll={{ x: 620 }}
-            pagination={{ current: detailPage, pageSize: 20, total: details?.total || 0, onChange: setDetailPage, showSizeChanger: false }}
+            pagination={{ current: detailPage, pageSize: 20, total: details?.total || 0, onChange: page=>{setDetails(undefined);setDetailPage(page);}, showSizeChanger: false }}
             columns={[
               {
                 title: '图片',

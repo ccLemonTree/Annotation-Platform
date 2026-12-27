@@ -116,6 +116,17 @@ class ProjectResponse(BaseModel):
     updated_at: datetime
 
 
+class QueueCounts(BaseModel):
+    total_assets: int = 0
+    annotated_count: int = 0
+    reviewed_count: int = 0
+    excluded_count: int = 0
+
+
+class ProjectListItem(ProjectResponse):
+    queue_counts: QueueCounts | None = None
+
+
 class ProjectStats(BaseModel):
     """项目统计信息"""
     project_id: UUID
@@ -124,6 +135,7 @@ class ProjectStats(BaseModel):
     reviewed_count: int
     pending_count: int = 0
     rejected_count: int = 0
+    excluded_count: int = 0
     unmapped_count: int = 0
     unmapped_asset_id: UUID | None = None
     work_job_id: UUID | None = None

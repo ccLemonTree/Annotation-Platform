@@ -6,7 +6,8 @@ from uuid import UUID, uuid4
 
 from fastapi import HTTPException
 from pydantic import Field, model_validator
-from sqlalchemy import case, func, insert, or_, select, update
+from sqlalchemy import case, func, insert, or_, select, update, true
+from sqlalchemy.orm import aliased
 
 from models import Annotation, Asset, ProjectWorkItem as Item, ProjectWorkJob as Job
 from models.annotation import ReviewClaim
@@ -140,8 +141,10 @@ async def manage(db,project,user,action,data,conditions):
         locked=await db.stream_scalars(base.order_by(Asset.id).with_for_update(of=Asset))
         async for _ in locked.partitions(2000):
             pass
-    query=base.outerjoin(Annotation,(Annotation.asset_id==Asset.id)&Annotation.is_latest.is_(True)).add_columns(
-        Exclusion.batch_id, Annotation.id,Annotation.review_status,Annotation.version,
+    # Keep the snapshot join separate from the annotation filters' correlated subqueries.
+    latest=aliased(Annotation)
+    query=base.outerjoin(latest,(latest.asset_id==Asset.id)&(latest.is_latest == true())).add_columns(
+        Exclusion.batch_id, latest.id,latest.review_status,latest.version,
         Exclusion.reason if restoring else protection(job)).order_by(Asset.id)
     counts=dict(allowed=0,manual=0,claimed=0,processing=0,other_hit=0)
     ids=[]

@@ -307,8 +307,8 @@ export const getWorkJobs = async (id: string, page = 1, crops_only = false): Pro
 export interface WorkflowOutline { id:string; name:string; created_at:string; steps:string[] }
 export const getWorkflowOutlines = async (id:string, page:number, signal:AbortSignal, q?:string): Promise<WorkflowOutline[]> =>
   (await apiClient.get(base(id) + '/work/workflows', { params:{page, q, lightweight:true}, signal, skipErrorToast:true })).data;
-export const getWorkflows = async (id: string, page = 1, signal?:AbortSignal, q?:string, run_ids?:string[]): Promise<WorkflowRun[]> =>
-  (await apiClient.get(base(id) + '/work/workflows', { params: { page, q, run_ids },paramsSerializer:{indexes:null}, signal, timeout:90000, skipErrorToast: true })).data;
+export const getWorkflows = async (id: string, page = 1, signal?:AbortSignal, q?:string, run_ids?:string[], detail?:{detail_job_id:string;detail_page:number}): Promise<WorkflowRun[]> =>
+  (await apiClient.get(base(id) + '/work/workflows', { params: { page, q, run_ids, ...detail },paramsSerializer:{indexes:null}, signal, timeout:90000, skipErrorToast: true })).data;
 export const getWorkflowHistoryConfig = async (id: string, workflow: string): Promise<WorkflowHistoryConfig> =>
   (await apiClient.get(base(id) + `/work/workflows/${workflow}`, { skipErrorToast: true })).data;
 export const deleteWorkflow = async (id: string, workflow: string): Promise<void> => {
@@ -358,7 +358,7 @@ export const saveWorkflowTemplate = async (input: WorkflowConfig, templateId?: s
 export const deleteWorkflowTemplate = async (templateId: string): Promise<void> => {
   await apiClient.delete(`${workflowTemplates}/${templateId}`);
 };
-export const getWork = async (id: string, job: string, page = 1): Promise<WorkDetail> => (await apiClient.get(base(id) + `/work/jobs/${job}`, { params: { page } })).data;
+export const getWork = async (id: string, job: string, page = 1, signal?:AbortSignal): Promise<WorkDetail> => (await apiClient.get(base(id) + `/work/jobs/${job}`, { params: { page }, signal })).data;
 export const deleteWorkJob = async (id: string, job: string): Promise<void> => { await apiClient.delete(base(id) + `/work/jobs/${job}`); };
 export const workAction = async (id: string, job: string, action: 'cancel' | 'retry') => (await apiClient.post(base(id) + `/work/jobs/${job}/${action}`)).data;
 export const followWorkUploads = async (id: string, job: string, enabled: boolean, uploadedCropJobId?: string | null): Promise<{ follow_uploads: boolean }> =>

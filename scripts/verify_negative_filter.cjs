@@ -16,6 +16,10 @@ async function verify(page) {
   await page.addInitScript(()=>{localStorage.setItem('token','fixture');localStorage.setItem('user',JSON.stringify({id:1,role:'admin',username:'fixture'}));});
   await page.route('**/api/**', async route=>{
     const req=route.request(), url=new URL(req.url()), p=url.pathname, q=Object.fromEntries(url.searchParams);
+    if(req.method()==='POST'&&p==='/api/assets/selection/delete'){
+      deletes.push({q,confirmation:req.postDataJSON()});
+      return route.fulfill({json:{affected_count:21}});
+    }
     if(req.method()==='POST'&&p==='/api/batch/assets/delete'){
       deletes.push({q,ids:req.postDataJSON()});
       return route.fulfill({json:{affected_count:req.postDataJSON().length}});
@@ -32,7 +36,7 @@ async function verify(page) {
       const negative=q.annotation_filter==='negative', total=negative?21:43;
       const ids=Array.from({length:total},(_,i)=>(negative?'negative':'regular')+'-'+(i+1));
       const offset=(Number(q.page||1)-1)*20;
-      json=p.endsWith('/selection')?{asset_ids:ids,total}:{total,items:ids.slice(offset,offset+20).map(id=>({
+      json=p.endsWith('/selection')?{preview_token:'a'.repeat(64),total}:{total,items:ids.slice(offset,offset+20).map(id=>({
         id,project_id:'demo',source_type:'model_crop',original_name:id+'.svg',width:64,height:48,
         created_at:'2026-12-15T00:00:00Z',annotation_status:'reviewed',file_size:100,
       }))};
@@ -63,6 +67,7 @@ async function verify(page) {
   fs.mkdirSync('output/playwright',{recursive:true});
   await page.evaluate(()=>window.scrollTo(0,0));
   await page.screenshot({path:'output/playwright/project-negative-filter.png',animations:'disabled'});
+  await page.locator('tr[data-row-key="negative-20"]').scrollIntoViewIfNeeded();
   await page.getByRole('button',{name:'预览 negative-20.svg',exact:true}).click();
   await page.getByText('20 / 21',{exact:true}).waitFor();
   await page.keyboard.press('ArrowRight');
@@ -94,7 +99,10 @@ async function verify(page) {
   await page.locator('tr[data-row-key="negative-2"]').getByRole('button',{name:'删除负样本'}).click();
   await modal.getByRole('button',{name:/确\s*认/}).click();
   await modal.waitFor({state:'hidden'});
-  assert.deepEqual(deletes,[{q,ids:['negative-1']},{q,ids:Array.from({length:21},(_,i)=>'negative-'+(i+1))},{q,ids:['negative-2']}]);
+  const range={...requests.find(r=>r.p.endsWith('/selection')).q};
+  assert.equal(range.preview,'true');
+  delete range.preview;
+  assert.deepEqual(deletes,[{q,ids:['negative-1']},{q:range,confirmation:{preview_token:'a'.repeat(64)}},{q,ids:['negative-2']}]);
   checks.push('selected and cross-page negative deletion payloads');
   confirmScope=false;
   await filterDelete.click();

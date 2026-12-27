@@ -10,13 +10,14 @@ from pathlib import PurePosixPath
 
 from fastapi import HTTPException
 from PIL import Image, PngImagePlugin
-from sqlalchemy import String, func, select, type_coerce
+from sqlalchemy import String, func, select, type_coerce, true
 
 from api.asset_routes import scoped_project
 from config.settings import settings
 from models import Annotation, Asset
 from services.annotation_scope import eligible_assets
-from services.annotations import register_detection_labels, save_annotation, validate_image_annotation
+from services.annotations import (prepare_json_annotation, register_detection_labels, save_annotation,
+                                  save_new_json_annotations, validate_image_annotation)
 from services.image_library import iter_id_conditions
 from services.object_attributes import UNKNOWN
 
@@ -159,7 +160,7 @@ async def create_json_crops(db, project, asset, boxes, actor_id):
                 payloads = await asyncio.to_thread(lambda: list(box_crop_payloads(image, asset, chunk, seen)))
                 crop_ids, derived = await persist_derived_crops(db, project, asset, payloads)
                 annotated = set(await db.scalars(select(Annotation.asset_id).where(
-                    Annotation.asset_id.in_([crop.id for crop in derived]), Annotation.is_latest.is_(True))))
+                    Annotation.asset_id.in_([crop.id for crop in derived]), Annotation.is_latest == true())))
                 unannotated = {crop.id:(crop,box) for crop,box in zip(derived,chunk) if crop.id not in annotated}
                 if unannotated:
                     # A manual edit locks the crop before taking the project lock.
@@ -204,10 +205,11 @@ async def apply_annotations(db, project, entries, actor_id, *, commit=True, crop
     existing = {}
     ids = [assets[0].id for key, assets in matches.items() if keys[key] == len(assets) == 1]
     for condition in iter_id_conditions(db, Annotation.asset_id, ids):
-        rows = await db.scalars(select(Annotation).where(condition, Annotation.is_latest.is_(True)))
+        rows = await db.scalars(select(Annotation).where(condition, Annotation.is_latest == true()))
         existing.update((row.asset_id, row.annotation_data) for row in rows)
 
     items = []
+    pending = []
     box_labels = set()
     crop_ids = set()
     for name, record in entries:
@@ -239,21 +241,26 @@ async def apply_annotations(db, project, entries, actor_id, *, commit=True, crop
                 item.update(status='conflict', message='图片已有标注，保留原记录')
                 continue
             try:
-                async with db.begin_nested():
-                    if previous is None:
-                        if not classification:
+                created_crops = []
+                if crop_from_boxes:
+                    # Keep each crop and its source annotation atomic if image processing fails.
+                    async with db.begin_nested():
+                        if previous is None:
                             await register_detection_labels(db, project, [{'label': label} for label in labels])
-                        await save_annotation(db, asset, data, 0, actor_id or 0, source='import_json',
-                            workflow_attribute_schema=data.get('attribute_schema'))
-                    created_crops = await create_json_crops(db, project, asset, data.get('boxes', []), actor_id) if crop_from_boxes else []
+                            await save_annotation(db, asset, data, 0, actor_id or 0, source='import_json',
+                                workflow_attribute_schema=data.get('attribute_schema'))
+                        created_crops = await create_json_crops(db, project, asset, data.get('boxes', []), actor_id)
+                elif previous is None:
+                    pending.append((asset, prepare_json_annotation(project, asset, data, labels)))
             except HTTPException as exc:
                 item.update(status='invalid', message=str(exc.detail))
-                # A rolled back savepoint expires the SQLAlchemy project's changed label schema.
-                await db.refresh(project)
+                if crop_from_boxes:
+                    await db.refresh(project)
             else:
                 item['status'] = 'unchanged' if previous is not None else 'imported'
                 box_labels.update(label for box in data.get('boxes', []) for label in box['labels'][1:])
                 crop_ids.update(created_crops)
+    await save_new_json_annotations(db, project, pending, actor_id or 0)
     schema = project.label_schema or {}
     if box_labels - set(schema.get('imported_box_labels') or []):
         project.label_schema = {**schema, 'imported_box_labels': sorted(box_labels | set(schema.get('imported_box_labels') or []))}

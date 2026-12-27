@@ -24,6 +24,71 @@ async def test_json_filter_respects_manual_queue_after_late_import(client,auth_h
     assert client.get('/api/annotations',params=params,headers=auth_headers).json()['total']==2
     result=client.get('/api/annotations',params={**params,'scope':'annotation'},headers=auth_headers).json()
     assert [row['asset_id'] for row in result['items']]==[str(crop.id)]
+    # Imported image labels are visible in the archive but cannot be reviewed as detection boxes.
+    for filters in ({'annotation_source':'import_json'},{'label':'车牌'}):
+        pending=client.get('/api/annotations',params={'project_id':pid,'scope':'annotation',
+            'review_status':'pending',**filters},headers=auth_headers).json()
+        assert pending['total']==0
+        claim=client.post('/api/annotations/review-claims/acquire',headers=auth_headers,
+            json={'project_id':pid,'preferred_id':str(crop.id),'exact':True,**filters})
+        assert claim.json()['asset_id'] is None
+
+
+@pytest.mark.asyncio
+async def test_opt_in_latest_claim_preserves_older_pages(client,auth_headers,work_env):
+    env=work_env
+    aid=str(env.asset.id)
+    env.db.add_all([Annotation(asset_id=env.asset.id,project_id=env.project.id,version=n,is_latest=n==121,
+        review_status='pending',annotation_source='manual',annotation_data={'boxes':[]}) for n in range(1,122)])
+    await env.db.commit()
+    scope={'project_id':str(env.project.id),'preferred_id':aid,'exact':True,'preview':True}
+    url='/api/annotations/review-claims/'
+    for options,count in (({},100),({'latest_only':True},1)):
+        record=client.post(url+'acquire',headers=auth_headers,json={**scope,**options}).json()
+        assert len(record['history'])==count
+        assert record['history'][0]['version']==121
+        client.post(url+'release',headers=auth_headers,json={'asset_id':aid,'token':record['token']})
+    params={'asset_id':aid,'latest_only':False,'page_size':20,'page':7}
+    records=client.get('/api/annotations',headers=auth_headers,params={**params,'summary_only':True}).json()
+    assert records['total']==121 and [a['version'] for a in records['items']]==[1]
+    oldest=records['items'][0]
+    assert oldest['annotation_data']=={}
+    full=client.get('/api/annotations',headers=auth_headers,params=params).json()['items'][0]
+    assert full['annotation_data']=={'boxes':[]}
+    detail=client.get('/api/annotations/'+oldest['id'],headers=auth_headers).json()
+    assert detail['asset_id']==aid and detail['annotation_data']==full['annotation_data']
+
+
+@pytest.mark.asyncio
+async def test_project_cards_follow_manual_scope(client,auth_headers,work_env):
+    env=work_env
+    pid=str(env.project.id)
+    env.project.label_schema={'annotation_scope':'crops','labels':['car']}
+    crop=Asset(project_id=env.project.id,source_type='model_crop',original_name='one.jpg',
+        blob_path='fixture',content_hash='one',width=64,height=48,file_size=10)
+    env.db.add(crop)
+    env.project.total_assets=2
+    await env.db.commit()
+    def card():
+        item=client.get('/api/projects',params={'include_queue_counts':True},headers=auth_headers).json()['items'][0]
+        assert item['total_assets']==2
+        return item['queue_counts']
+    assert 'queue_counts' not in client.get('/api/projects',headers=auth_headers).json()['items'][0]
+    assert card()==dict(total_assets=1,annotated_count=0,reviewed_count=0,excluded_count=0)
+    def change(state):
+        url=f'/api/projects/{pid}/annotation-queue/'
+        scope={'state':state,'status':'unannotated','image_kind':'crops'}
+        token=client.post(url+'preview',json=scope,headers=auth_headers).json()['preview_token']
+        assert client.post(url+'apply',json={**scope,'preview_token':token},headers=auth_headers).json()['affected']==1
+    change('active')
+    assert card()==dict(total_assets=0,annotated_count=0,reviewed_count=0,excluded_count=1)
+    stats=client.get(f'/api/projects/{pid}/stats?scope=annotation',headers=auth_headers).json()
+    assert stats['total_assets']==0 and stats['excluded_count']==1
+    change('excluded')
+    env.db.add(Annotation(asset_id=crop.id,version=1,is_latest=True,review_status='approved',
+        annotation_source='manual',annotation_data={'boxes':[],'negative':True}))
+    await env.db.commit()
+    assert card()==dict(total_assets=1,annotated_count=1,reviewed_count=1,excluded_count=0)
 
 
 @pytest.mark.asyncio
@@ -58,6 +123,9 @@ async def test_queue_management(client,auth_headers,work_env):
         return r.json()
     filt={'job_id':str(job.id),'outcome':'miss'}
     assert post('list',filt)['total']==2
+    assert post('preview',{**filt,'status':'unannotated'})['allowed']==1
+    assert post('preview',{**filt,'status':'negative'})['manual']==1
+    assert post('preview',{'label':'absent'})['total']==0
     assert post('list',{**filt,'outcome':'hit'})['total']==1
     post('list',{'outcome':'miss'},422)
     post('list',{'job_id':str(uuid4())},404)
@@ -76,6 +144,7 @@ async def test_queue_management(client,auth_headers,work_env):
     assert len(get(f'projects/{pid}/work/workflows',q='_搜',lightweight=True))==1
     restore={'state':'excluded','batch_id':batch['batch_id']}
     assert post('list',restore)['total']==1
+    restore['status']='unannotated'
     post('apply',{**restore,'preview_token':post('preview',restore)['preview_token']})
     assert get('assets',project_id=pid,scope='annotation')['total']==5
 

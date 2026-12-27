@@ -18,6 +18,52 @@ from tests.test_resumable_upload import archive
 
 
 @pytest.mark.asyncio
+async def test_annotation_import_batches_preserve_versions_counters_and_errors(
+        work_env,test_engine,client,auth_headers):
+    from models import AnnotationEvent
+    from sqlalchemy import event
+    env=work_env
+    project=env.project
+    project.task_type='detection'
+    project.label_schema={'labels':['car']}
+    images=[Asset(id=uuid4(),project_id=project.id,source_type='upload',original_name=f'{i}.jpg',
+        content_hash=str(i),blob_path='fixture',width=100,height=80,file_size=1,annotation_status='pending')
+        for i in range(33)]
+    orphan=images[0]
+    env.db.add_all(images)
+    env.db.add(AnnotationEvent(asset_id=orphan.id,project_id=project.id,user_id=env.user.id,
+        action='delete',detail={'version':7}))
+    await env.db.commit()
+    records={row.original_name:[dict(box=[1,2,20,20],label=['new','extra'])] for row in images}
+    records['5.jpg']=[dict(box=[10,10,2,15],label=['invalid'])]
+    records['6.jpg']=[]
+    sql=[]
+    def capture(conn,cursor,statement,*args):
+        sql.append(statement.split()[0])
+    def upload():
+        response=client.post(f'/api/projects/{project.id}/annotation-labels',headers=auth_headers,
+            files={'file':('labels.json',json.dumps(records),'application/json')})
+        assert response.status_code==200,response.text
+        return [r['status'] for r in response.json()['items']]
+    event.listen(test_engine.sync_engine,'before_cursor_execute',capture)
+    try:
+        result=upload()
+    finally:
+        event.remove(test_engine.sync_engine,'before_cursor_execute',capture)
+    assert result.count('imported')==32 and result[5]=='invalid'
+    assert upload().count('unchanged')==32
+    await env.db.refresh(project)
+    assert project.annotated_count==32 and project.reviewed_count==0
+    assert project.label_schema['labels']==['car','new'] and project.label_schema['imported_box_labels']==['extra']
+    rows=(await env.db.scalars(select(Annotation).where(Annotation.project_id==project.id))).all()
+    events=(await env.db.scalars(select(AnnotationEvent).where(AnnotationEvent.action=='create'))).all()
+    assert len(rows)==len(events)==32
+    assert {e.detail['annotation_id'] for e in events}=={str(row.id) for row in rows}
+    assert next(row for row in rows if row.asset_id==orphan.id).version==8
+    assert len(sql)<25,sql
+
+
+@pytest.mark.asyncio
 async def test_import_reviewed_description_json(client,auth_headers,work_env):
     env=work_env
     env.project.task_type='caption'

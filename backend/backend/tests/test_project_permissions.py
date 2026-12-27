@@ -163,7 +163,7 @@ def test_assignments_validate_atomically_and_empty_means_admin_only(client,permi
 @pytest.mark.parametrize('method,path',[
     ('POST','/api/projects'),('PUT','/api/projects/{project}'),('DELETE','/api/projects/{project}'),
     ('POST','/api/assets/upload'),('POST','/api/assets/batch-upload'),('DELETE','/api/assets/{asset}'),
-    ('POST','/api/batch/assets/delete'),('POST','/api/batch/assets/update-status'),
+    ('POST','/api/batch/assets/delete'),('POST','/api/assets/selection/delete'),('POST','/api/batch/assets/update-status'),
     ('GET','/api/model-repository'),('GET','/api/model-repository/{random}/download'),
     ('GET','/api/stats/dashboard'),('GET','/api/analytics'),('GET','/api/users'),
     ('POST','/api/automation/jobs'),('GET','/api/automation/jobs'),('GET','/api/automation/review-queue'),

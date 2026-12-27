@@ -26,14 +26,14 @@ from models import (
     ValidationRun,
     ValidationSet,
 )
-from services.annotation_scope import in_manual_queue, eligible_assets
+from services.annotation_scope import queue_counts_query
 from services.project_read_counts import project_counts
 from services.project_workflow import dataset_scope
 
 from database import get_db_session as get_db
 from models import User, Project
 from models.project import ProjectStatus, TaskType
-from schemas.project import ProjectCreate, ProjectUpdate, ProjectResponse, ProjectStats, ProjectLabelRemovalPreview, ProjectLabelRemoval
+from schemas.project import ProjectCreate, ProjectUpdate, ProjectResponse, ProjectListItem, QueueCounts, ProjectStats, ProjectLabelRemovalPreview, ProjectLabelRemoval
 from schemas.common import PaginatedResponse, PaginationParams
 from api.deps import get_current_user, get_tenant_id, get_current_superuser
 from services.project_labels import (
@@ -215,11 +215,12 @@ async def create_project(
     return db_project
 
 
-@router.get("", response_model=PaginatedResponse[ProjectResponse])
+@router.get("", response_model=PaginatedResponse[ProjectListItem], response_model_exclude_unset=True)
 async def list_projects(
     pagination: PaginationParams = Depends(),
     status_filter: Optional[ProjectStatus] = Query(None, alias="status", description="项目状态筛选"),
     task_type: Optional[TaskType] = Query(None),
+    include_queue_counts: bool = False,
     q: str = Query("", max_length=200, description="项目名称关键词"),
     tenant_id: int = Depends(get_tenant_id),
     db: AsyncSession = Depends(get_db),
@@ -252,10 +253,17 @@ async def list_projects(
         .where(*conditions)
         .offset(pagination.skip)
         .limit(pagination.limit)
-        .order_by(Project.created_at.desc())
+        .order_by(Project.created_at.desc(), Project.id)
     )
     result = await db.execute(stmt)
     projects = result.scalars().all()
+    if include_queue_counts and projects:
+        counts = await db.execute(queue_counts_query(projects).add_columns(Asset.project_id).group_by(Asset.project_id))
+        by_project = {row.project_id: QueueCounts.model_validate(row, from_attributes=True) for row in counts}
+        items = [ProjectListItem.model_validate(p) for p in projects]
+        for item in items:
+            item.queue_counts = by_project.get(item.id) or QueueCounts(total_assets=0, annotated_count=0, reviewed_count=0, excluded_count=0)
+        projects = items
 
     return PaginatedResponse(
         items=projects,
@@ -537,8 +545,6 @@ async def get_project_stats(
 
     if scope in ('annotation','export') or work_job_id or image_kind!='all':
         conditions=await dataset_scope(db,project,work_job_id,image_kind)
-        if scope=='annotation':
-            conditions.append(in_manual_queue())
         kind='detection' if project.task_type=='detection' else 'image'
         state=Annotation.status_for_query(kind)
         # Count the latest version for this task, even when the asset summary is stale.
@@ -553,17 +559,13 @@ async def get_project_stats(
                     func.json_type(boxes.c.value,'$.yolo_class_id').is_not(None)).correlate(Annotation).exists()
             unmapped=state.in_(('pending','approved')) & unresolved
             extra=[func.count().filter(unmapped),func.min(cast(Asset.id,String)).filter(unmapped)]
-        total,annotated,reviewed,pending,rejected,*mapping=await project_counts(
+        total,annotated,reviewed,excluded,pending,rejected,*mapping=await project_counts(
             db, project, ('stats', current_user.role, work_job_id, image_kind, scope),
-            select(func.count(Asset.id),func.count(Annotation.id),
-                   func.count().filter(state=='approved'),func.count().filter(state=='pending'),
-                   func.count().filter(state=='rejected'),*extra)
-            .select_from(Asset).outerjoin(Annotation,(Annotation.asset_id==Asset.id)
-                & Annotation.is_latest.is_(True) & Annotation.has_project_format(project.task_type))
-            .where(Asset.project_id==project.id,eligible_assets(project),*conditions))
+            queue_counts_query([project], manual=scope=='annotation').add_columns(
+                func.count().filter(state=='pending'),func.count().filter(state=='rejected'),*extra).where(*conditions))
         return ProjectStats(project_id=project.id,total_assets=total,annotated_count=annotated,reviewed_count=reviewed,
             **(dict(unmapped_count=mapping[0],unmapped_asset_id=mapping[1]) if mapping else {}),
-            pending_count=pending,rejected_count=rejected,work_job_id=work_job_id,image_kind=image_kind,
+            pending_count=pending,rejected_count=rejected,excluded_count=excluded,work_job_id=work_job_id,image_kind=image_kind,
             annotation_progress=100*annotated/total if total else 0,review_progress=100*reviewed/total if total else 0)
     # 计算进度
     annotation_progress = (project.annotated_count / project.total_assets * 100) if project.total_assets > 0 else 0

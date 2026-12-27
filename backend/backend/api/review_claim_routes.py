@@ -5,7 +5,7 @@ from typing import Literal
 
 from fastapi import APIRouter, Depends, HTTPException
 from pydantic import BaseModel
-from sqlalchemy import tuple_, and_, delete, func, select, update
+from sqlalchemy import tuple_, and_, delete, func, select, update, true
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -18,7 +18,7 @@ from models.annotation import ReviewClaim
 from schemas.object_attributes import AttributeFilters
 from schemas.annotation import Queue, AnnotationResponse
 from services.project_work import prioritize_review
-from services.annotation_scope import in_manual_queue, eligible_assets
+from services.annotation_scope import in_manual_queue, eligible_assets, crops_only
 from services.project_workflow import dataset_scope
 
 router = APIRouter(prefix='/review-claims')
@@ -49,7 +49,7 @@ async def reserve(db, user, data: Queue, *, with_history=False):
             crop_label=data.crop_label, keypoint_status=data.keypoint_status, seek=seek)
         # For detection the pending filter already requires a latest detection version.
         if kind != 'detection':
-            current = select(1).where(Annotation.asset_id == Asset.id, Annotation.is_latest.is_(True),
+            current = select(1).where(Annotation.asset_id == Asset.id, Annotation.is_latest == true(),
                                       Annotation.has_project_format(project.task_type))
             conditions.append(current.exists())
         return conditions
@@ -90,9 +90,12 @@ async def reserve(db, user, data: Queue, *, with_history=False):
                     .order_by(Asset.created_at.desc(), Asset.id.desc()))
             if with_history:
                 # Read after acquiring the asset lock. Never serve annotations from an unclaimed preview.
-                rows = await db.scalars(select(Annotation).where(Annotation.asset_id == asset_id,
-                    Annotation.project_id == project.id).order_by(Annotation.created_at.desc(),
-                    Annotation.version.desc(), Annotation.id).limit(100))
+                query = select(Annotation).where(Annotation.asset_id == asset_id, Annotation.project_id == project.id)
+                if data.latest_only:
+                    query = query.where(Annotation.is_latest == true()).limit(1)
+                else:
+                    query = query.order_by(Annotation.created_at.desc(), Annotation.version.desc(), Annotation.id).limit(100)
+                rows = await db.scalars(query)
                 if data.work_job_id:
                     result['verified_job_id'] = data.work_job_id
                 result['history'] = [AnnotationResponse.model_validate(row) for row in rows]
@@ -135,12 +138,14 @@ async def progress(project_id: UUID, db: AsyncSession = Depends(get_db_session),
         # Already reviewed versions still count, pending versions must belong to this batch.
         pending = await dataset_scope(db, project, work_job_id, 'all', pending_review=True)
         scope.append((state != 'pending') | and_(*pending))
-    rows = (await db.execute(select(state, User.username, func.count(), func.count(ReviewClaim.asset_id))
-        .select_from(Annotation).join(Asset, Asset.id == Annotation.asset_id)
+    query = select(state, User.username, func.count(), func.count(ReviewClaim.asset_id)).select_from(Annotation)
+    if scope or crops_only(project):
+        query=query.join(Asset, Asset.id == Annotation.asset_id).where(eligible_assets(project), *scope)
+    rows = (await db.execute(query
         .outerjoin(User, and_(User.id == Annotation.reviewer_id, User.tenant_id == user.tenant_id))
-        .outerjoin(ReviewClaim, and_(ReviewClaim.asset_id == Asset.id, ReviewClaim.expires_at > datetime.utcnow()))
-        .where(Annotation.project_id == project.id, Annotation.is_latest.is_(True),
-               Annotation.has_project_format(project.task_type), eligible_assets(project), in_manual_queue(), *scope)
+        .outerjoin(ReviewClaim, and_(ReviewClaim.asset_id == Annotation.asset_id, ReviewClaim.expires_at > datetime.utcnow()))
+        .where(Annotation.project_id == project.id, Annotation.is_latest == true(),
+               Annotation.has_project_format(project.task_type), in_manual_queue(Annotation.asset_id))
         .group_by(state, User.username))).all()
     counts = {}
     remaining = claimed = 0

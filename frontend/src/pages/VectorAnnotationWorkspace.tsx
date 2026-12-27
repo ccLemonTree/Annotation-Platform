@@ -2,7 +2,7 @@ import { useEffect,useState } from 'react';
 import { Link,useParams,useSearchParams } from 'react-router-dom';
 import { Alert,Button,Card,Pagination,Radio,Space,Spin,Table,Tag,Typography } from 'antd';
 import { getProject,type Project } from '../api/projects';
-import { getAssets,getAllAssetIds,type Asset } from '../api/assets';
+import { getAssets,previewAssetDeletion,type Asset } from '../api/assets';
 import VectorAnnotation from '../components/VectorAnnotation';
 import ProjectWorkflow from '../components/ProjectWorkflow';
 import ProjectAnnotationScope from '../components/ProjectAnnotationScope';
@@ -38,9 +38,9 @@ function DescriptionImages({project}:{project:Project}){
     <Space wrap style={{marginBottom:12}}>
       <AnnotationLabelFilter schema={project.label_schema} value={label} onChange={filter}/>
       {admin&&<><DeleteSelectedImages ids={selected.map(String)} disabled={loading} onDeleted={()=>{setSelected([]);setPage(1);setReload(v=>v+1);}}/>
-      <DeleteSelectedImages disabled={loading||!total} allLabel={label?'删除标签筛选结果':project.label_schema?.annotation_scope==='crops'?'删除全部裁剪图':'删除全部图片'}
+      <DeleteSelectedImages key={JSON.stringify([project.id,label,project.label_schema?.annotation_scope])} ids={selected.map(String)} disabled={loading||error||!total} allLabel={label?'删除标签筛选结果':project.label_schema?.annotation_scope==='crops'?'删除全部裁剪图':'删除全部图片'}
         rangeLabel={`${project.project_name} · ${label|| (project.label_schema?.annotation_scope==='crops'?'全部裁剪图':'全部标注图片')}`}
-        loadAll={()=>getAllAssetIds({project_id:project.id,scope:'annotation',label})} onDeleted={()=>{setSelected([]);setPage(1);setReload(v=>v+1);}}/></>}
+        loadAll={keep=>previewAssetDeletion({project_id:project.id,scope:'annotation',label},keep)} onDeleted={()=>{setSelected([]);setPage(1);setReload(v=>v+1);}}/></>}
     </Space>
     <Table<Asset> rowKey="id" loading={loading} dataSource={rows} rowSelection={admin?{selectedRowKeys:selected,preserveSelectedRowKeys:true,onChange:setSelected,getCheckboxProps:()=>({disabled:loading})}:undefined} scroll={{x:500}} pagination={false} locale={{emptyText:admin?<span>当前标注范围内暂无图片，可前往<Link to={`/projects/${project.id}/prepare`}>批量处理</Link>检测切图，或添加项目图片。</span>:'当前标注范围内暂无图片，请联系管理员添加图片或完成检测切图。'}} columns={[
       {title:'图片',width:100,render:(_,row)=><AssetImage assetId={row.id} alt={row.original_name} width={72} height={54} style={{objectFit:'contain'}}/>},

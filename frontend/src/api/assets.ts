@@ -245,8 +245,10 @@ export type AssetSelectionParams = AssetAttributeFilters & {
   label?:string; scene?:string; q?:string; collection_id?:string; review_status?:'pending'|'approved'|'rejected';
   annotation_filter?:AnnotationFilter;
 };
-export const getAllAssetIds = async (params:AssetSelectionParams):Promise<string[]> => {
-  const response=await apiClient.get('/api/assets/selection',{params});
+export interface AssetDeletionPreview { params:AssetSelectionParams & {keep_ids?:string[]}; total:number; preview_token:string }
+export const previewAssetDeletion = async (params:AssetSelectionParams,keep_ids?:string[]):Promise<AssetDeletionPreview> => {
+  const response=await apiClient.get('/api/assets/selection',{params:{...params,keep_ids,preview:true},paramsSerializer:{indexes:null},timeout:120000});
+  if(keep_ids?.length && response.headers['x-asset-keep-filter']!=='1')throw Error('后台未确认保留图片');
   if(params.annotation_filter && params.annotation_filter!=='all' && response.headers['x-annotation-input-filter']!=='1')throw Error('后台尚未启用标注筛选');
   if(params.q&&response.headers['x-asset-filename-filter']!=='1')throw Error('后台尚未启用文件名搜索');
   if(params.collection_id&&response.headers['x-asset-collection-filter']!=='1')throw Error('后台尚未启用图片集筛选');
@@ -258,8 +260,14 @@ export const getAllAssetIds = async (params:AssetSelectionParams):Promise<string
   if(params.crop_depth!==undefined&&response.headers['x-asset-crop-depth-filter']!=='1')throw Error('后台尚未启用切图轮次筛选');
   if(params.work_job_id&&response.headers['x-asset-work-filter']!=='1')throw Error('后台尚未启用处理结果筛选');
   if(params.crop_job_id&&response.headers['x-asset-crop-batch-filter']!=='1')throw Error('后台尚未启用切图批次筛选');
-  return response.data.asset_ids;
+  const {total,preview_token}=response.data;
+  if(!Number.isSafeInteger(total)||total<0||typeof preview_token!=='string'||!/^[0-9a-f]{64}$/.test(preview_token))
+    throw Error('后台尚未确认筛选范围');
+  return {params:{...params,keep_ids},total,preview_token};
 };
+
+export const deleteAssetSelection = async ({params,preview_token}:AssetDeletionPreview):Promise<{affected_count:number}> =>
+  (await apiClient.post('/api/assets/selection/delete',{preview_token},{params,paramsSerializer:{indexes:null},timeout:120000})).data;
 
 // 批量更新资产状态
 export const updateAssetsStatus = async (data: {

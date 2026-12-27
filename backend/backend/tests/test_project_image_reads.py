@@ -1,10 +1,59 @@
-from uuid import uuid4
+from uuid import UUID, uuid4
 
 import pytest
 from sqlalchemy import event
 
-from models import Asset, ImageCollection, ImageCollectionMember, LibraryImage
+from models import Annotation, Asset, ImageCollection, ImageCollectionMember, LibraryImage
 from services.image_library import attach_workflow_crops
+
+
+@pytest.mark.asyncio
+async def test_annotation_summary_filtered_paging_and_stale_anchor(client, auth_headers, test_db, test_project, test_engine):
+    from datetime import datetime
+    from sqlalchemy import select
+    pid=test_project.id
+    for index in range(9):
+        asset=Asset(id=uuid4(),project_id=pid,original_name=f'Example-{index}.jpg',
+            blob_path='x',content_hash=str(index),file_size=1,source_type='upload')
+        test_db.add(asset)
+        await test_db.flush()
+        test_db.add(Annotation(project_id=pid,asset_id=asset.id,version=1+(index==1),
+            created_at=datetime(2026,1,1+(index==2)),annotation_source='auto',review_status='pending',
+            annotation_data={'boxes':[{'label':'car' if index<8 else 'bike','payload':'x'*1024}]}))
+    test_project.total_assets=9
+    await test_db.commit()
+    params={'scope':'annotation','project_id':str(pid),'review_status':'pending','label':'car','q':'ExAmPlE'}
+    def read(**kw):
+        response=client.get('/api/annotations',headers=auth_headers,params={**params,**kw})
+        assert response.status_code==200,response.text
+        return response.json()
+    full=read()
+    assert len(full['items'])==8 and full['items'][0]['annotation_data']['boxes'][0]['payload']=='x'*1024
+    counts=[]
+    def record(conn,cursor,sql,*args):
+        if 'count(' in sql.lower() and 'FROM annotations' in sql:counts.append(sql)
+    event.listen(test_engine.sync_engine,'before_cursor_execute',record)
+    try:
+        options={'summary_only':True,'page_size':2}
+        rows=[]
+        for page in range(1,5):
+            result=read(**options,page=page,after_id=rows[-1]['id']) if rows else read(**options)
+            assert result['total']==8
+            rows.extend(result['items'])
+        assert [r['id'] for r in rows]==[r['id'] for r in full['items']]
+        assert all(r['annotation_data']=={'box_count':1} for r in rows)
+        assert len(counts)==1
+        assert read(**options,page=4,after_id=str(uuid4()))['items']==rows[-2:]
+        assert read(**options,label='bike')['total']==1
+        current=await test_db.scalar(select(Annotation).where(Annotation.asset_id==UUID(rows[1]['asset_id'])))
+        current.review_status='approved'
+        await test_db.commit()
+        updated=read(**options,page=2,after_id=rows[1]['id'])
+        assert updated['total']==7 and updated['items']==rows[3:5]
+        assert read(**options,page=4)['items']==rows[-1:]
+        assert read(**options,page=5)['items']==[]
+    finally:
+        event.remove(test_engine.sync_engine,'before_cursor_execute',record)
 
 
 @pytest.mark.asyncio

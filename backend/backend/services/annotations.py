@@ -2,8 +2,9 @@
 import math
 from copy import deepcopy
 from datetime import datetime
+from uuid import uuid4
 from fastapi import HTTPException
-from sqlalchemy import select, update, func
+from sqlalchemy import select, update, func, true
 from models import Annotation, Asset, Project, AnnotationEvent, User
 from models.annotation import ReviewClaim
 from services.annotation_scope import require_annotation_asset
@@ -27,14 +28,21 @@ def _lock_project_shared(query, db):
         return query.with_for_update(read=True, key_share=True)
     return query.with_for_update()
 
-async def register_detection_labels(db, project, boxes):
+def _add_labels(project, names):
     schema=project.label_schema or {}
     existing=schema.get('labels') or []
-    labels=list(dict.fromkeys([*existing,*(box['label'] for box in boxes)]))
-    if labels!=existing:
-        project.label_schema={**schema,'labels':labels}
+    labels=list(dict.fromkeys([*existing,*names]))
+    if labels==existing:
+        return False
+    project.label_schema={**schema,'labels':labels}
+    return True
+
+
+async def register_detection_labels(db, project, boxes):
+    if _add_labels(project, (box['label'] for box in boxes)):
         # Production sessions disable autoflush; save_annotation reloads the locked project.
         await db.flush()
+
 
 def validate_keypoints(points, width, height, allowed=None, *, previous=()):
     if not isinstance(points, list) or len(points) > 50:
@@ -112,24 +120,30 @@ async def locked_annotation(db, annotation_id, tenant_id):
     return annotation, asset
 
 def record_event(db, asset, user_id, action, detail):
-    db.add(AnnotationEvent(project_id=asset.project_id, asset_id=asset.id,
+    db.add(AnnotationEvent(id=uuid4(), project_id=asset.project_id, asset_id=asset.id,
                            user_id=user_id, action=action, detail=detail))
 
 async def sync_state(db, asset):
-    before = asset.annotation_status
     await db.flush()
-    project=await db.get(Project,asset.project_id)
+    await _sync_states(db, await db.get(Project,asset.project_id), [asset])
+
+
+async def _sync_states(db, project, assets):
     kind='detection' if project.task_type=='detection' else 'image'
-    latest = (await db.execute(select(Annotation.status_for_query(kind)).where(
-        Annotation.asset_id == asset.id, Annotation.is_latest.is_(True),
-        Annotation.has_project_format(project.task_type)))).one_or_none()
-    after = 'pending' if latest is None else ('reviewed' if latest[0] == 'approved' else 'completed')
-    asset.annotation_status = after
-    delta = int(after in ('completed', 'reviewed')) - int(before in ('completed', 'reviewed'))
-    reviewed_delta = int(after == 'reviewed') - int(before == 'reviewed')
+    latest = dict((await db.execute(select(Annotation.asset_id, Annotation.status_for_query(kind)).where(
+        Annotation.asset_id.in_([asset.id for asset in assets]), Annotation.is_latest == true(),
+        Annotation.has_project_format(project.task_type)))).all())
+    delta = reviewed_delta = 0
+    for asset in assets:
+        before = asset.annotation_status
+        after = 'pending' if asset.id not in latest else ('reviewed' if latest[asset.id] == 'approved' else 'completed')
+        asset.annotation_status = after
+        delta += int(after in ('completed', 'reviewed')) - int(before in ('completed', 'reviewed'))
+        reviewed_delta += int(after == 'reviewed') - int(before == 'reviewed')
     if delta or reviewed_delta:
-        await db.execute(update(Project).where(Project.id == asset.project_id).values(
+        await db.execute(update(Project).where(Project.id == project.id).values(
             annotated_count=Project.annotated_count + delta, reviewed_count=Project.reviewed_count + reviewed_delta))
+
 
 async def save_annotation(db, asset, data, base_version, user_id, source='manual', workflow_attribute_schema=None, kind=None,
                           allow_crop_source=False, reset_review_kind=None, work_session=None):
@@ -139,9 +153,23 @@ async def save_annotation(db, asset, data, base_version, user_id, source='manual
     if project is None:raise HTTPException(404,'项目不存在或已撤销分配')
     if not (allow_crop_source and source=='auto' and kind=='detection'):
         require_annotation_asset(project,asset)
-    previous = await db.scalar(select(Annotation).where(Annotation.asset_id == asset.id, Annotation.is_latest.is_(True)))
+    previous = await db.scalar(select(Annotation).where(Annotation.asset_id == asset.id, Annotation.is_latest == true()))
     if base_version != (previous.version if previous else 0):
         raise HTTPException(409, '标注已被修改，请重新加载最新版本')
+    data = _validate_data(project, asset, data, previous, source, workflow_attribute_schema, kind)
+    prior_version = await db.scalar(select(func.max(Annotation.version)).where(Annotation.asset_id == asset.id)) or 0
+    deleted_version = await db.scalar(select(func.max(AnnotationEvent.detail['version'].as_integer()))
+        .where(AnnotationEvent.asset_id == asset.id)) or 0
+    version = max(prior_version, deleted_version) + 1
+    if previous:
+        previous.is_latest = False
+        await db.flush()
+    annotation = _add_version(db, asset, data, version, user_id, source, previous, kind, reset_review_kind, work_session)
+    await sync_state(db, asset)
+    return annotation
+
+
+def _validate_data(project, asset, data, previous, source, workflow_attribute_schema, kind):
     prior_data = previous.annotation_data if previous else {}
     provenance = prior_data.get('import_source')
     json_import = isinstance(provenance, dict) and provenance.get('source') == 'json_labels'
@@ -201,13 +229,11 @@ async def save_annotation(db, asset, data, base_version, user_id, source='manual
         hidden_fields = IMAGE_FIELDS if kind == 'detection' else KIND_FIELDS['detection']
         data = {**data, **{key: prior_data[key] for key in hidden_fields if key in prior_data},
                 'import_source': prior_data['import_source']}
-    prior_version = await db.scalar(select(func.max(Annotation.version)).where(Annotation.asset_id == asset.id)) or 0
-    deleted_version = await db.scalar(select(func.max(AnnotationEvent.detail['version'].as_integer()))
-        .where(AnnotationEvent.asset_id == asset.id)) or 0
-    version = max(prior_version, deleted_version) + 1
-    if previous:
-        previous.is_latest = False
-        await db.flush()
+    return data
+
+
+def _add_version(db, asset, data, version, user_id, source, previous=None, kind=None,
+                 reset_review_kind=None, work_session=None):
     statuses={}
     mixed=len(annotation_kinds(data))>1
     if mixed:
@@ -221,16 +247,44 @@ async def save_annotation(db, asset, data, base_version, user_id, source='manual
     if previous and kind=='image' and (previous.review_by_kind or {}).get('ai_needs_review'):
         statuses['ai_needs_review']=True
     status=overall_review(statuses[item] for item in KIND_FIELDS) if mixed else 'pending'
-    annotation = Annotation(asset_id=asset.id, project_id=asset.project_id, annotation_data=data, version=version, is_latest=True,
+    annotation = Annotation(id=uuid4(), asset_id=asset.id, project_id=asset.project_id, annotation_data=data, version=version, is_latest=True,
                             annotator_id=user_id if source=='manual' else None, annotation_source=source, review_status=status,
                             review_by_kind=statuses or None)
     db.add(annotation)
-    await db.flush()
     record_event(db, asset, user_id, 'update' if previous else 'create', {
-        'annotation_id': str(annotation.id), 'version': version, 'previous_version': base_version, 'annotation_data': data,'source':source,
+        'annotation_id': str(annotation.id), 'version': version, 'previous_version': previous.version if previous else 0, 'annotation_data': data,'source':source,
         **({'work_session': work_session.model_dump(mode='json')} if work_session else {})})
-    await sync_state(db, asset)
     return annotation
+
+
+def prepare_json_annotation(project, asset, data, labels):
+    require_annotation_asset(project, asset)
+    schema = project.label_schema
+    if project.task_type != 'classification':
+        _add_labels(project, labels)
+    try:
+        return _validate_data(project, asset, data, None, 'import_json', data.get('attribute_schema'), None)
+    except HTTPException:
+        project.label_schema = schema
+        raise
+
+
+async def save_new_json_annotations(db, project, rows, user_id):
+    """The importer holds project and asset locks and has excluded every existing latest record."""
+    from itertools import batched
+    for batch in batched(rows, 500):
+        assets = [asset for asset, _ in batch]
+        ids = [asset.id for asset in assets]
+        versions = {}
+        for column, value in ((Annotation.asset_id, Annotation.version),
+                              (AnnotationEvent.asset_id, AnnotationEvent.detail['version'].as_integer())):
+            for asset_id, version in await db.execute(select(column, func.max(value)).where(column.in_(ids)).group_by(column)):
+                versions[asset_id] = max(versions.get(asset_id, 0), version or 0)
+        for asset, data in batch:
+            _add_version(db, asset, data, versions.get(asset.id, 0) + 1, user_id, 'import_json')
+        await db.flush()
+        await _sync_states(db, project, assets)
+
 
 async def review(db, annotation, asset, approved, comment, user_id, source='manual', kind=None,
                  claim_token=None, expected_status=None, work_session=None):

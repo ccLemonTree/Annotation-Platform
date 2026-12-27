@@ -18,6 +18,7 @@ import type { Asset, AssetImageKind, AssetNeighbors, KeypointStatus } from '../a
 import { addProjectLabels, getProject, getYoloMappingBatches, mapYoloClasses, updateProject } from '../api/projects';
 import type { Project, YoloMappingBatch } from '../api/projects';
 import { useReviewQueue } from '../components/ReviewQueue';
+import AnnotationHistory from '../components/AnnotationHistory';
 import { annotationAccessError, createAnnotation, readAnnotationHistory, historyError, annotationReviewStatus, reviewAnnotation, updateAnnotation, previewProjectLabelRemoval, removeProjectLabel } from '../api/annotations';
 import type { Annotation, LabelRemovalPreview } from '../api/annotations';
 import { rememberAnnotationProgress } from '../components/annotationProgress';
@@ -72,7 +73,6 @@ export default function DetectionWorkspace({initial,cropLabels,imageView,setImag
   const initialCrop=initial.asset.source_type==='model_crop'&&!initial.asset.device_info?.uploaded_crop;
   const imageState=useAnnotationImage(assetId&&!(initial.asset.id===assetId&&initialCrop&&imageView==='source')?`/api/assets/${assetId}/content`:undefined);
   const image=imageState.src||'';
-  const [history, setHistory] = useState<Annotation[]>([]);
   const [latest, setLatest] = useState<Annotation>();
   const hasDetection=Array.isArray(latest?.annotation_data.boxes);
   const [viewed, setViewed] = useState<Annotation>();
@@ -256,7 +256,7 @@ export default function DetectionWorkspace({initial,cropLabels,imageView,setImag
     const configured = Array.isArray(currentProject.label_schema?.labels) ? currentProject.label_schema.labels as string[] : [];
     setLabel(previous => configured.includes(previous) ? previous : configured[0] || '');
     const current = records.items.find(a => a.is_latest);
-    setHistory(records.items); setLatest(current); accept(current);
+    setLatest(current); accept(current);
     setNavigationReload(value=>value+1);
   };
   useEffect(() => {
@@ -271,7 +271,7 @@ export default function DetectionWorkspace({initial,cropLabels,imageView,setImag
     return () => { window.clearTimeout(timer); controller.abort(); };
   }, [assetId, navigationReload]);
   useEffect(() => {
-    setLoadedId(undefined); setReadError(''); setHistory([]); setLatest(undefined); accept();
+    setLoadedId(undefined); setReadError(''); setLatest(undefined); accept();
     setError(''); setReviewDestination(undefined);setDrawing(false);setRemovalOpen(false);setRemovalPreview(undefined);
     if(initial.asset.id!==assetId)return;
     const {asset:item,project:p}=initial;
@@ -285,7 +285,7 @@ export default function DetectionWorkspace({initial,cropLabels,imageView,setImag
     initialRead.then(records=>{
       if(controller.signal.aborted)return;
       const current=records.items.find(a=>a.is_latest);
-      setHistory(records.items); setLatest(current); accept(current);
+      setLatest(current); accept(current);
       setLoadedId(assetId);
     }).catch(cause=>{if(!controller.signal.aborted)setReadError(historyError(cause));});
     return ()=>{controller.abort();refreshController.current?.abort();};
@@ -374,7 +374,7 @@ export default function DetectionWorkspace({initial,cropLabels,imageView,setImag
         : await createAnnotation({ asset_id: assetId, kind:'detection', annotation_data: data, base_version: 0, work_session, claim_token:session.token });
       setLatest(saved);
       accept(saved);
-      setHistory(prev => [saved, ...prev.map(a => ({ ...a, is_latest: false }))]);
+
       if (!navigating) setNavigationReload(value=>value+1);
       notice.success('标注已保存，等待审核'); return true;
     } catch (cause) { setError(annotationAccessError(cause) ?? '保存失败。如遇版本冲突，请先记录当前修改，再重新加载最新版本'); return false; }
@@ -429,7 +429,7 @@ export default function DetectionWorkspace({initial,cropLabels,imageView,setImag
       const updated = await reviewAnnotation(target.id, { kind: 'detection', approved, review_comment: comment, pending_only: !!session.token, next_queue:session.nextQueue, work_session, claim_token:session.token, expected_status:annotationReviewStatus(target,'detection') });
       reviewed = true;
       setLatest(updated);
-      setHistory(prev => savedAnn ? [updated, ...prev.map(a => ({ ...a, is_latest: false }))] : prev.map(a => a.id === updated.id ? updated : a));
+
       accept(updated);
       if (session.next) { session.next(updated.next_claim); return; }
       const shouldAdvance = approved || fromReview || !!reviewStatus;
@@ -739,9 +739,8 @@ export default function DetectionWorkspace({initial,cropLabels,imageView,setImag
           <Button danger disabled={readonly} onClick={removeBox}>删除选中框</Button>
         </Space>}
         <h3>标注历史</h3>
-        <Select disabled={busy || drawing} aria-label="标注历史版本" style={{ width: '100%' }} value={viewed?.id}
-          onChange={id => {
-            const target = history.find(a => a.id === id);
+        <AnnotationHistory key={latest?.id} latest={latest} viewed={viewed} disabled={busy || drawing}
+          onSelect={target => {
             if (!dirty) accept(target);
             else modal.confirm({
               title: '放弃未保存修改？',
@@ -751,8 +750,7 @@ export default function DetectionWorkspace({initial,cropLabels,imageView,setImag
               cancelText: '取消',
               onOk: () => accept(target),
             });
-          }}
-          options={history.map(a => ({ value: a.id, label: `v${a.version} · ${{pending:'待审核',approved:'已通过',rejected:'已驳回'}[annotationReviewStatus(a,'detection')]}${a.is_latest ? ' · 最新' : ''}` }))} />
+          }}/>
         {historical && <Button disabled={loading} onClick={() => accept(latest)}>返回最新版本</Button>}
         <h3>操作记录</h3>
         {auditError && <Button size="small" onClick={() => setNavigationReload(value=>value+1)}>重试读取操作记录</Button>}

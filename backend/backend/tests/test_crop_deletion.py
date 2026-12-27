@@ -115,6 +115,55 @@ async def test_bulk_crop_delete_over_driver_limit(client,auth_headers,work_env,t
 
 
 @pytest.mark.asyncio
+async def test_filtered_delete_preview_rechecks_ids_edits_and_filters(client,auth_headers,work_env):
+    env=work_env
+    pid=env.project.id
+    url='/api/assets/selection'
+    inputs={'project_id':str(pid),'q':'pLaTe','image_kind':'crops','preview':True}
+    def preview(**filters):
+        return client.get(url,headers=auth_headers,params={**inputs,**filters})
+    def confirm(token,**filters):
+        return client.post(url+'/delete',headers=auth_headers,params={**inputs,**filters},json={'preview_token':token})
+    rows=[Asset(id=uuid4(),project_id=pid,source_type='model_crop',original_name=f'plate-{i}.png',
+        blob_path='fixture',content_hash=f'test-{i}',file_size=1,width=64,height=48) for i in range(3)]
+    env.db.add_all(rows)
+    env.project.total_assets=4
+    await env.db.commit()
+    assert preview(unsupported='x').status_code==422
+    assert preview(q='missing').json()['total']==0
+    snap=preview().json()
+    assert snap['total']==3 and set(snap)=={'preview_token','total'}
+    token=snap['preview_token']
+    assert confirm('').status_code==422
+    assert confirm(token,q='plate-').status_code==409
+    assert confirm(token,project_id=str(uuid4())).status_code==404
+    env.db.add(Annotation(asset_id=rows[1].id,project_id=pid,annotation_data={'boxes':[],'negative':True},
+        is_latest=True,version=1,review_status='pending'))
+    await env.db.commit()
+    assert confirm(token).status_code==409
+    assert preview().json()['total']==3
+    assert preview(label='car').headers['X-Annotation-Label-Filter']=='1'
+    current=preview(annotation_filter='negative').json()
+    assert current['total']==1
+    assert confirm(current['preview_token']).status_code==409
+    assert confirm(current['preview_token'],annotation_filter='negative').json()['affected_count']==1
+    assert confirm(current['preview_token'],annotation_filter='negative').status_code==409
+    assert preview().json()['total']==2
+    keep=[str(rows[0].id),str(rows[2].id)]
+    assert preview(keep_ids=keep).json()['total']==0
+    assert preview(keep_ids=['not-an-id']).status_code==422
+    assert preview(keep_ids=[str(uuid4()) for _ in range(101)]).status_code==422
+    filtered=preview(keep_ids=keep[:1])
+    assert filtered.headers['X-Asset-Keep-Filter']=='1' and filtered.json()['total']==1
+    token=filtered.json()['preview_token']
+    assert confirm(token,keep_ids=keep[1:]).status_code==409
+    assert confirm(token).status_code==409
+    assert confirm(token,keep_ids=keep[:1]).json()['affected_count']==1
+    assert client.get(f'/api/assets/{keep[0]}',headers=auth_headers).status_code==200
+    assert client.get(f'/api/assets/{env.asset.id}',headers=auth_headers).status_code==200
+
+
+@pytest.mark.asyncio
 async def test_all_asset_selection_includes_every_page_and_respects_source_and_scope(client,auth_headers,work_env):
     s=work_env;s.project.label_schema={'annotation_scope':'crops'}
     for i in range(25):

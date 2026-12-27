@@ -3,7 +3,7 @@ import logging
 from uuid import UUID
 from datetime import timezone
 from fastapi import APIRouter, Depends, Query
-from sqlalchemy import or_, select, func, true
+from sqlalchemy import case, or_, select, func, true, tuple_
 from sqlalchemy.ext.asyncio import AsyncSession
 from database import get_db_session as get_db
 from models import Annotation, Asset, Project, User, AnnotationEvent
@@ -102,6 +102,41 @@ async def scoped_annotation(db, annotation_id, tenant_id):
         raise HTTPException(404, '标注不存在')
     return result
 
+async def _annotation_page(db, matches, pagination, after_id, reverse_total=None):
+    order = (Annotation.created_at.desc(), Annotation.version.desc(), Annotation.id)
+    skip, size = pagination.skip, pagination.limit
+    if after_id and skip:
+        # A reviewed or removed anchor may no longer match. Fall back to the requested page.
+        anchor = (await db.execute(matches.where(Annotation.id == after_id))).first()
+        if anchor:
+            # Imported rows often share the same timestamp and version. Seek directly in the id range.
+            same = matches.where(Annotation.created_at == anchor.created_at, Annotation.version == anchor.version,
+                                 Annotation.id > anchor.id)
+            ids = list(await db.scalars(same.order_by(*order).limit(size)))
+            if len(ids) < size:
+                older = matches.where(tuple_(Annotation.created_at, Annotation.version) <
+                                      tuple_(anchor.created_at, anchor.version))
+                ids.extend(await db.scalars(older.order_by(*order).limit(size - len(ids))))
+            if ids:
+                return matches.where(Annotation.id.in_(ids)).limit(size)
+    if reverse_total is not None:
+        # Only an uncached count is safe for computing an offset from the end.
+        size = min(size, reverse_total - skip)
+        if size <= 0:
+            return matches.limit(0)
+        skip = reverse_total - skip - size
+        order = (Annotation.created_at, Annotation.version, Annotation.id.desc())
+    return matches.order_by(*order).offset(skip).limit(size)
+
+
+def _box_count(db):
+    data = Annotation.annotation_data
+    if db.bind.dialect.name == 'sqlite':
+        return case((func.json_type(data, '$.boxes') == 'array', func.json_array_length(data, '$.boxes')))
+    boxes = data['boxes']
+    return case((func.jsonb_typeof(boxes) == 'array', func.jsonb_array_length(boxes)))
+
+
 @router.get('', response_model=PaginatedResponse[AnnotationResponse])
 async def list_annotations(asset_id: UUID | None = None, project_id: UUID | None = None,
     review_status: str | None = Query(None, pattern='^(pending|approved|rejected)$'),
@@ -109,6 +144,7 @@ async def list_annotations(asset_id: UUID | None = None, project_id: UUID | None
     label: str | None = Query(None, min_length=1, max_length=100),
     annotation_source: str | None = Query(None, max_length=50),
     latest_only: bool = True, pagination: PaginationParams = Depends(),
+    summary_only: bool = False, after_id: UUID | None = None,
     scope:Literal['all','annotation']='all',
     kind:Literal['detection','image','all']='all',
     ai_pending:bool=False,
@@ -125,7 +161,7 @@ async def list_annotations(asset_id: UUID | None = None, project_id: UUID | None
     if scope=='annotation':conditions.append(in_manual_queue(Annotation.asset_id))
     if project is not None and scope=='annotation':
         project_format=Annotation.has_project_format(project.task_type)
-        if kind=='all' and ((label and label.strip()) or annotation_source=='import_json'):
+        if not review_status and not ai_pending and kind=='all' and ((label and label.strip()) or annotation_source=='import_json'):
             conditions.append(or_(project_format,Annotation.annotation_data['import_source']['source'].as_string()=='json_labels'))
         else:
             kind='detection' if project.task_type=='detection' else 'image'
@@ -153,34 +189,48 @@ async def list_annotations(asset_id: UUID | None = None, project_id: UUID | None
         conditions.append(state==review_status)
     if ai_pending and kind!='image':conditions.append(Annotation.ai_pending())
     if latest_only: conditions.append((Annotation.is_latest == true()))
-    count_query = select(func.count(Annotation.id)).join(Project, Annotation.project_id == Project.id)
+    matches = select(Annotation.id, Annotation.created_at, Annotation.version).join(
+        Project, Annotation.project_id == Project.id).where(*conditions)
     if needs_asset_filter:
-        count_query = count_query.outerjoin(Asset, Asset.id == Annotation.asset_id)
-    list_query = (
-        select(Annotation, Asset.original_name, Asset.source_type)
-        .join(Project, Annotation.project_id == Project.id)
+        matches = matches.outerjoin(Asset, Asset.id == Annotation.asset_id)
+    count_query = matches.with_only_columns(func.count(Annotation.id))
+    total = None
+    if project and latest_only and not asset_id and not after_id and pagination.skip > project.total_assets // 2:
+        total = await db.scalar(count_query)
+    # Apply access filters, sorting and pagination before fetching names or large JSON payloads.
+    page = (await _annotation_page(db, matches, pagination, after_id, total)).subquery()
+    history = summary_only and asset_id is not None and not latest_only
+    compact = summary_only and not history and project is not None and project.task_type == 'detection'
+    columns = list(Annotation.__table__.columns)
+    if history or compact:
+        columns.remove(Annotation.__table__.c.annotation_data)
+    if compact:
+        columns.extend([_box_count(db).label('box_count'), Annotation.annotation_data['skipped'].as_boolean().label('skipped')])
+    query = (select(*columns, Asset.original_name.label('asset_original_name'), Asset.source_type.label('asset_source_type'))
+        .select_from(page).join(Annotation, Annotation.id == page.c.id)
         .outerjoin(Asset, Asset.id == Annotation.asset_id)
-        .where(*conditions)
-        .order_by(Annotation.created_at.desc(), Annotation.version.desc(), Annotation.id)
-        .offset(pagination.skip)
-        .limit(pagination.limit)
-    )
-    rows = (await db.execute(list_query)).all()
-    end = pagination.skip + len(rows)
-    if len(rows) < pagination.limit and (rows or not pagination.skip):
-        total = end
-    elif project is not None and not asset_id and not (q or label or annotation_source):
-        key = ('annotations', current_user.role, scope, kind, review_status, latest_only, ai_pending, work_job_id, image_kind)
-        total, = await project_counts(db, project, key, count_query.where(*conditions))
-        total = max(total, end if rows else 0)
-    else:
-        total = await db.scalar(count_query.where(*conditions)) or 0
-    items = [
-        AnnotationResponse.model_validate(ann).model_copy(
-            update={'asset_original_name': orig_name, 'asset_source_type': src_type}
-        )
-        for ann, orig_name, src_type in rows
-    ]
+        .order_by(page.c.created_at.desc(), page.c.version.desc(), page.c.id))
+    items = []
+    for row in (await db.execute(query)).mappings():
+        if history:
+            row = dict(row, annotation_data={})
+        elif compact:
+            data = {'box_count': row.box_count} if row.box_count is not None else {}
+            if row.skipped:
+                data['skipped'] = True
+            row = dict(row, annotation_data=data)
+        items.append(AnnotationResponse.model_validate(row))
+    end = pagination.skip + len(items)
+    if total is None:
+        if (len(items) < pagination.limit and (items or not pagination.skip)) or (asset_id and latest_only and not pagination.skip):
+            total = end
+        elif project is not None and not asset_id:
+            key = ('annotations', current_user.role, scope, kind, review_status, latest_only, ai_pending,
+                   work_job_id, image_kind, q, label, annotation_source)
+            total, = await project_counts(db, project, key, count_query)
+            total = max(total, end if items else 0)
+        else:
+            total = await db.scalar(count_query) or 0
     return PaginatedResponse(items=items, total=total, page=pagination.page, page_size=pagination.page_size)
 
 @router.get('/assets/{asset_id}/events')

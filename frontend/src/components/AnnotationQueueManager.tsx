@@ -26,12 +26,12 @@ function errorText(e:unknown){
   return typeof detail==='string'?detail:'操作失败，请刷新并检查筛选条件';
 }
 
-export default function AnnotationQueueManager({project,jobId,onClose,onChange}:{
-  project:Project;jobId?:string;onClose:()=>void;onChange:()=>void;
+export default function AnnotationQueueManager({project,jobId,excluded,onClose,onChange}:{
+  project:Project;jobId?:string;excluded?:boolean;onClose:()=>void;onChange:()=>void;
 }){
   const {message}=App.useApp();
   const base='/api/projects/'+project.id+'/annotation-queue/';
-  const initial:Filter={state:'active',page:1,job_id:jobId,outcome:jobId?'output':'all'};
+  const initial:Filter={state:excluded?'excluded':'active',page:1,job_id:jobId,outcome:jobId?'output':'all'};
   const [filters,setFilters]=useState(initial);
   const [steps,setSteps]=useState<ScopeStep[]>([]);
   const [groups,setGroups]=useState<{id:string;name:string}[]>([]);

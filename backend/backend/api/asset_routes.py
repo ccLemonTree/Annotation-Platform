@@ -20,8 +20,8 @@ from services.scene_categories import scene_result_status
 from fastapi import APIRouter, Depends, File, HTTPException, Query, UploadFile, status, Response, Request
 from fastapi.responses import FileResponse, StreamingResponse
 from PIL import Image, UnidentifiedImageError
-from pydantic import StringConstraints
-from sqlalchemy import tuple_, and_, select, update, func, case, cast, or_, String
+from pydantic import BaseModel, ConfigDict, Field, StringConstraints
+from sqlalchemy import tuple_, and_, select, update, func, case, cast, or_, String, true
 from sqlalchemy.ext.asyncio import AsyncSession
 from starlette.background import BackgroundTask
 from starlette.concurrency import run_in_threadpool
@@ -291,31 +291,112 @@ async def list_assets(response:Response,project_id: UUID = Query(...), annotatio
                         _asset_totals.popitem(last=False)
     return AssetPage(items=await asset_responses(db,assets,tenant_id), total=total, page=pagination.page, page_size=pagination.page_size)
 
+class AssetSelection(AttributeFilters):
+    project_id: UUID
+    scope: Literal['all','annotation']='all'
+    image_kind: Literal['all','originals','crops']='all'
+    annotation_source: str | None = Field(None,max_length=50)
+    annotation_filter: AnnotationFilter='all'
+    keypoint_status: KeypointStatus='all'
+    q: str | None = Field(None,max_length=255)
+    collection_id: UUID | None = None
+    scene: str | None = Field(None,min_length=1,max_length=60)
+    crop_depth: int | None = Field(None,ge=0)
+    crop_job_id: UUID | None = None
+    work_job_id: UUID | None = None
+    platform_name: str | None = Field(None,max_length=200)
+    device_name: str | None = Field(None,max_length=200)
+    annotation_status: str | None = None
+    label: str | None = Field(None,min_length=1,max_length=100)
+    preview: bool = False
+    keep_ids: list[UUID] = Field(default_factory=list,max_length=100)
+
+
+class SelectionConfirmation(BaseModel):
+    model_config = ConfigDict(extra='forbid')
+    preview_token: str = Field(pattern=r'^[0-9a-f]{64}$')
+
+
+async def selection_scope(request:Request,response:Response,filters:Annotated[AssetSelection,Query()],
+                          db:AsyncSession=Depends(get_db),user:User=Depends(get_current_user)):
+    if filters.preview or request.method=='POST':
+        if any(name not in AssetSelection.model_fields or (name!='keep_ids' and len(request.query_params.getlist(name))!=1)
+               for name in request.query_params):
+            raise HTTPException(422,'筛选条件重复或不受支持，请刷新页面后重试')
+        if filters.crop_job_id and filters.work_job_id:
+            raise HTTPException(422,'不能同时指定切图批次和处理批次')
+    project=await scoped_project(db,filters.project_id,user.tenant_id)
+    if filters.annotation_source:response.headers['X-Annotation-Source-Filter']='1'
+    if filters.q:response.headers['X-Asset-Filename-Filter']='1'
+    if filters.label:response.headers['X-Annotation-Label-Filter']='1'
+    if filters.annotation_filter!='all':response.headers['X-Annotation-Input-Filter']='1'
+    if filters.review_status:response.headers['X-Annotation-Review-Filter']='1'
+    if filters.collection_id:response.headers['X-Asset-Collection-Filter']='1'
+    if filters.scene:response.headers['X-Asset-Scene-Filter']='1'
+    if filters.crop_job_id is not None:response.headers['X-Asset-Crop-Batch-Filter']='1'
+    if filters.work_job_id is not None:response.headers['X-Asset-Work-Filter']='1'
+    if filters.platform_name is not None or filters.device_name:response.headers['X-Asset-Source-Filter']='1'
+    if filters.crop_depth is not None:response.headers['X-Asset-Crop-Depth-Filter']='1'
+    if filters.attribute_key:response.headers['X-Asset-Attribute-Filter']='1'
+    conditions=await asset_conditions(db,project,attributes=AttributeFilters(**filters.model_dump()),
+        include_source_collections=filters.scope=='annotation',
+        **filters.model_dump(exclude={'project_id','preview','keep_ids','attribute_key','attribute_value','attribute_state'}))
+    if filters.keep_ids:
+        conditions.append(Asset.id.not_in(filters.keep_ids))
+        response.headers['X-Asset-Keep-Filter']='1'
+    return filters,conditions
+
+
+async def _selection_snapshot(db,user,filters,conditions,*,lock=False):
+    from sqlalchemy.orm import aliased
+    digest=hashlib.sha256(f'{user.tenant_id}:{user.id}:'.encode())
+    digest.update(filters.model_dump_json(exclude={'preview'}).encode())
+    base=select(Asset.id).where(*conditions).order_by(Asset.id)
+    ids=[]
+    if lock:
+        # Re-read the selection after waiting for any pending editor to commit.
+        ids=list(await db.scalars(base.with_for_update(of=Asset)))
+    latest=aliased(Annotation)
+    # Stream unambiguous text in key order without decoding every UUID and JSON document in Python.
+    array=func.json_array if db.bind.dialect.name=='sqlite' else func.json_build_array
+    entry=cast(array(Asset.id,Asset.content_hash,latest.id,latest.review_status,latest.review_by_kind),String)
+    query=base.outerjoin(latest,(latest.asset_id==Asset.id)&(latest.is_latest==true())).with_only_columns(entry)
+    count=0
+    if lock:
+        async for batch in (await db.stream(query.add_columns(Asset.id))).partitions(2000):
+            if ids[count:count+len(batch)]!=[row[1] for row in batch]:
+                raise HTTPException(409,'筛选范围已变化，本次未删除任何图片，请重新预览')
+            count+=len(batch)
+            digest.update(''.join(row[0] for row in batch).encode())
+        if count!=len(ids):
+            raise HTTPException(409,'筛选范围已变化，本次未删除任何图片，请重新预览')
+    else:
+        async for batch in (await db.stream_scalars(query)).partitions(2000):
+            count+=len(batch)
+            digest.update(''.join(batch).encode())
+    return {'total':count,'preview_token':digest.hexdigest()},ids
+
+
 @router.get('/selection')
-async def select_all_assets(response:Response,project_id:UUID,annotation_source:Annotated[str|None,Query(max_length=50)]=None,annotation_filter:AnnotationFilter='all',keypoint_status:KeypointStatus='all',scope:Literal['all','annotation']='all',image_kind:Literal['all','originals','crops']='all',
-                            q:str|None=Query(None,max_length=255),
-                            collection_id:UUID|None=None,
-                            scene:str|None=Query(None,min_length=1,max_length=60),
-                            review_status:Literal['pending','approved','rejected']|None=None,
-                            attributes:AttributeFilters=Depends(),crop_depth:int|None=Query(None,ge=0),crop_job_id:UUID|None=None,work_job_id:UUID|None=None,
-                      platform_name:str|None=Query(None,max_length=200),device_name:str|None=Query(None,max_length=200),
-                            annotation_status:str|None=None,label:str|None=Query(None,min_length=1,max_length=100),tenant_id:int=Depends(get_tenant_id),
-                            db:AsyncSession=Depends(get_db),current_user:User=Depends(get_current_user)):
-    project=await scoped_project(db,project_id,tenant_id)
-    if annotation_source:response.headers['X-Annotation-Source-Filter']='1'
-    if q:response.headers['X-Asset-Filename-Filter']='1'
-    if annotation_filter!='all':response.headers['X-Annotation-Input-Filter']='1'
-    if review_status:response.headers['X-Annotation-Review-Filter']='1'
-    if collection_id:response.headers['X-Asset-Collection-Filter']='1'
-    if scene:response.headers['X-Asset-Scene-Filter']='1'
-    conditions=await asset_conditions(db,project,scope,image_kind,annotation_status,label,q,review_status,collection_id,scene=scene,attributes=attributes,crop_depth=crop_depth,crop_job_id=crop_job_id,work_job_id=work_job_id,platform_name=platform_name,device_name=device_name,include_source_collections=scope=='annotation',annotation_source=annotation_source,annotation_filter=annotation_filter,keypoint_status=keypoint_status)
-    if crop_job_id is not None:response.headers['X-Asset-Crop-Batch-Filter']='1'
-    if work_job_id is not None:response.headers['X-Asset-Work-Filter']='1'
-    if platform_name is not None or device_name:response.headers['X-Asset-Source-Filter']='1'
-    if crop_depth is not None:response.headers['X-Asset-Crop-Depth-Filter']='1'
-    if attributes.attribute_key:response.headers['X-Asset-Attribute-Filter']='1'
+async def select_all_assets(selection=Depends(selection_scope),db:AsyncSession=Depends(get_db),user:User=Depends(get_current_user)):
+    filters,conditions=selection
+    if filters.preview:
+        preview,_=await _selection_snapshot(db,user,filters,conditions)
+        return preview
     ids=(await db.scalars(select(Asset.id).where(*conditions).order_by(*ASSET_ORDER))).all()
     return {'asset_ids':ids,'total':len(ids)}
+
+
+@router.post('/selection/delete')
+async def delete_selection(data:SelectionConfirmation,selection=Depends(selection_scope),
+                           db:AsyncSession=Depends(get_db),user:User=Depends(get_current_user)):
+    from api.batch_routes import delete_asset_ids
+    filters,conditions=selection
+    snapshot,ids=await _selection_snapshot(db,user,filters,conditions,lock=True)
+    if not ids or data.preview_token!=snapshot['preview_token']:
+        raise HTTPException(409,'筛选范围、图片或标注已变化，本次未删除任何图片，请重新预览')
+    negative_id=filters.project_id if filters.annotation_filter=='negative' else None
+    return await delete_asset_ids(db,user.tenant_id,ids,negative_id,strict=True)
 
 
 @router.get('/collections')

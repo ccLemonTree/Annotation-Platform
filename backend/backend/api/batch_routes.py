@@ -131,6 +131,10 @@ async def batch_delete_assets(
     - 会级联删除相关的标注数据
     - 不删除物理文件（零拷贝架构）
     """
+    return await delete_asset_ids(db,tenant_id,asset_ids,negative_project_id)
+
+
+async def delete_asset_ids(db,tenant_id,asset_ids,negative_project_id,*,strict=False):
     if not asset_ids:
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
@@ -166,8 +170,10 @@ async def batch_delete_assets(
         for project_id, annotation_status in result:
             counts[project_id][annotation_status] += 1
 
-    if negative_scope and sum(group.total() for group in counts.values()) != len(ids):
+    if (negative_scope or strict) and sum(group.total() for group in counts.values()) != len(ids):
         await db.rollback()
+        if strict:
+            raise HTTPException(409,'筛选范围已变化，本次未删除任何图片，请重新预览')
         raise HTTPException(409, '部分图片已移除或不再是负样本，本次未删除任何图片，请刷新后重新筛选')
     if not counts:
         raise HTTPException(

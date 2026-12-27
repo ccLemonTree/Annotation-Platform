@@ -28,6 +28,7 @@ export interface Project {
   total_assets: number;
   annotated_count: number;
   reviewed_count: number;
+  queue_counts?: { total_assets: number; annotated_count: number; reviewed_count: number; excluded_count: number };
   created_at: string;
   updated_at: string;
 }
@@ -65,7 +66,7 @@ export interface PaginatedResponse<T> {
   page: number;
   page_size: number;
 }
-export const getProjects = async (params?: {page?: number; page_size?: number; task_type?: TaskType; status?: ProjectStatus; q?: string},signal?:AbortSignal): Promise<PaginatedResponse<Project>> => {
+export const getProjects = async (params?: {page?: number; page_size?: number; task_type?: TaskType; status?: ProjectStatus; q?: string; include_queue_counts?: boolean},signal?:AbortSignal): Promise<PaginatedResponse<Project>> => {
   return (await apiClient.get('/api/projects', {params,signal})).data;
 };
 export const createProject = async (data: ProjectCreate): Promise<Project> => (await apiClient.post('/api/projects', data)).data;
@@ -119,7 +120,7 @@ export function scopeDescription(scope:DatasetScope) {
   return source+' · '+({all:'按项目标注范围',originals:'仅原图',crops:'仅裁剪图'}[scope.image_kind]);
 }
 export type AnnotationStats = Pick<Project,'total_assets'|'annotated_count'|'reviewed_count'> & {
-  pending_count:number; rejected_count:number; unmapped_count?:number; unmapped_asset_id?:string|null;
+  pending_count:number; rejected_count:number; excluded_count?:number; unmapped_count?:number; unmapped_asset_id?:string|null;
 };
 export async function getAnnotationStats(id:string,scope:DatasetScope,signal?:AbortSignal,forExport=false):Promise<AnnotationStats> {
   const {data}=await apiClient.get<AnnotationStats & Partial<DatasetScope>>(`/api/projects/${id}/stats`,

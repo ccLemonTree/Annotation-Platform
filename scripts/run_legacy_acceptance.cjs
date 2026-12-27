@@ -19,6 +19,8 @@ const cases = new Map([
   ['label_rename_ui'],
   ['project_workspace_ui', /^503 \/api\/projects$/],
   ['project_review_flow_ui'],
+  ['project_filename'],
+  ['delete_all_ui', /^409 \/api\/assets\/selection\/delete$/],
   ['projects_inline_ui'],
   ['projects_existing_collection_ui', /^503 \/api\/images(?:\/(collections|associate))?$/],
   ['project_reuse_ui', /^503 \/api\/images\/associate$/],

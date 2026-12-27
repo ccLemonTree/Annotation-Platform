@@ -2,9 +2,9 @@ import { lazy, Suspense, useEffect, useImperativeHandle, useRef, useState, type 
 import { workflowTime } from '../utils/workflowTime';
 import { Link, useLocation, useSearchParams } from 'react-router-dom';
 import { Alert, Button, Card, Col, Empty, Grid, Input, Modal, Pagination, Row, Select, Space, Statistic, Table, Tabs, Tag } from 'antd';
-import { Spin } from 'antd';
+import { Spin, Typography } from 'antd';
 import type { TableColumnsType } from 'antd';
-import { annotationReviewStatus, getAnnotations } from '../api/annotations';
+import { annotationReviewStatus, getAnnotation, getAnnotations } from '../api/annotations';
 import type { Annotation } from '../api/annotations';
 import { getCachedProject, getProject, getProjects, datasetScope, getPreannotationBatches, missingLabels, type PreannotationBatch } from '../api/projects';
 import type { Project } from '../api/projects';
@@ -40,7 +40,7 @@ const sourceOptions = [
   { label: '项目复用', value: 'reuse' },
 ];
 const annotationContent=(data:ReviewRow['annotation_data'],taskType?:Project['task_type'])=>[
-  taskType==='detection'?(data.boxes?.length?`${data.boxes.length} 个目标`:'检测负样本'):undefined,
+  taskType==='detection'?((data.box_count??data.boxes?.length)?`${data.box_count??data.boxes.length} 个目标`:'检测负样本'):undefined,
   taskType==='classification'?data.labels?.join('、'):undefined,
   ...(taskType==='detection'||taskType==='classification'?[]:[data.description,data.attribute_schema?.fields?.map((field:{name:string})=>field.name).join('、')]),
   data.skipped?'描述与属性已跳过':undefined,
@@ -65,6 +65,20 @@ function AnnotationSearch({ query, projects, onSearch, ref }: {
       if (!event.target.value && event.type === 'change') onSearch();
     }}
     onSearch={value => onSearch(value.trim() || undefined)} enterButton="搜索" />;
+}
+
+function ImportDetails({id}:{id:string}) {
+  const [record,setRecord]=useState<Annotation>();
+  const [failed,setFailed]=useState(false);
+  const [retry,setRetry]=useState(0);
+  useEffect(()=>{
+    const controller=new AbortController();
+    getAnnotation(id,controller.signal).then(item=>{if(!controller.signal.aborted)setRecord(item);})
+      .catch(()=>{if(!controller.signal.aborted)setFailed(true);});
+    return ()=>controller.abort();
+  },[id,retry]);
+  return failed?<Alert type="error" title="导入标注读取失败" action={<Button onClick={()=>{setFailed(false);setRetry(n=>n+1);}}>重试</Button>}/>
+    :record?<JsonView value={record.annotation_data} label="导入标注详情"/>:<Spin/>;
 }
 
 function ProjectAnnotations() {
@@ -114,6 +128,7 @@ function ProjectAnnotations() {
   const kind=project?.task_type==='detection'?'detection':project?'image':undefined;
   const unconfiguredLabels = !!project && missingLabels(project);
   const [rows, setRows] = useState<ReviewRow[]>([]);
+  const lastPage=useRef<{key:string;page:number;last?:string} | null>(null);
   const [importDetails, setImportDetails] = useState<ReviewRow>();
   const [total, setTotal] = useState(0), [loading, setLoading] = useState(true);
   const [error, setError] = useState(''), [reload, setReload] = useState(0);
@@ -130,6 +145,9 @@ function ProjectAnnotations() {
   const selectedBatch = batches.find(batch => batch.id === workJobId);
   useEffect(() => {
     let active = true;
+    const controller=new AbortController();
+    const key=JSON.stringify([projectId,status,q,label,annotationSource,aiPending,workJobId,imageKind,pageSize,reload]);
+    const prev=lastPage.current;
     setLoading(true); setError(''); setRows([]); setProject(previous=>projectId?getCachedProject(projectId)??(previous?.id===projectId?previous:undefined):undefined); setProjects([]); setTotal(0);
     const acceptPage = (count: number) => {
       if (!active) return false;
@@ -144,7 +162,7 @@ function ProjectAnnotations() {
     };
     (async () => {
       if (!projectId) {
-        const result = await getProjects({ page, page_size: pageSize, q });
+        const result = await getProjects({ page, page_size: pageSize, q, include_queue_counts: true },controller.signal);
         if (acceptPage(result.total)) { setProjects(result.items); setTotal(result.total); }
         return;
       }
@@ -153,7 +171,8 @@ function ProjectAnnotations() {
         reviewing ? getAnnotations({
           project_id: projectId,
           scope: 'annotation',
-          latest_only: true,
+          latest_only: true, summary_only:true,
+          after_id: prev?.key===key && prev.page+1===page ? prev.last : undefined,
           review_status: status,
           q,
           label,
@@ -163,7 +182,7 @@ function ProjectAnnotations() {
           image_kind: imageKind,
           page,
           page_size: pageSize,
-        }) : undefined,
+        },controller.signal) : undefined,
       ]);
       if (annotations && !acceptPage(annotations.total)) return;
       const items = await Promise.all((annotations?.items || []).map(async annotation => {
@@ -174,10 +193,13 @@ function ProjectAnnotations() {
         if (asset && asset.project_id !== projectId) throw Error('图片不属于当前项目');
         return { ...annotation, display_name: asset?.original_name || annotation.asset_id.slice(0, 8) };
       }));
-      if (active) { setProject(current); setRows(items); setTotal(annotations?.total || 0); }
+      if (active) {
+        lastPage.current=annotations ? {key,page,last:items.at(-1)?.id} : null;
+        setProject(current); setRows(items); setTotal(annotations?.total || 0);
+      }
     })().catch(() => { if (active) setError('读取失败，请重试或返回标注项目重新选择'); })
       .finally(() => { if (active) setLoading(false); });
-    return () => { active = false; };
+    return () => { active = false; controller.abort(); };
   }, [projectId, reviewing, status, q, label, annotationSource, aiPending, workJobId, imageKind, page, pageSize, reload, setParams]);
   const update = (next: { page?: number; page_size?: number; review_status?: string; q?: string; label?: string; annotation_source?: string; kind?: string; work_job_id?: string }) => {
     const search = new URLSearchParams(params);
@@ -189,10 +211,14 @@ function ProjectAnnotations() {
   const chooseBatch = (id?: string) => {
     if (projectId && kind) update({kind, work_job_id:id, review_status:'pending', page:undefined});
   };
-  const reviewUrl = (row: ReviewRow) => {
+  const reviewUrl = (row: ReviewRow, continuous = false) => {
     const search = new URLSearchParams(params);
     search.set('from','review');
-    if (annotationReviewStatus(row,kind)==='pending') search.set('review_status','pending');
+    search.delete('review_target');
+    if (annotationReviewStatus(row,kind)==='pending') {
+      search.set('review_status','pending');
+      if (!continuous) search.set('review_target',row.asset_id);
+    }
     search.set('kind',kind || (row.annotation_data.boxes ? 'detection' : 'image'));
     return `/annotate/${row.asset_id}?${search}`;
   };
@@ -213,6 +239,8 @@ function ProjectAnnotations() {
     { title: '标注来源', width: 100, render: (_, row) => row.annotation_source === 'manual' ? '手动' : row.annotation_source === 'auto' ? '自动' : sourceOptions.find(item=>item.value===row.annotation_source)?.label || row.annotation_source || '—' },
     { title: '更新时间', width: 180, render: (_, row) => new Date(row.updated_at).toLocaleString('zh-CN') },
     { title: '操作', width: narrow ? 64 : 150, fixed: 'right', render: (_, row) => {
+      if (kind==='detection' && row.annotation_source==='import_json' && row.annotation_data.box_count==null && !Array.isArray(row.annotation_data.boxes))
+        return <Typography.Text type="secondary">仅整图标注</Typography.Text>;
       return <Link to={reviewUrl(row)} aria-label="打开标注 / 审核"
         onMouseEnter={preloadWorkspace} onFocus={preloadWorkspace}
         onClick={event=>{if (!event.ctrlKey && !event.metaKey && !event.shiftKey) preloadWorkspaceAsset(row.asset_id);}}>
@@ -237,11 +265,14 @@ function ProjectAnnotations() {
   else if (project?.task_type === 'segmentation') emptyRecords = '暂无已保存的分割标注记录';
   else if (project?.task_type === 'vector') emptyRecords = '暂无图片描述或分类标注；检索匹配标注见上方审核区';
   else if (project && !project.total_assets) emptyRecords = '当前标注范围暂无图片';
-  const counts = (item: Project) => <Row gutter={[12, 12]}>
-    {[['图片', item.total_assets], [item.task_type==='vector'?'待描述 / 分类':'待标注', Math.max(0, item.total_assets - item.annotated_count)],
-      [item.task_type==='vector'?'已描述 / 分类':'已标注', item.annotated_count], [item.task_type==='vector'?'描述 / 分类已通过':'已通过', item.reviewed_count]].map(([title, value]) =>
+  const counts = (item: Project) => {
+    const queue=item.queue_counts??item;
+    return <Row gutter={[12, 12]}>
+    {[['图片', item.total_assets], [item.task_type==='vector'?'待描述 / 分类':'待标注', Math.max(0, queue.total_assets - queue.annotated_count)],
+      [item.task_type==='vector'?'已描述 / 分类':'已标注', queue.annotated_count], [item.task_type==='vector'?'描述 / 分类已通过':'已通过', queue.reviewed_count]].map(([title, value]) =>
       <Col span={6} key={title}><Statistic title={title} value={value} styles={{ content: { fontSize: 22 } }} /></Col>)}
-  </Row>;
+    </Row>;
+  };
 
   const loadError = error && <Alert type="error" showIcon title={error} style={{ marginBottom: 16 }} action={<Space wrap>
     <Button size="small" onClick={()=>setReload(n=>n+1)}>重试读取</Button>
@@ -295,11 +326,12 @@ function ProjectAnnotations() {
         <div className="page-toolbar">
           <div className="page-toolbar-actions" style={{minWidth:0}}>
             {admin&&<Button onClick={()=>{const next=new URLSearchParams(params);next.set('manage_queue','1');setParams(next);}}>标注数据管理</Button>}
-            {admin&&params.get('manage_queue')==='1'&&<Suspense fallback={<Spin/>}><AnnotationQueueManager key={project.id} project={project}
+            {admin&&['1','excluded'].includes(params.get('manage_queue')||'')&&<Suspense fallback={<Spin/>}><AnnotationQueueManager key={project.id} project={project}
+              excluded={params.get('manage_queue')==='excluded'}
               jobId={params.get('queue_step')||workJobId} onChange={()=>setReload(n=>n+1)}
               onClose={()=>{const next=new URLSearchParams(params);next.delete('manage_queue');next.delete('queue_step');setParams(next);}}/></Suspense>}
             {reviewing && status === 'pending'
-              ? rows.length > 0 && <Link to={reviewUrl(rows[0])}><Button type="primary">{selectedBatch?'开始审核本批':'开始协同审核'}</Button></Link>
+              ? rows.length > 0 && <Link to={reviewUrl(rows[0],true)}><Button type="primary">{selectedBatch?'开始审核本批':'开始协同审核'}</Button></Link>
               : (!unconfiguredLabels || admin) && <ContinueAnnotation projectId={project.id} taskType={project.task_type} reviewSearch={annotationSearch.toString()}/>}
             {project.task_type==='vector'&&<Link to={`/annotate/project/${project.id}`}>向量匹配标注</Link>}
             {status!=='pending'&&<Link to={reviewLink(false)}>查看待审核 →</Link>}
@@ -357,10 +389,18 @@ function ProjectAnnotations() {
               <Card title={item.project_name}>
                 {item.description&&<p className="review-project-description" title={item.description}>{item.description}</p>}
                 {counts(item)}
+                {item.queue_counts && <Typography.Text type="secondary">
+                  {!item.total_assets ? '尚未添加图片' : !item.queue_counts.total_assets ?
+                    (item.queue_counts.excluded_count ? '标注范围内的图片均已移出队列' : '暂无可标注的裁剪图') :
+                    item.queue_counts.annotated_count===item.queue_counts.total_assets ? '当前队列已全部标注' :
+                    `当前队列 ${item.queue_counts.total_assets} 张`}
+                </Typography.Text>}
                 <Space wrap style={{ marginTop: 20 }}>
                   {item.task_type==='segmentation'?<Tag>图像分割标注暂不支持</Tag>
                     : missingLabels(item) ? admin ? <Link to={`/projects/${item.id}/settings?edit=1`}>设置标注类别</Link> : <Tag>请联系管理员设置标注类别</Tag>
-                    : <ContinueAnnotation projectId={item.id} taskType={item.task_type} reviewSearch={`project_id=${item.id}`}/>}
+                    : item.queue_counts?.total_assets===0
+                      ? admin && !!item.queue_counts.excluded_count && <Link to={`/annotations?project_id=${item.id}&manage_queue=excluded`}>管理标注队列</Link>
+                      : <ContinueAnnotation projectId={item.id} taskType={item.task_type} reviewSearch={`project_id=${item.id}`}/>}
                   {admin&&<Link to={`/projects/${item.id}/prepare`}>批量处理 / 检测切图</Link>}
                   <Link to={`/annotations?project_id=${item.id}`}>标注与审核</Link>
                   {admin&&<Link to={`/projects/${item.id}/images`}>项目图片</Link>}
@@ -377,7 +417,7 @@ function ProjectAnnotations() {
     </>}
   </Card>
     <Modal open={!!importDetails} title={importDetails?.display_name} onCancel={()=>setImportDetails(undefined)} footer={null}>
-      {importDetails&&<JsonView value={importDetails.annotation_data} label="导入标注详情"/>}
+      {importDetails&&<ImportDetails key={importDetails.id} id={importDetails.id}/>}
     </Modal>
   </>;
 }

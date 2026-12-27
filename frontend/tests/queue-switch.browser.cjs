@@ -63,6 +63,8 @@ const {chromium}=require(process.env.PLAYWRIGHT_MODULE||'playwright');
     await reject.waitFor();
     assert.equal(body.claim_token,'claim-a');
     assert.equal(acquired.annotation_filter,'annotated');
+    assert.equal(acquired.latest_only,true);
+    assert.equal(body.next_queue.latest_only,true);
     assert.equal(body.next_queue.annotation_filter,'annotated');
     assert.equal(body.next_queue.preferred_id,'b');
     assert.equal(requests.filter(p=>p.endsWith('/acquire')).length,1);
@@ -84,7 +86,9 @@ const {chromium}=require(process.env.PLAYWRIGHT_MODULE||'playwright');
     admin=true;manual=true;
     const history=page.waitForRequest(r=>r.url().includes('annotations?asset_id=a'));
     await page.goto(origin+'/annotate/a?project_id=p&kind=detection&work_job_id=step');
-    await history;
+    const initialSearch=new URL((await history).url()).searchParams;
+    assert.equal(initialSearch.get('latest_only'),'true');
+    assert.equal(initialSearch.get('page_size'),'1');
     unblock();
     await page.getByRole('button',{name:'定位并跳转图片'}).waitFor();
     await page.getByText(/自动计时中/).waitFor();
@@ -266,6 +270,23 @@ const {chromium}=require(process.env.PLAYWRIGHT_MODULE||'playwright');
       }
     }
     await page.setViewportSize(desktop);
+    const byRow=page.getByRole('link',{name:'打开标注 / 审核',exact:true});
+    const blocked=page.waitForRequest(req=>req.url().endsWith('/acquire'));
+    await page.route('**/api/annotations/review-claims/acquire',route=>route.fulfill({json:claim('b')}),{times:1});
+    await byRow.click();
+    assert.equal((await blocked).postDataJSON().exact,true,'逐行打开只能领取所选图片');
+    await page.getByText(/未打开其他图片/).waitFor();
+    assert.equal(new URL(page.url()).pathname,'/annotate/a');
+    assert.equal(await reject.count(),0);
+    const fallback=page.waitForRequest(req=>req.url().endsWith('/acquire'));
+    await page.getByRole('button',{name:'领取其他图片'}).click();
+    assert.equal((await fallback).postDataJSON().exact,false);
+    await page.getByRole('link',{name:'返回待审核列表'}).click();
+    const continuous=page.waitForRequest(req=>req.url().endsWith('/acquire'));
+    await page.getByRole('button',{name:'开始审核本批'}).click();
+    assert.equal((await continuous).postDataJSON().exact,false);
+    await page.getByRole('link',{name:'返回待审核列表'}).click();
+    await page.getByText('a.png',{exact:true}).waitFor();
     const batchSelect=page.getByRole('combobox',{name:'AI 预标注批次'});
     await batchSelect.click();
     const changed=page.waitForRequest(r=>new URL(r.url()).pathname==='/api/annotations'&&new URL(r.url()).searchParams.get('work_job_id')==='next');
@@ -317,6 +338,22 @@ const {chromium}=require(process.env.PLAYWRIGHT_MODULE||'playwright');
     await page.getByRole('button',{name:'开始协同审核'}).waitFor();
     assert.equal(new URL(page.url()).pathname,'/annotations');
 
+    const compactIds=[];
+    await page.route('**/api/annotations?*',route=>{
+      const query=new URL(route.request().url()).searchParams;
+      compactIds.push([query.get('summary_only'),query.get('after_id')]);
+      const second=query.get('page')==='2';
+      const row={...ann(second?'b':'a'),asset_original_name:second?'b.jpg':'a.jpg',
+        annotation_source:second?'import_json':'manual',annotation_data:{box_count:48}};
+      return route.fulfill({json:{items:[row],total:21}});
+    },{times:2});
+    await page.route('**/api/annotations/annb',route=>route.fulfill({json:ann('b')}),{times:1});
+    await page.goto(projectList);
+    await page.getByText('48 个目标',{exact:true}).waitFor();
+    await page.locator('.ant-table-pagination .ant-pagination-next button').click();
+    await page.getByRole('button',{name:'查看导入标注'}).click();
+    await page.locator('[aria-label="导入标注详情"]').getByText(/car/).first().waitFor();
+    assert.deepEqual(compactIds,[['true',null],['true','anna']]);
     const previews=[], listQueries=[];
     const items=Array.from({length:100},(_,i)=>({...ann('thumb-'+i),asset_original_name:`thumb-${i}.jpg`}));
     await page.route('**/api/annotations?*',route=>{
@@ -356,6 +393,50 @@ const {chromium}=require(process.env.PLAYWRIGHT_MODULE||'playwright');
     await page.waitForURL(url=>!url.searchParams.has('q'));
     await page.goBack();
     await page.waitForFunction(()=>document.querySelector('input[aria-label="搜索标注图片文件名"]')?.value==='abc');
+    const pages=[],details=[];
+    await page.route('**/api/annotations/v*',route=>{
+      const id=new URL(route.request().url()).pathname.split('/').at(-1);
+      details.push(id);
+      return route.fulfill({json:{...ann('a'),id,version:Number(id.slice(1)),is_latest:false}});
+    });
+    await page.route('**/api/annotations?asset_id=a*',route=>{
+      const params=new URL(route.request().url()).searchParams;
+      const latest=params.get('latest_only')==='true',n=Number(params.get('page')||1);
+      const history=Array.from({length:120},(_,i)=>({...ann('a'),id:'v'+(120-i),version:120-i,is_latest:i===0}));
+      if(!latest)pages.push([n,params.get('summary_only')]);
+      return route.fulfill({json:{total:latest?1:120,items:latest?history.slice(0,1):
+        history.slice((n-1)*20,n*20).map(row=>({...row,annotation_data:{}}))}});
+    });
+    task='detection';
+    await page.goto(origin+'/annotate/a?project_id=p&kind=detection');
+    await page.getByText(/v120 · 待审核/).first().waitFor();
+    assert.deepEqual(pages,[]);
+    await page.getByLabel('标注历史版本').click();
+    await page.getByText('v119 · 待审核',{exact:true}).first().waitFor();
+    await page.keyboard.press('Escape');
+    await page.getByRole('button',{name:'最早一页'}).click();
+    await page.getByLabel('标注历史版本').click();
+    assert.deepEqual(details,[]);
+    await page.getByText('v1 · 待审核',{exact:true}).first().click();
+    await page.getByRole('button',{name:'返回最新版本'}).click();
+    assert.deepEqual(pages,[[1,'true'],[6,'true']]);
+    assert.deepEqual(details,['v1']);
+    admin=true;
+    await page.route('**/api/projects?*',route=>{
+      assert.equal(new URL(route.request().url()).searchParams.get('include_queue_counts'),'true');
+      return route.fulfill({json:{items:[{id:'p',project_name:'已排除裁剪图',task_type:'detection',
+        label_schema:{labels:['car'],annotation_scope:'crops'},total_assets:112,annotated_count:0,reviewed_count:0,
+        queue_counts:{total_assets:0,annotated_count:0,reviewed_count:0,excluded_count:12}}],total:1}});
+    });
+    await page.goto(origin+'/annotations');
+    const card=page.getByRole('region',{name:'标注项目 已排除裁剪图'});
+    await card.getByText('标注范围内的图片均已移出队列').waitFor();
+    assert.equal(await card.getByText('112',{exact:true}).count(),1);
+    assert.equal(await card.getByText('0',{exact:true}).count(),3);
+    assert.equal(await card.getByRole('button',{name:'开始标注'}).count(),0);
+    const restoring=page.waitForRequest(req=>req.url().endsWith('/annotation-queue/list'));
+    await card.getByRole('link',{name:'管理标注队列'}).click();
+    assert.equal((await restoring).postDataJSON().state,'excluded');
     console.log('Queue handoff, queue manager, image readiness, save-next, batch filters, resume and lazy thumbnails passed');
   }finally{await browser.close();}
 })();

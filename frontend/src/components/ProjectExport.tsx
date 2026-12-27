@@ -118,14 +118,14 @@ export default function ProjectExport({ projectId, scope, hasKeypoints, onFrozen
 
   useEffect(() => {
     if (!open) return;
-    let active = true;
+    const controller=new AbortController();
     setLoaded(false); setSummary(null); setLabels([]); setSelected([]); setError(''); setReport(null);
-    apiClient.get<Summary>(`/api/export/projects/${projectId}/summary`,{params:scope}).then(({ data }) => {
-      if (!active) return;
+    apiClient.get<Summary>(`/api/export/projects/${projectId}/summary`,{params:scope,signal:controller.signal}).then(({ data }) => {
+      if (controller.signal.aborted) return;
       const choices=data.all.images ? data.labels : [];
       setSummary(data); setLabels(choices); setSelected(choices); setLoaded(true);
-    }).catch(() => { if (active) setError('导出数据读取失败，请重新打开'); });
-    return () => { active = false; abortRef.current?.abort(); };
+    }).catch(() => { if (!controller.signal.aborted) setError('导出数据读取失败，请重新打开'); });
+    return () => { controller.abort(); abortRef.current?.abort(); };
   }, [open, projectId, scope.work_job_id, scope.image_kind]);
 
   const cancelTask = () => {

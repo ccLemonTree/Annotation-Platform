@@ -6,7 +6,15 @@ from sqlalchemy import inspect
 from sqlalchemy.ext.asyncio import create_async_engine
 from tests.test_database_closeout_postgres import isolated_pg, bootstrap_module
 from tests.test_project_work import work_env
-from tests.test_queue_management import test_queue_management
+from tests.test_queue_management import (
+    test_queue_management, test_opt_in_latest_claim_preserves_older_pages, test_project_cards_follow_manual_scope,
+    test_json_filter_respects_manual_queue_after_late_import,
+)
+from tests.test_annotation_scope import test_export_summary_cache_respects_scope_and_review_changes
+from tests.test_project_image_reads import test_annotation_summary_filtered_paging_and_stale_anchor
+from tests.test_project_ingest import test_annotation_import_batches_preserve_versions_counters_and_errors
+from tests.test_crop_deletion import test_filtered_delete_preview_rechecks_ids_edits_and_filters
+from tests.test_project_workflow import test_history_details_reuse_one_aggregate_and_stay_scoped
 
 
 @pytest.fixture

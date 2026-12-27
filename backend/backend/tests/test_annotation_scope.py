@@ -6,6 +6,37 @@ from tests.test_project_work import work_env
 
 
 @pytest.mark.asyncio
+async def test_export_summary_cache_respects_scope_and_review_changes(
+        client,auth_headers,test_db,test_project,test_asset,monkeypatch):
+    from api import export_routes
+    calls=[]
+    summarize=export_routes.detection_summary
+    async def count(*args):
+        calls.append(1)
+        return await summarize(*args)
+    monkeypatch.setattr(export_routes,'detection_summary',count)
+    box=dict(x=0,y=0,width=1,height=1,label='人')
+    ann=Annotation(project_id=test_project.id,asset_id=test_asset.id,annotation_data={'boxes':[box,box]},
+        review_status='pending',is_latest=True)
+    test_db.add(ann)
+    await test_db.commit()
+    url=f'/api/export/projects/{test_project.id}/summary'
+    def read(**params):
+        return client.get(url,headers=auth_headers,params=params)
+    assert read().json()['all']=={'images':1,'images_by_label':{'人':1}}
+    assert read().json()['approved']['images']==0 and len(calls)==1
+    assert read(image_kind='crops').json()['all']['images']==0 and len(calls)==2
+    assert read(work_job_id=str(uuid4())).status_code==404
+    ann.review_status='approved'
+    await test_db.commit()
+    assert read().json()['approved']['images']==1 and len(calls)==3
+    ann.annotation_data={'boxes':[{**box,'width':-1}]}
+    await test_db.commit()
+    assert read().status_code==400
+    assert read().status_code==400 and len(calls)==5
+
+
+@pytest.mark.asyncio
 async def test_crop_only_queue_neighbors_and_original_write_guard(client,auth_headers,test_db,test_project,test_asset):
     test_project.label_schema={'labels':['人'],'annotation_scope':'crops'}
     crop=Asset(project_id=test_project.id,original_name='crop.png',blob_path='owned/crop.png',content_hash='crop',

@@ -72,10 +72,16 @@ export default function ReviewQueue({assetId,projectId,ready,children}: {assetId
   const [message,setMessage]=useState<{title:string;type:'success'|'info'|'warning'}>();
   const [paused,setPaused]=useState(false);
   const reclaim=useRef(false);
+  const submitted=useRef<string|undefined>(undefined);
   const [reload,setReload]=useState(0);
   const back=new URLSearchParams(search);
   back.delete('from');
+  back.delete('review_target');
   back.set('project_id',projectId);
+  const nextSearch=new URLSearchParams(search);
+  nextSearch.delete('review_target');
+  const automatic=nextSearch.toString();
+  const target=params.get('review_target');
 
   useEffect(() => {
     const leave=() => {
@@ -97,28 +103,31 @@ export default function ReviewQueue({assetId,projectId,ready,children}: {assetId
     let active=true;
     const acquire=async () => {
       setMessage(undefined);
-      const exact=reclaim.current;
+      const exact=reclaim.current || (target===assetId && submitted.current!==assetId);
       try {
         // Consume a hand-off only after the previous editor (and dirty-draft blocker) has unmounted.
         const reserved=handoff.current;
         handoff.current=undefined;
         const data=reserved ?? (await apiClient.post<NextClaim>(url+'/acquire',
-          {...filters(search), project_id:projectId, preferred_id:assetId, exact, preview:true}, {skipErrorToast:true})).data;
+          {...filters(search), project_id:projectId, preferred_id:assetId, exact, preview:true, latest_only:true}, {skipErrorToast:true})).data;
         if (!active) {
           if (data.asset_id) release(data);
           return;
         }
-        if (!data.asset_id) {
+        if (!data.asset_id || (!reserved && exact && data.asset_id!==assetId)) {
+          if (data.asset_id) release(data);
           if (reserved) setMessage({type:'success',title:'审核结果已提交，当前筛选暂无可领取的图片。'});
-          else if (exact) setMessage({type:'warning',title:'该图片已被领取或已审核，请保留本地修改后返回列表。'});
+          else if (reclaim.current) setMessage({type:'warning',title:'该图片已被领取或已审核，请保留本地修改后返回列表。'});
+          else if (exact) setMessage({type:'warning',title:'所选图片已被领取、已审核或不符合当前筛选。未打开其他图片。'});
           else setMessage({type:'info',title:'当前筛选暂无可领取的图片，可返回列表调整筛选或稍后重新领取。'});
           return;
         }
         current.current=data;
+        submitted.current=undefined;
         setClaim(data);
         reclaim.current=false;
         setPaused(false);
-        if (data.asset_id!==assetId) void navigate('/annotate/'+data.asset_id+'?'+search,{replace:true});
+        if (data.asset_id!==assetId) void navigate('/annotate/'+data.asset_id+'?'+automatic,{replace:true});
       } catch (cause) {
         if (active) setMessage({type:'warning',title:annotationAccessError(cause) ?? '领取失败，请重试或返回待审核列表。'});
       }
@@ -126,7 +135,7 @@ export default function ReviewQueue({assetId,projectId,ready,children}: {assetId
     if (handoff.current) { void acquire(); return; }
     const timer=window.setTimeout(acquire,0);
     return () => { active=false; clearTimeout(timer); };
-  },[assetId,projectId,ready,search,navigate,reload]);
+  },[assetId,projectId,ready,search,navigate,reload,automatic,target]);
 
   useEffect(() => {
     if (!claim || paused || claim.asset_id!==assetId) return;
@@ -171,6 +180,7 @@ export default function ReviewQueue({assetId,projectId,ready,children}: {assetId
       return;
     }
     handoff.current=reserved;
+    submitted.current=assetId;
     current.current=null;
     setClaim(null);
     setReload(n=>n+1);
@@ -183,10 +193,14 @@ export default function ReviewQueue({assetId,projectId,ready,children}: {assetId
       <Link to={'/annotations?'+back}>返回待审核列表</Link>
     </Space>
     {(paused || message) && <Alert type={message?.type||'warning'} showIcon title={message?.title || '审核占用已失效，重新领取后可继续。'}
-      action={<Button size="small" onClick={()=>{reclaim.current=paused;setReload(n=>n+1);}}>重新领取</Button>} />}
+      action={<Space wrap>
+        <Button size="small" onClick={()=>{reclaim.current=paused;setReload(n=>n+1);}}>重新领取</Button>
+        {!paused && target===assetId && !claim && message?.type==='warning' &&
+          <Button size="small" onClick={()=>void navigate({search:automatic},{replace:true})}>领取其他图片</Button>}
+      </Space>} />}
     {claim?.asset_id===assetId
       ? <Session.Provider value={{token:claim.token,paused,next,history:claim.history,verifiedJobId:claim.verified_job_id,
-        nextQueue:{...filters(search),project_id:projectId,preferred_id:claim.preview_id??undefined,preview:true}}}>{children}</Session.Provider>
+        nextQueue:{...filters(search),project_id:projectId,preferred_id:claim.preview_id??undefined,preview:true,latest_only:true}}}>{children}</Session.Provider>
       : !message && <Spin tip="正在领取待审核图片"><div style={{minHeight:120}}/></Spin>}
   </>;
 }
