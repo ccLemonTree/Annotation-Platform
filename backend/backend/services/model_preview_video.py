@@ -1,8 +1,11 @@
 """Video frame sampling and overlay export for detection previews."""
 import asyncio
 import json
+import logging
 import shutil
 import subprocess
+import time
+from tempfile import TemporaryDirectory
 import weakref
 from fractions import Fraction
 from pathlib import Path
@@ -15,6 +18,8 @@ MAX_VIDEO_SECONDS = 3600
 MAX_VIDEO_LONG_EDGE = 3840
 MAX_VIDEO_SHORT_EDGE = 2160
 _render_locks: weakref.WeakValueDictionary[str, asyncio.Lock] = weakref.WeakValueDictionary()
+# Single backend process. Only active jobs live here, completed files live in storage.
+_jobs = {}
 
 
 def cache_path(tenant_id, run_id, show_confidence=False) -> str:
@@ -65,7 +70,75 @@ def prepare(upload, directory, interval):
         raise HTTPException(400, '视频无法解码，请检查文件格式或编码')
 
 
-def render(source, items, interval, directory, show_confidence=False):
+def progress_for(key):
+    job = _jobs.get(key)
+    if not job:
+        return None
+    state = job[1].copy()
+    elapsed = time.monotonic() - state['started']
+    result = dict(stage=state['stage'], elapsed=int(elapsed))
+    if state['stage'] == 'drawing':
+        result.update(done=state['done'], total=state['total'])
+    elif state['stage'] == 'encoding':
+        try:
+            with state['report'].open('rb') as report:
+                report.seek(max(0, report.seek(0, 2) - 4096))
+                lines = report.read().split(b'\n')[:-1]
+            stamp = next((line[12:] for line in reversed(lines) if line.startswith(b'out_time_us=')), b'0')
+            total = state['duration']
+            done = min(total, max(0, int(stamp) / 1_000_000))
+            result.update(done=done, total=total)
+            if done > 0:
+                result['remaining'] = round((time.monotonic()-state['encoding_started']) * (total-done) / done)
+        except (OSError, ValueError):
+            pass
+    return result
+
+
+def start_render(storage, run_id, key, source_key, items, video, show_confidence):
+    if key in _jobs:
+        return _jobs[key][0]
+    progress = dict(stage='queued', started=time.monotonic(), duration=video['duration'])
+
+    async def generate():
+        try:
+            async with render_lock(run_id):
+                if await storage.file_exists(key):
+                    return
+                progress.update(stage='preparing')
+                with TemporaryDirectory() as directory:
+                    source = await storage.get_file(source_key)
+                    try:
+                        with (Path(directory)/'source').open('wb') as target:
+                            await asyncio.to_thread(shutil.copyfileobj, source, target)
+                    finally:
+                        source.close()
+                    pending = asyncio.create_task(asyncio.to_thread(render, Path(directory)/'source',
+                        items, video['interval'], directory, show_confidence, progress))
+                    try:
+                        output = await asyncio.shield(pending)
+                    except asyncio.CancelledError:
+                        await pending
+                        raise
+                    progress.update(stage='saving')
+                    with Path(output).open('rb') as stream:
+                        await storage.save_file(stream, key)
+        except Exception as error:
+            logging.getLogger(__name__).error('Video render failed for %s: %s', run_id, type(error).__name__)
+            raise
+        finally:
+            _jobs.pop(key, None)
+
+    task = asyncio.create_task(generate())
+    _jobs[key] = task, progress
+    task.add_done_callback(lambda t: None if t.cancelled() else t.exception())
+    return task
+
+
+def render(source, items, interval, directory, show_confidence=False, progress=None):
+    if progress is None:
+        progress = {}
+    progress.update(stage='drawing', done=0, total=len(items))
     overlays = Path(directory) / 'overlays'
     overlays.mkdir()
     width, height = items[0].width, items[0].height
@@ -85,9 +158,12 @@ def render(source, items, interval, directory, show_confidence=False):
                 label += f" {box['score']:.1%}"
             draw.text((x, max(0, y - 20)), label, font=font, fill='white', stroke_width=2, stroke_fill='black')
         picture.save(overlays / f'{index + 1:06d}.png')
+        progress['done'] = index + 1
     output = Path(directory) / 'result.mp4'
+    report = Path(directory) / 'progress.txt'
+    progress.update(stage='encoding', encoding_started=time.monotonic(), report=report)
     try:
-        subprocess.run(['ffmpeg', '-v', 'error', '-nostdin', '-y', '-i', str(source), '-framerate', frame_rate(interval),
+        subprocess.run(['ffmpeg', '-v', 'error', '-nostdin', '-y', '-progress', str(report), '-i', str(source), '-framerate', frame_rate(interval),
             '-i', str(overlays / '%06d.png'), '-filter_complex', '[0:v][1:v]overlay=0:0:shortest=0:eof_action=repeat[v]',
             '-map', '[v]', '-map', '0:a?', '-c:v', 'libx264', '-pix_fmt', 'yuv420p', '-c:a', 'aac',
             '-movflags', '+faststart', str(output)], capture_output=True, check=True, timeout=3300)

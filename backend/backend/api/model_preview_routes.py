@@ -1,9 +1,7 @@
 """Standalone upload-to-overlay previews; no catalog or annotation writes."""
 from uuid import UUID
-import asyncio,shutil
+import asyncio
 from pathlib import Path
-from tempfile import TemporaryDirectory
-from types import SimpleNamespace
 from typing import Literal
 from fastapi import APIRouter,Depends,HTTPException,Response,Request
 from fastapi.responses import FileResponse,StreamingResponse
@@ -95,7 +93,10 @@ async def change(id:UUID,action:str,db:AsyncSession=Depends(get_db_session),user
 
 @router.delete('/{id}',status_code=204)
 async def remove(id:UUID,db:AsyncSession=Depends(get_db_session),user:User=Depends(get_current_user)):
-    await model_preview.remove(db,await model_preview.scoped(db,id,user,lock=True))
+    run=await model_preview.scoped(db,id,user,lock=True)
+    if any(model_preview_video.progress_for(model_preview_video.cache_path(user.tenant_id,id,flag)) for flag in (False, True)):
+        raise HTTPException(409,'画框视频正在生成，请完成后再删除')
+    await model_preview.remove(db,run)
     await get_storage().delete_file(model_preview_video.cache_path(user.tenant_id,id))
     await get_storage().delete_file(model_preview_video.cache_path(user.tenant_id,id,show_confidence=True))
 
@@ -112,42 +113,41 @@ async def image(id:UUID,item_id:UUID,db:AsyncSession=Depends(get_db_session),use
     return Response(content,media_type=media_type,headers={'Cache-Control':'private, no-store'})
 
 
-@router.get('/{id}/video')
-async def video(id:UUID,db:AsyncSession=Depends(get_db_session),user:User=Depends(get_current_user),show_confidence:bool=False):
+@router.get('/{id}/video/progress')
+async def video_progress(id:UUID,db:AsyncSession=Depends(get_db_session),user:User=Depends(get_current_user),show_confidence:bool=False):
     run=await model_preview.scoped(db,id,user)
     if not run.model_snapshot.get('video'):raise HTTPException(404,'此预览没有视频')
-    if run.status!='completed':raise HTTPException(409,'请等待所有采样画面分析完成')
-    dataset=await db.get(ValidationSet,run.set_id)
-    items=(await db.scalars(select(ValidationItem).where(ValidationItem.run_id==id)
-        .order_by(ValidationItem.original_name,ValidationItem.id))).all()
-    tenant_id=run.tenant_id
-    source_video_key=dataset.source['video_path']
-    interval=run.model_snapshot['video']['interval']
-    download_filename=Path(run.name).stem+('-检测结果-含置信度.mp4' if show_confidence else '-检测结果.mp4')
-    item_snapshots=[SimpleNamespace(width=item.width,height=item.height,predictions=list(item.predictions or [])) for item in items]
+    key=model_preview_video.cache_path(user.tenant_id,id,show_confidence)
     await db.rollback()
+    progress=model_preview_video.progress_for(key)
+    if progress:return progress
+    return dict(stage='ready' if await get_storage().file_exists(key) else 'idle')
 
+
+@router.post('/{id}/video/prepare')
+@router.get('/{id}/video')
+async def video(request:Request,id:UUID,db:AsyncSession=Depends(get_db_session),user:User=Depends(get_current_user),show_confidence:bool=False):
+    run=await model_preview.scoped(db,id,user,lock=True)
+    video_info=run.model_snapshot.get('video')
+    if not video_info:raise HTTPException(404,'此预览没有视频')
+    if run.status!='completed':raise HTTPException(409,'请等待所有采样画面分析完成')
+    download_filename=Path(run.name).stem+('-检测结果-含置信度.mp4' if show_confidence else '-检测结果.mp4')
     storage=get_storage()
-    cached_key=model_preview_video.cache_path(tenant_id,id,show_confidence)
+    cached_key=model_preview_video.cache_path(run.tenant_id,id,show_confidence)
     if not await storage.file_exists(cached_key):
-        lock=model_preview_video.render_lock(id)
-        async with lock:
-            if not await storage.file_exists(cached_key):
-                temporary=TemporaryDirectory()
-                try:
-                    source=await storage.get_file(source_video_key)
-                    try:
-                        with (Path(temporary.name)/'source').open('wb') as target:
-                            await asyncio.to_thread(shutil.copyfileobj,source,target)
-                    finally:source.close()
-                    pending=asyncio.create_task(asyncio.to_thread(model_preview_video.render,Path(temporary.name)/'source',
-                        item_snapshots,interval,temporary.name,show_confidence))
-                    try:output=await asyncio.shield(pending)
-                    except asyncio.CancelledError:await pending;raise
-                    with Path(output).open('rb') as rendered_stream:
-                        await storage.save_file(rendered_stream,cached_key)
-                finally:
-                    temporary.cleanup()
+        if request.method=='POST' and (progress:=model_preview_video.progress_for(cached_key)):
+            return progress
+        source=await db.scalar(select(ValidationSet.source).where(ValidationSet.id==run.set_id))
+        items=(await db.execute(select(ValidationItem.width,ValidationItem.height,ValidationItem.predictions)
+            .where(ValidationItem.run_id==id).order_by(ValidationItem.original_name,ValidationItem.id))).all()
+        task=model_preview_video.start_render(storage,id,cached_key,source['video_path'],items,video_info,show_confidence)
+        if request.method=='POST':
+            return model_preview_video.progress_for(cached_key)
+        await db.rollback()
+        await asyncio.shield(task)
+    else:
+        await db.rollback()
+        if request.method=='POST':return dict(stage='ready')
 
     if isinstance(storage,LocalStorage):
         return FileResponse(storage.resolve_path(cached_key),media_type='video/mp4',filename=download_filename,

@@ -91,7 +91,12 @@ async def test_video_preview_samples_exports_and_cleans_up(pclient,detector,auth
         for index in range(2):
             path=Path(directory)/f'{index}.jpg';path.write_bytes(mock_image_data.getvalue());paths.append(path)
         return {'duration':4,'width':40,'height':40},paths
-    def render(source,items,interval,directory,show_confidence):
+    from threading import Event
+    started, resume = Event(), Event()
+    def render(source,items,interval,directory,show_confidence,progress):
+        progress.update(stage='drawing',done=1,total=2)
+        started.set()
+        assert resume.wait(10)
         assert show_confidence is False
         assert source.read_bytes()==b'video' and interval==.5 and len(items)==2
         assert all(item.predictions[0]['label']=='person' for item in items)
@@ -107,12 +112,25 @@ async def test_video_preview_samples_exports_and_cleans_up(pclient,detector,auth
     run=response.json();url='/api/model-previews/'+run['id']
     assert run['video']=={'name':'clip.mp4','interval':.5,'duration':4}
     assert pclient.get(url+'/video',headers=auth_headers).status_code==409
+    assert pclient.post(url+'/video/prepare',headers=auth_headers).status_code==409
     sessions=async_sessionmaker(test_engine,expire_on_commit=False)
     for _ in range(2):assert await validation.process_one(sessions)
     detail=pclient.get(url,headers=auth_headers).json()
     assert detail['status']=='completed' and detail['total']==2
     assert [item['original_name'] for item in detail['items']]==['000000-0s.jpg','000001-0.5s.jpg']
+    assert pclient.get(url+'/video/progress',headers=auth_headers).json()['stage']=='idle'
+    assert pclient.post(url+'/video/prepare',headers=auth_headers).status_code==200
+    try:
+        assert started.wait(5)
+        progress=pclient.get(url+'/video/progress',headers=auth_headers).json()
+        assert progress['stage']=='drawing' and progress['done']==1 and progress['total']==2
+        assert pclient.post(url+'/video/prepare',headers=auth_headers).json()['stage']=='drawing'
+        assert pclient.get(url+'/video/progress?show_confidence=true',headers=auth_headers).json()['stage']=='idle'
+        assert pclient.delete(url,headers=auth_headers).status_code==409
+    finally:
+        resume.set()
     assert pclient.get(url+'/video',headers=auth_headers).content==b'boxed'
+    assert pclient.get(url+'/video/progress',headers=auth_headers).json()['stage']=='ready'
     dataset=await test_db.get(ValidationSet,UUID(run['set_id']))
     path=dataset.source['video_path']
     assert await get_storage().file_exists(path)
@@ -162,6 +180,18 @@ def test_video_upload_releases_idle_transactions(pclient, detector, test_project
         files={'files': ('clip.mp4', b'video', 'video/mp4')})
     assert response.status_code == 201, response.text
     assert states == {'upload': False, 'sampling': False}
+
+
+def test_video_encoding_progress(tmp_path, monkeypatch):
+    from services import model_preview_video as video
+    report = tmp_path / 'progress.txt'
+    report.write_bytes(b'out_time_us=1000000\nout_time_us=30000000\nout_time_us=35')
+    monkeypatch.setattr(video.time, 'monotonic', lambda: 25)
+    state = dict(stage='encoding', started=0, encoding_started=10, duration=120, report=report)
+    monkeypatch.setitem(video._jobs, 'clip', (None, state))
+    assert video.progress_for('clip') == dict(stage='encoding', elapsed=25, done=30, total=120, remaining=45)
+    report.write_bytes(b'out_time_us=N/A\n')
+    assert 'remaining' not in video.progress_for('clip')
 
 
 def test_preview_video_limits(pclient, auth_headers):

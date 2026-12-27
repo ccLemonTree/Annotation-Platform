@@ -8,7 +8,7 @@ import type { Project } from '../api/projects';
 import ProjectTestImages,{type ProjectTestImage} from '../components/ProjectTestImages';
 import { DEFAULT_DETECTION_CONFIDENCE, getModelServices,isModelOffline,hasDetectionConfidence,hasDetectionNms } from '../api/modelServices';
 import type { ModelService } from '../api/modelServices';
-import { listModelPreviews,getModelPreview,createModelPreview,changeModelPreview,deleteModelPreview,getPreviewConfig,getPreviewVideo } from '../api/modelPreview';
+import { listModelPreviews,getModelPreview,createModelPreview,changeModelPreview,deleteModelPreview,getPreviewConfig,getPreviewVideo,previewVideoProgress,type VideoProgress } from '../api/modelPreview';
 import type { ModelPreview,PreviewInput,PreviewConfig } from '../api/modelPreview';
 import { activeValidationRun,validationError,validationStatusLabels } from '../api/validation';
 import type { CheckpointInput,ValidationRun,ValidationItem } from '../api/validation';
@@ -48,7 +48,11 @@ function ModelPreviewWorkspace({embeddedProject}:{embeddedProject?:Project}){
 type Values={source:'service'|'checkpoint';model_id?:string;labels?:string[];checkpoint:CheckpointInput;weight_source:string;confidence:number;iou:number;video_interval:number};
 const imageFile=/\.(jpe?g|png|bmp|webp)$/i,videoFile=/\.(mp4|webm|mov)$/i,acceptedFile=/\.(jpe?g|png|bmp|webp|zip|tar|tar\.gz|tgz|mp4|webm|mov)$/i;
 type UploadStatus={loaded:number;total?:number;rate?:number;estimated?:number};
-function UploadDetails({status}:{status:UploadStatus}){
+function clockTime(value:number){
+  const seconds=Math.ceil(value);
+  return [Math.floor(seconds/3600),Math.floor(seconds/60)%60,seconds%60].map(v=>String(v).padStart(2,'0')).join(':');
+}
+function TransferDetails({status,download=false}:{status:UploadStatus;download?:boolean}){
   const {loaded,total,rate,estimated}=status;
   const done=!!total&&loaded>=total;
   const [stalled,setStalled]=useState<UploadStatus>();
@@ -57,16 +61,75 @@ function UploadDetails({status}:{status:UploadStatus}){
     const timer=window.setTimeout(()=>setStalled(status),5000);
     return ()=>window.clearTimeout(timer);
   },[status,done]);
-  const seconds=estimated===undefined?undefined:Math.ceil(estimated);
-  const eta=seconds===undefined?'估算中':[Math.floor(seconds/3600),Math.floor(seconds/60)%60,seconds%60].map(v=>String(v).padStart(2,'0')).join(':');
+  const eta=estimated===undefined?'估算中':clockTime(estimated);
+  const action=download?'下载':'上传';
   return <>
     <Progress percent={total?Math.min(100,Math.floor(loaded*100/total)):0} size="small" showInfo={!!total}/>
-    <p className="workspace-help">已上传 {formatBytes(loaded)}{total?' / '+formatBytes(total):''}<br/>
-      {done?'上传完成，正在校验文件并准备推理…':stalled===status?'暂未收到上传进度，等待响应…':<>速度 {rate?formatBytes(rate)+'/s':'计算中'} · 预计剩余 {eta}</>}
+    <p className="workspace-help">已{action} {formatBytes(loaded)}{total?' / '+formatBytes(total):''}<br/>
+      {done?(download?'正在交给浏览器保存…':'上传完成，正在校验文件并准备推理…'):stalled===status?'暂未收到传输进度，等待响应…':<>速度 {rate?formatBytes(rate)+'/s':'计算中'} · 预计剩余 {eta}</>}
     </p>
   </>;
 }
 const formatBytes=(bytes:number)=>bytes<1024?Math.round(bytes)+" B":bytes<1024**2?(bytes/1024).toFixed(1)+" KiB":bytes>=1024**3?`${(bytes/1024**3).toFixed(2)} GiB`:`${(bytes/1024**2).toFixed(1)} MiB`;
+const stages={idle:'等待生成',queued:'排队中',preparing:'正在读取原视频',drawing:'正在绘制检测框',encoding:'正在编码 MP4',saving:'正在保存视频',ready:'视频已生成'};
+function VideoDownload({id,name}:{id:string;name:string}){
+  const key='preview-video:'+id;
+  const [confidence,setConfidence]=useState(()=>sessionStorage.getItem(key)==='true');
+  const [mode,setMode]=useState<'start'|'resume'|undefined>(()=>sessionStorage.getItem(key)!==null?'resume':undefined);
+  const [progress,setProgress]=useState<VideoProgress>();
+  const [transfer,setTransfer]=useState<UploadStatus>();
+  const [error,setError]=useState('');
+  useEffect(()=>{
+    if(!mode)return;
+    const controller=new AbortController(),signal=controller.signal;
+    let timer:ReturnType<typeof setTimeout>;
+    let failures=0,transferStarted=false;
+    const poll=async(start=false)=>{
+      try{
+        const result=await previewVideoProgress(id,confidence,start,signal);
+        if(signal.aborted)return;
+        failures=0;setError('');setProgress(result);
+        if(result.stage==='idle'){
+          setError('视频未生成或生成已中断，请重新点击下载。');
+        }else if(result.stage!=='ready'){
+          timer=setTimeout(()=>void poll(),2000);return;
+        }else{
+          transferStarted=true;setTransfer({loaded:0});
+          const blob=await getPreviewVideo(id,confidence,signal,setTransfer);
+          if(signal.aborted)return;
+          const url=URL.createObjectURL(blob),link=document.createElement('a');
+          link.href=url;link.download=name.replace(/\.[^.]+$/,'')+(confidence?'-检测结果-含置信度.mp4':'-检测结果.mp4');
+          link.click();setTimeout(()=>URL.revokeObjectURL(url),60000);
+        }
+      }catch(e){
+        if(signal.aborted)return;
+        if(!start&&++failures<=3&&!transferStarted){
+          setError('暂时无法获取进度，正在重试…');timer=setTimeout(()=>void poll(),3000);return;
+        }
+        setError(validationError(e,'生成或下载失败，请再次点击下载，已生成的视频会直接复用'));
+      }
+      sessionStorage.removeItem(key);setMode(undefined);setProgress(undefined);setTransfer(undefined);
+    };
+    void poll(mode==='start');
+    return ()=>{controller.abort();clearTimeout(timer);};
+  },[id,name,key,confidence,mode]);
+  return <div className="model-preview-summary">
+    <Space wrap>
+      <Checkbox checked={confidence} disabled={!!mode} onChange={e=>setConfidence(e.target.checked)}>视频中显示置信度</Checkbox>
+      <Button loading={!!mode} onClick={()=>{sessionStorage.setItem(key,String(confidence));setError('');setMode('start');}}>下载画框视频 MP4</Button>
+    </Space>
+    {mode&&(transfer?<TransferDetails status={transfer} download/>:<div role="status">
+      <div>{progress?stages[progress.stage]:'正在检查视频缓存…'}
+        {progress?.stage==='drawing'&&` · ${progress.done} / ${progress.total} 帧`}
+        {progress?.elapsed!==undefined&&` · 已用时 ${clockTime(progress.elapsed)}`}
+        {progress?.stage==='encoding'&&(progress.remaining===undefined?' · 正在估算剩余时间':progress.remaining===0?' · 正在完成编码':` · 编码预计剩余 ${clockTime(progress.remaining)}`)}
+      </div>
+      {!!progress?.total&&<Progress size="small" percent={Math.min(99,Math.floor(100*(progress.done??0)/progress.total))}/>}
+      <p className="workspace-help">视频在后台生成，完成后自动下载。刷新页面可继续查看进度。</p>
+    </div>)}
+    {error&&<Alert type="warning" title={error}/>}
+  </div>;
+}
 function DetectionModelPreviewPage({embeddedProject}:{embeddedProject?:Project}){
   const [params,setParams]=useSearchParams(),[form]=Form.useForm<Values>();
   const projectId=embeddedProject?.id;
@@ -74,7 +137,7 @@ function DetectionModelPreviewPage({embeddedProject}:{embeddedProject?:Project})
   const [models,setModels]=useState<ModelService[]>([]),[history,setHistory]=useState<ValidationRun[]>([]);
   const [files,setFiles]=useState<File[]>([]),[loaded,setDetail]=useState<ModelPreview>();
   const [shown,setShown]=useState<{runId:string;item:ValidationItem}>();
-  const [admin,setAdmin]=useState(false),[ready,setReady]=useState(false),[busy,setBusy]=useState(false),[downloading,setDownloading]=useState(false),[error,setError]=useState('');
+  const [admin,setAdmin]=useState(false),[ready,setReady]=useState(false),[busy,setBusy]=useState(false),[error,setError]=useState('');
   const [refresh,setRefresh]=useState(0),[showBoxes,setShowBoxes]=useState(true);
   const [config,setConfig]=useState<PreviewConfig>(),[selectionNote,setSelectionNote]=useState(''),[uploadProgress,setUploadProgress]=useState<UploadStatus>();
   const picker=useRef<HTMLInputElement>(null),folder=useRef<HTMLInputElement>(null),uploadController=useRef<AbortController|null>(null),mounted=useRef(false),writing=useRef(false);
@@ -153,15 +216,6 @@ function DetectionModelPreviewPage({embeddedProject}:{embeddedProject?:Project})
     }catch(e){if(mounted.current)setError(validationError(e,'预览操作失败，请重试'));}
     finally{writing.current=false;if(mounted.current)setBusy(false);}
   };
-  const [videoConfidence,setVideoConfidence]=useState(false);
-  const download=async()=>{
-    if(!detail||downloading)return;setDownloading(true);setError('');
-    try{
-      const blob=await getPreviewVideo(detail.id,videoConfidence),url=URL.createObjectURL(blob),link=document.createElement('a');
-      link.href=url;link.download=detail.name.replace(/\.[^.]+$/,'')+(videoConfidence?'-检测结果-含置信度.mp4':'-检测结果.mp4');link.click();setTimeout(()=>URL.revokeObjectURL(url),60000);
-    }catch(e){setError(validationError(e,'生成或下载检测视频失败'));}
-    finally{setDownloading(false);}
-  };
   return <div className="model-preview-page">
     {error&&<Alert type="error" showIcon title={error} action={<Button disabled={busy} onClick={()=>{setError('');setRefresh(n=>n+1);}}>刷新重试</Button>}/>}
     <div className="model-preview-layout">
@@ -199,7 +253,7 @@ function DetectionModelPreviewPage({embeddedProject}:{embeddedProject?:Project})
           {!!files.length&&<><div>已选择 {files.length} 个文件 <Button type="link" onClick={()=>{setFiles([]);setSelectionNote('');}}>清空所选</Button></div>
             <ul className="model-preview-files">{files.slice(0,50).map((file,index)=><li key={index}>{file.webkitRelativePath||file.name}<Button type="text" size="small" aria-label={`移除预览文件 ${index+1}`} onClick={()=>setFiles(current=>current.filter((_,i)=>i!==index))}>移除</Button></li>)}{files.length>50&&<li>另有 {files.length-50} 个文件待上传</li>}</ul></>}
           </>}
-          {uploadProgress!==undefined&&<><UploadDetails status={uploadProgress}/><Button onClick={()=>uploadController.current?.abort()} disabled={false}>停止上传请求</Button></>}
+          {uploadProgress!==undefined&&<><TransferDetails status={uploadProgress}/><Button onClick={()=>uploadController.current?.abort()} disabled={false}>停止上传请求</Button></>}
           <Button aria-label="开始模型预览" type="primary" block htmlType="submit" loading={busy} disabled={!ready||(!files.length&&!projectImages.length)||busy}>开始模型预览</Button>
           <p className="workspace-help model-preview-note">结果不修改项目图片或标注；快速测试未提供真值，不计算准确率。视频按设定间隔抽帧，上传内容仅用于预览，不进入图片库。</p>
         </Form>
@@ -212,16 +266,13 @@ function DetectionModelPreviewPage({embeddedProject}:{embeddedProject?:Project})
             {!!detail.config.labels?.length&&<p className="workspace-help">本次标签：{detail.config.labels.join('；')}</p>}
             {detail.model.source==='checkpoint'&&<p className="workspace-help">权重：{detail.model.weight_path} · 设备：{detail.model.device}</p>}
             <Space wrap><Button disabled={busy} onClick={()=>setRefresh(n=>n+1)}>刷新结果</Button>
-              {detail.video&&<Space wrap>
-                <Checkbox checked={videoConfidence} disabled={downloading} onChange={e=>setVideoConfidence(e.target.checked)}>视频中显示置信度</Checkbox>
-                <Button disabled={detail.status!=='completed'} loading={downloading} onClick={()=>void download()}>下载画框视频 MP4</Button>
-              </Space>}
               {(activeValidationRun(detail)||detail.remote_active)&&<Button disabled={busy} onClick={()=>void change('cancel')}>取消 / 确认停止</Button>}
               {!activeValidationRun(detail)&&detail.failed_count>0&&<Button disabled={busy} onClick={()=>void change('retry')}>重试失败图片</Button>}
               <Popconfirm title="删除本次预览和临时图片？" description="运行中会先取消；远端停止确认后才删除。" onConfirm={()=>change('delete')}><Button danger disabled={busy}>删除预览</Button></Popconfirm>
             </Space>
           </div>
           <Progress percent={Math.round(detail.processed/Math.max(1,detail.total)*100)} status={detail.failed_count?'exception':undefined} format={()=>`${detail.processed} / ${detail.total}`}/>
+          {detail.video&&detail.status==='completed'&&<VideoDownload key={detail.id} id={detail.id} name={detail.name}/>}
           {detail.error&&<Alert type="warning" title={detail.error}/>}
           {detail.remote_active&&detail.status!=='pending'&&detail.status!=='running'&&<Alert type="warning" title="远端停止待确认，请点击取消 / 确认停止；资源占用仍保留"/>}
           <div className="model-preview-gallery" aria-label="选择结果图片">{detail.items.map(row=><Button key={row.id} disabled={!pageReady} className={row.id===item?.id?'is-selected':''} onClick={()=>navigation.select(row.id)}>
