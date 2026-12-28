@@ -1,3 +1,5 @@
+import { getUsers } from '../api/users';
+import type { User } from '../api/auth';
 import UndoReview from '../components/UndoReview';
 import { lazy, Suspense, useEffect, useImperativeHandle, useRef, useState, type Ref } from 'react';
 import { workflowTime } from '../utils/workflowTime';
@@ -84,7 +86,8 @@ function ImportDetails({id}:{id:string}) {
 
 function ProjectAnnotations() {
   const narrow=Grid.useBreakpoint().xs;
-  const admin=useCurrentUser()?.role==='admin';
+  const user=useCurrentUser();
+  const admin=user?.role==='admin';
   const [params, setParams] = useSearchParams();
   const projectId = params.get('project_id') || undefined;
   const preparing = !!projectId && admin && params.get('prepare')==='1';
@@ -118,6 +121,23 @@ function ProjectAnnotations() {
   annotationSearch.set('image_kind',kindFilter);
   const status = statuses.some(item => item.value === params.get('review_status')) ? params.get('review_status')! : undefined;
   const reviewed = status==='approved'||status==='rejected';
+  const reviewerId = reviewed && admin ? Number(params.get('reviewer_id')) || undefined : undefined;
+  const [reviewers, setReviewers] = useState<User[]>([]);
+  useEffect(() => {
+    if (!reviewing || !reviewed || !admin || !projectId) return;
+    let active = true;
+    async function loadReviewers() {
+      const users: User[] = [];
+      for (let page = 1; active; page++) {
+        const result = await getUsers(page);
+        users.push(...result.items);
+        if (!result.items.length || users.length >= result.total) break;
+      }
+      if (active) setReviewers(users);
+    }
+    void loadReviewers().catch(() => { /* API client reports errors. */ });
+    return () => { active = false; };
+  }, [admin, projectId, reviewed, reviewing]);
   const q = params.get('q')?.trim() || undefined;
   const label = params.get('label') || undefined;
   const annotationSource = sourceOptions.some(item => item.value === params.get('annotation_source')) ? params.get('annotation_source')! : undefined;
@@ -148,7 +168,7 @@ function ProjectAnnotations() {
   useEffect(() => {
     let active = true;
     const controller=new AbortController();
-    const key=JSON.stringify([projectId,status,q,label,annotationSource,aiPending,workJobId,imageKind,pageSize,reload]);
+    const key=JSON.stringify([projectId,status,reviewerId,q,label,annotationSource,aiPending,workJobId,imageKind,pageSize,reload]);
     const prev=lastPage.current;
     setLoading(true); setError(''); setRows([]); setProject(previous=>projectId?getCachedProject(projectId)??(previous?.id===projectId?previous:undefined):undefined); setProjects([]); setTotal(0);
     const acceptPage = (count: number) => {
@@ -175,7 +195,7 @@ function ProjectAnnotations() {
           scope: 'annotation',
           latest_only: true, summary_only:true,
           after_id: prev?.key===key && prev.page+1===page ? prev.last : undefined,
-          review_status: status,
+          review_status: status, reviewer_id: reviewerId,
           q,
           label,
           annotation_source: annotationSource,
@@ -202,12 +222,13 @@ function ProjectAnnotations() {
     })().catch(() => { if (active) setError('读取失败，请重试或返回标注项目重新选择'); })
       .finally(() => { if (active) setLoading(false); });
     return () => { active = false; controller.abort(); };
-  }, [projectId, reviewing, status, q, label, annotationSource, aiPending, workJobId, imageKind, page, pageSize, reload, setParams]);
-  const update = (next: { page?: number; page_size?: number; review_status?: string; q?: string; label?: string; annotation_source?: string; kind?: string; work_job_id?: string }) => {
+  }, [projectId, reviewing, status, reviewerId, q, label, annotationSource, aiPending, workJobId, imageKind, page, pageSize, reload, setParams]);
+  const update = (next: { page?: number; page_size?: number; review_status?: string; reviewer_id?: number; q?: string; label?: string; annotation_source?: string; kind?: string; work_job_id?: string }) => {
     const search = new URLSearchParams(params);
     for (const [key, value] of Object.entries(next)) {
       if (value === undefined || value === '') search.delete(key); else search.set(key, String(value));
     }
+    if ('review_status' in next && !['approved','rejected'].includes(next.review_status || '')) search.delete('reviewer_id');
     setParams(search);
   };
   const chooseBatch = (id?: string) => {
@@ -216,6 +237,7 @@ function ProjectAnnotations() {
   const reviewUrl = (row: ReviewRow, continuous = false) => {
     const search = new URLSearchParams(params);
     search.set('from','review');
+    if (!reviewerId) search.delete('reviewer_id');
     search.delete('review_target');
     if (annotationReviewStatus(row,kind)==='pending') {
       search.set('review_status','pending');
@@ -362,6 +384,12 @@ function ProjectAnnotations() {
           <Select id="project-review-status" aria-label="项目审核状态" prefix="审核：" showSearch optionFilterProp="label" allowClear disabled={aiPending}
             placeholder="全部状态" value={status} options={statuses} style={{ width: 165, maxWidth: '100%' }}
             onChange={review_status => update({ review_status, page: 1 })} />
+          {reviewed && (admin ? <Select<number> aria-label="筛选审核人" prefix="审核人：" allowClear
+            showSearch optionFilterProp="label" placeholder="全部审核人" value={reviewerId}
+            style={{width:220,maxWidth:'100%'}} onChange={reviewer_id=>update({reviewer_id,page:1})}
+            options={[{value:user.id,label:'只看我审核的'}, ...reviewers.filter(item=>item.id!==user.id)
+              .map(item=>({value:item.id,label:item.full_name?item.full_name+'（'+item.username+'）':item.username}))]} />
+            : <Tag color="blue">只看我审核的</Tag>)}
           <AnnotationLabelFilter schema={project?.label_schema} value={label}
             onChange={nextLabel => update({ label: nextLabel, page: 1 })}/>
           <Select aria-label="筛选标注来源" prefix="来源：" allowClear placeholder="全部来源" value={annotationSource}

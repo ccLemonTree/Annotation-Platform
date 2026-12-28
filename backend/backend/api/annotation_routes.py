@@ -17,7 +17,7 @@ from services.project_work import prioritize_review
 from services.annotations import last_review, check_decision, undo_review, check_claim, locked_annotation, save_annotation, review, remove
 from services.annotation_scope import in_manual_queue, eligible_assets
 from services.project_read_counts import project_counts
-from services.project_access import project_condition
+from services.project_access import project_condition, reviewer_scope, visible_annotation, visible_asset
 from typing import Literal
 from copy import deepcopy
 import httpx
@@ -97,7 +97,8 @@ async def analyze_current_image(asset_id:UUID,request:CurrentImageAnalysis,db:As
 async def scoped_annotation(db, annotation_id, tenant_id):
     from fastapi import HTTPException
     result = await db.scalar(select(Annotation).join(Project,Annotation.project_id==Project.id).where(
-        Annotation.id == annotation_id, Project.tenant_id == tenant_id,project_condition(db)))
+        Annotation.id == annotation_id, Project.tenant_id == tenant_id,project_condition(db),
+        visible_annotation(db), visible_asset(db, Annotation.asset_id)))
     if result is None:
         raise HTTPException(404, '标注不存在')
     return result
@@ -139,6 +140,7 @@ def _box_count(db):
 
 @router.get('', response_model=PaginatedResponse[AnnotationResponse])
 async def list_annotations(asset_id: UUID | None = None, project_id: UUID | None = None,
+    reviewer_id: int | None = Query(None, gt=0),
     review_status: str | None = Query(None, pattern='^(pending|approved|rejected)$'),
     q: str | None = Query(None, max_length=255),
     label: str | None = Query(None, min_length=1, max_length=100),
@@ -151,6 +153,13 @@ async def list_annotations(asset_id: UUID | None = None, project_id: UUID | None
     work_job_id:UUID|None=None,image_kind:Literal['all','originals','crops']='all',
     db: AsyncSession = Depends(get_db), current_user: User = Depends(get_current_user)):
     conditions = [Project.tenant_id == current_user.tenant_id,project_condition(db)]
+    reviewer = reviewer_scope(db, reviewer_id)
+    if reviewer is not None and (reviewer_id is not None or review_status in ('approved', 'rejected')):
+        conditions.append(Annotation.reviewer_id == reviewer)
+    else:
+        conditions.append(visible_annotation(db))
+    if not latest_only:
+        conditions.append(visible_asset(db, Annotation.asset_id))
     project=None
     if project_id:
         from api.asset_routes import scoped_project
@@ -238,7 +247,7 @@ async def list_annotations(asset_id: UUID | None = None, project_id: UUID | None
         if (len(items) < pagination.limit and (items or not pagination.skip)) or (asset_id and latest_only and not pagination.skip):
             total = end
         elif project is not None and not asset_id:
-            key = ('annotations', current_user.role, scope, kind, review_status, latest_only, ai_pending,
+            key = ('annotations', current_user.role, reviewer, reviewer_id, scope, kind, review_status, latest_only, ai_pending,
                    work_job_id, image_kind, q, label, annotation_source)
             total, = await project_counts(db, project, key, count_query)
             total = max(total, end if items else 0)
@@ -275,10 +284,13 @@ async def undo_last_review(annotation_id: UUID, event_id: UUID, db: AsyncSession
 @router.get('/assets/{asset_id}/events')
 async def annotation_events(asset_id: UUID, db: AsyncSession = Depends(get_db), user: User = Depends(get_current_user)):
     await scoped_asset(db, asset_id, user.tenant_id)
+    conditions = [AnnotationEvent.asset_id == asset_id]
+    if user.role != "admin":
+        conditions.append(AnnotationEvent.user_id == user.id)
     events = await db.execute(
         select(AnnotationEvent, User.username)
         .outerjoin(User, (User.id == AnnotationEvent.user_id) & (User.tenant_id == user.tenant_id))
-        .where(AnnotationEvent.asset_id == asset_id)
+        .where(*conditions)
         .order_by(AnnotationEvent.created_at.desc(), AnnotationEvent.id)
     )
     return [dict(id=str(e.id), user_id=e.user_id, username=username, action=e.action,

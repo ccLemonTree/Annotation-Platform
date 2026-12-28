@@ -181,6 +181,7 @@ export default function ImageAnnotationWorkspace({asset,project,initialHistory,r
       crop_label.forEach(label=>query.append('crop_label',label));
     }
     if(query.get('image_kind')==='originals')query.delete('crop_label');
+    if(!['approved','rejected'].includes(query.get('review_status') || ''))query.delete('reviewer_id');
     const nextFilters:QueueFilters={label:query.get('label')||undefined,review_status:(query.get('review_status')||undefined) as QueueFilters['review_status'],
       crop_label:query.getAll('crop_label'),
       collection_id:query.get('collection_id')||undefined,image_kind:readAssetImageKind(query.get('image_kind')),attribute_key:query.get('attribute_key')||undefined,attribute_value:query.get('attribute_value')||undefined,
@@ -188,7 +189,7 @@ export default function ImageAnnotationWorkspace({asset,project,initialHistory,r
     if(!nextFilters.label&&!nextFilters.crop_label?.length&&!nextFilters.review_status&&!nextFilters.collection_id&&!nextFilters.attribute_key&&nextFilters.image_kind==='all'){setParams(query);return true;}
     const request=++navigationRequest.current;setJumping(true);
     try{
-      const result=await getAssetAt({...searchFilters,project_id:project.id,work_job_id:workJobId,scope:'annotation', annotation_kind:'image',...nextFilters,page:1});
+      const result=await getAssetAt({...queueSearch(query),project_id:project.id,work_job_id:workJobId,scope:'annotation', annotation_kind:'image',...nextFilters,page:1});
       if(request!==navigationRequest.current)return false;
       if(!result){notice.info('当前筛选没有匹配图片，已保留当前图片和筛选');return false;}
       await go(result.id,query);
@@ -196,7 +197,7 @@ export default function ImageAnnotationWorkspace({asset,project,initialHistory,r
     }catch{if(request===navigationRequest.current)notice.error('筛选失败，已保留当前图片和筛选，请重试');}
     finally{if(request===navigationRequest.current)setJumping(false);}
     return false;
-  },[filtersDisabled,setParams,searchFilters,project.id,workJobId,notice,go]);
+  },[filtersDisabled,setParams,project.id,workJobId,notice,go]);
   const applyAttributeValue=async(value:string)=>{
     const previous=new URLSearchParams(window.location.search).get('attribute_value')||'';
     if(!await filterQueue({attribute_value:value.trim()||undefined}))setAttributeValueInput(previous);

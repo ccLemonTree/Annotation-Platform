@@ -82,6 +82,7 @@ export const getAnnotations = async (params?: {
   summary_only?: boolean;
   after_id?: string;
   review_status?: string;
+  reviewer_id?: number;
   q?: string;
   label?: string;
   annotation_source?: string;

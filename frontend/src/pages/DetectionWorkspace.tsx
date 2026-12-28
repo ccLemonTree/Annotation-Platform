@@ -502,13 +502,14 @@ export default function DetectionWorkspace({initial,cropLabels,imageView,setImag
     cropCategory.forEach(label=>query.append('crop_label',label));
     if(nextReview)query.set('review_status',nextReview);else query.delete('review_status');
     if(nextReview!=='pending')query.delete('ai_pending');
+    if(nextReview!=='approved'&&nextReview!=='rejected')query.delete('reviewer_id');
     if(nextCollection)query.set('collection_id',nextCollection);else query.delete('collection_id');
     if(nextKeypointStatus==='all')query.delete('keypoint_status');else query.set('keypoint_status',nextKeypointStatus);
     if(nextImageKind==='all')query.delete('image_kind');else query.set('image_kind',nextImageKind);
     if(nextFilter==='all'&&!nextLabel&&!cropCategory.length&&!nextReview&&!nextCollection&&nextImageKind==='all'&&nextKeypointStatus==='all'){setParams(query);return;}
     const request=++jumpRequest.current;setJumping(true);
     try{
-      const result=await getAssetAt({...searchFilters,project_id:asset.project_id,work_job_id:workJobId,scope:'annotation', annotation_kind:'detection',annotation_filter:nextFilter,keypoint_status:nextKeypointStatus,ai_pending:query.get('ai_pending')==='1'||undefined,image_kind:nextImageKind,label:nextLabel,crop_label:cropCategory,review_status:nextReview,collection_id:nextCollection,page:1});
+      const result=await getAssetAt({...queueSearch(query),project_id:asset.project_id,work_job_id:workJobId,scope:'annotation', annotation_kind:'detection',annotation_filter:nextFilter,keypoint_status:nextKeypointStatus,ai_pending:query.get('ai_pending')==='1'||undefined,image_kind:nextImageKind,label:nextLabel,crop_label:cropCategory,review_status:nextReview,collection_id:nextCollection,page:1});
       if(request!==jumpRequest.current)return;
       if(!result){notice.info(nextFilter==='unannotated'?'没有未标注图片。若要换模型复查空框，请选择「AI 未检出（待审核）」。':nextCollection?'当前图片集与其他筛选条件没有匹配图片':'当前筛选没有匹配图片');return;}
       go(result.id,query);

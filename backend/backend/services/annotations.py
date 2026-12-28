@@ -8,7 +8,7 @@ from sqlalchemy import select, update, func, true
 from models import Annotation, Asset, Project, AnnotationEvent, User
 from models.annotation import ReviewClaim
 from services.annotation_scope import require_annotation_asset
-from services.project_access import project_condition
+from services.project_access import project_condition, reviewer_scope
 
 IMAGE_FIELDS={'labels','description','skipped','attributes','attribute_schema'}
 KIND_FIELDS={'image':IMAGE_FIELDS,'detection':{'boxes','negative'}}
@@ -105,6 +105,14 @@ async def check_claim(db, asset_id, user_id, token=None):
     return claim
 
 
+def check_review_owner(db, annotation):
+    reviewer = reviewer_scope(db)
+    if reviewer is None or not annotation or annotation.reviewer_id == reviewer:
+        return
+    if any(annotation.status_for(kind) in ('approved', 'rejected') for kind in ('image', 'detection')):
+        raise HTTPException(409, '审核状态已变化，请重新加载最新标注')
+
+
 async def locked_annotation(db, annotation_id, tenant_id):
     asset = await db.scalar(select(Asset).join(Project).join(Annotation, Annotation.asset_id == Asset.id)
         .where(Annotation.id == annotation_id, Project.tenant_id == tenant_id, project_condition(db))
@@ -117,6 +125,7 @@ async def locked_annotation(db, annotation_id, tenant_id):
         raise HTTPException(404, '标注不存在')
     if not annotation.is_latest:
         raise HTTPException(409, '此版本已过期，请重新打开最新标注')
+    check_review_owner(db, annotation)
     return annotation, asset
 
 def record_event(db, asset, user_id, action, detail):
@@ -154,6 +163,7 @@ async def save_annotation(db, asset, data, base_version, user_id, source='manual
     if not (allow_crop_source and source=='auto' and kind=='detection'):
         require_annotation_asset(project,asset)
     previous = await db.scalar(select(Annotation).where(Annotation.asset_id == asset.id, Annotation.is_latest == true()))
+    check_review_owner(db, previous)
     if base_version != (previous.version if previous else 0):
         raise HTTPException(409, '标注已被修改，请重新加载最新版本')
     data = _validate_data(project, asset, data, previous, source, workflow_attribute_schema, kind)

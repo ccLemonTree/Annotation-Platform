@@ -574,3 +574,45 @@ async def test_review_survives_next_claim_failure(client, permissions, monkeypat
     assert response.status_code==200
     assert response.json()['review_status']=='approved' and 'next_claim' not in response.json()
     assert client.get(path,headers=p['user']).json()['review_status']=='approved'
+
+
+@pytest.mark.parametrize("status", ["approved", "rejected"])
+async def test_reviewer_visibility(client, permissions, test_db, status):
+    p = permissions
+    assert assignments(client, p, [2, 3]).status_code == 200
+    project = p["project"]
+    original = p["annotations"][0]
+    original.review_status = status
+    original.reviewer_id = 2
+    for i, reviewer in enumerate([3, 3, None]):
+        asset = Asset(project_id=project.id, original_name=f"peer{i}.jpg", blob_path=f"peer{i}.jpg",
+                      content_hash=f"peer{i}", file_size=1, source_type="upload")
+        test_db.add(asset)
+        await test_db.flush()
+        test_db.add(Annotation(asset_id=asset.id, version=1, is_latest=True, review_status=status,
+                               reviewer_id=reviewer, annotation_data=original.annotation_data))
+    await test_db.commit()
+    def read(user, path, **params):
+        return client.get('/api/' + path, headers=p[user], params=params)
+    args = dict(project_id=str(project.id), review_status=status)
+    for endpoint in ("annotations", "assets", "assets/selection"):
+        for user, total in (("admin", 4), ("user", 1), ("peer", 2)):
+            res = read(user, endpoint, **args, page_size=1)
+            assert res.status_code == 200, res.text
+            assert res.json()["total"] == total
+        assert read("admin", endpoint, **args, reviewer_id=3).json()["total"] == 2
+        assert read("user", endpoint, **args, reviewer_id=3).status_code == 403
+        assert read("peer", endpoint, project_id=str(project.id)).json()["total"] == 2
+        assert read("user", endpoint, **args, reviewer_id=0).status_code == 422
+    path = f"assets/{original.asset_id}"
+    for url in (path, path+"/neighbors", path+"/content", "annotations/"+str(original.id),
+                "annotations/"+path+"/events", "assets/"+str(asset.id)):
+        assert read("peer", url).status_code == 404, url
+    for actor in ("admin", "user"):
+        nav = read(actor, path+"/neighbors", review_status=status, reviewer_id=2).json()
+        assert nav["total"] == 1 and not nav["next_id"] and not nav["previous_id"]
+    assert read("peer", "annotations", latest_only=False).json()["total"] == 2
+    assert client.post(f"/api/annotations/{original.id}/review", headers=p["peer"],
+                       json={"approved": True, "expected_status": status}).status_code == 409
+    stats = read("peer", "annotations/review-claims/progress", project_id=str(project.id)).json()
+    assert stats["reviewers"] == [{"username": "member3", "count": 2}]

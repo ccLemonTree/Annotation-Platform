@@ -12,6 +12,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from api.asset_routes import asset_conditions, scoped_asset, scoped_project
 from api.deps import get_current_user
+from services.project_access import visible_annotation
 from database import get_db_session
 from models import Annotation, Asset, User
 from models.annotation import ReviewClaim
@@ -90,7 +91,7 @@ async def reserve(db, user, data: Queue, *, with_history=False):
                     .order_by(Asset.created_at.desc(), Asset.id.desc()))
             if with_history:
                 # Read after acquiring the asset lock. Never serve annotations from an unclaimed preview.
-                query = select(Annotation).where(Annotation.asset_id == asset_id, Annotation.project_id == project.id)
+                query = select(Annotation).where(Annotation.asset_id == asset_id, Annotation.project_id == project.id, visible_annotation(db))
                 if data.latest_only:
                     query = query.where(Annotation.is_latest == true()).limit(1)
                 else:
@@ -141,6 +142,8 @@ async def progress(project_id: UUID, db: AsyncSession = Depends(get_db_session),
     query = select(state, User.username, func.count(), func.count(ReviewClaim.asset_id)).select_from(Annotation)
     if scope or crops_only(project):
         query=query.join(Asset, Asset.id == Annotation.asset_id).where(eligible_assets(project), *scope)
+    if user.role != "admin":
+        query = query.where(visible_annotation(db))
     rows = (await db.execute(query
         .outerjoin(User, and_(User.id == Annotation.reviewer_id, User.tenant_id == user.tenant_id))
         .outerjoin(ReviewClaim, and_(ReviewClaim.asset_id == Annotation.asset_id, ReviewClaim.expires_at > datetime.utcnow()))

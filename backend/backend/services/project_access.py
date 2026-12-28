@@ -1,6 +1,7 @@
 """Project membership shared by annotation reads and writes."""
 from sqlalchemy import func, select, true
-from models import Project, Asset, ProjectMember, LibraryImage
+from fastapi import HTTPException
+from models import Annotation, Project, Asset, ProjectMember, LibraryImage
 
 
 async def project_name_exists(db, tenant_id, name):
@@ -18,7 +19,36 @@ def project_condition(db):
         select(ProjectMember.project_id).where(ProjectMember.user_id==user['id']))
 
 
+def reviewer_scope(db, reviewer_id=None):
+    user = db.info.get('current_user')
+    if user and user['role'] != 'admin':
+        if reviewer_id is not None and reviewer_id != user['id']:
+            raise HTTPException(403, '只能查看本人审核的结果')
+        return user['id']
+    return reviewer_id
+
+
+def visible_annotation(db, row=Annotation):
+    reviewer = reviewer_scope(db)
+    if reviewer is None:
+        return true()
+    # Pending work remains shared. A mixed version can already have one reviewed kind.
+    unreviewed = func.coalesce(row.review_status, 'pending') == 'pending'
+    for kind in ('image', 'detection'):
+        unreviewed &= func.coalesce(row.review_by_kind[kind].as_string(), 'pending') == 'pending'
+    return unreviewed | row.reviewer_id.is_not_distinct_from(reviewer)
+
+
+def visible_asset(db, asset_id=Asset.id):
+    if reviewer_scope(db) is None:
+        return true()
+    from sqlalchemy.orm import aliased
+    latest = aliased(Annotation)
+    return ~select(1).where(latest.asset_id == asset_id, latest.is_latest,
+                            ~visible_annotation(db, latest)).correlate_except(latest).exists()
+
+
 def image_condition(db):
     user=db.info.get('current_user')
     if user is None or user['role']=='admin':return true()
-    return select(Asset.id).join(Project).where(Asset.image_id==LibraryImage.id,project_condition(db)).exists()
+    return select(Asset.id).join(Project).where(Asset.image_id==LibraryImage.id,project_condition(db),visible_asset(db)).exists()

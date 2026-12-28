@@ -57,6 +57,7 @@ export interface AssetUploadResponse {
 
 // 获取资产列表
 type AssetQuery = {
+  reviewer_id?: number;
   project_id?: string;
   annotation_status?: string;
   annotation_source?: string;
@@ -111,7 +112,9 @@ export async function getAssetAt(params: AssetQuery, signal?: AbortSignal): Prom
 }
 
 export function queueSearch(params:URLSearchParams) {
+  const status=params.get('review_status');
   return {
+    reviewer_id:status==='approved'||status==='rejected'?Number(params.get('reviewer_id'))||undefined:undefined,
     q:params.get('q')?.trim()||undefined,annotation_source:params.get('annotation_source')||undefined,
     scene:params.get('scene')||undefined,device_name:params.get('device_name')||undefined,
     platform_name:params.get('platform_name')??undefined,
