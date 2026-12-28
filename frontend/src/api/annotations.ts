@@ -178,6 +178,24 @@ export const reviewAnnotation = async (
   return response.data;
 };
 
+export type LastDecision = {
+  event_id: string; annotation_id: string; asset_id: string; name: string;
+  action: 'approve' | 'reject'; reviewed_at: string; restore: 'pending' | 'approved' | 'rejected';
+};
+
+export async function lastDecision(projectId: string) {
+  return (await apiClient.get<LastDecision | null>('/api/annotations/review/last', {
+    params: {project_id: projectId},
+  })).data;
+}
+
+export async function undoDecision(projectId: string, decision: LastDecision) {
+  await apiClient.post(`/api/annotations/${decision.annotation_id}/undo-review`, null, {
+    params: {event_id: decision.event_id},
+  });
+  invalidateProject(projectId);
+}
+
 // 批量审核标注
 export const batchReviewAnnotations = async (data: {
   annotation_ids: string[];

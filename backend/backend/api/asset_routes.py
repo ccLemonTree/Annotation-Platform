@@ -23,6 +23,7 @@ from PIL import Image, UnidentifiedImageError
 from pydantic import BaseModel, ConfigDict, Field, StringConstraints
 from sqlalchemy import tuple_, and_, select, update, func, case, cast, or_, String, true
 from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.orm import aliased
 from starlette.background import BackgroundTask
 from starlette.concurrency import run_in_threadpool
 
@@ -39,6 +40,16 @@ from services.storage import get_storage, LocalStorage
 
 router = APIRouter()
 ASSET_ORDER = (Asset.created_at.desc(), Asset.id.desc())
+
+
+def ordered_assets(statement, review_status):
+    if review_status in ('approved', 'rejected'):
+        latest = aliased(Annotation)
+        return statement.join(latest, and_(latest.asset_id == Asset.id, latest.is_latest)).order_by(
+            latest.review_time().desc(), Asset.id.desc())
+    return statement.order_by(*ASSET_ORDER)
+
+
 ASSET_TOTAL_TTL = 15
 ASSET_TOTAL_CACHE_SIZE = 256
 _asset_totals = OrderedDict()
@@ -263,7 +274,7 @@ async def list_assets(response:Response,project_id: UUID = Query(...), annotatio
     if review_status:response.headers['X-Annotation-Review-Filter']='1'
     if collection_id:response.headers['X-Asset-Collection-Filter']='1'
     if scene:response.headers['X-Asset-Scene-Filter']='1'
-    result = await db.execute(select(Asset).where(*conditions).order_by(*ASSET_ORDER)
+    result = await db.execute(ordered_assets(select(Asset).where(*conditions), review_status)
                               .offset(pagination.skip).limit(pagination.limit))
     assets = result.scalars().all()
     end = pagination.skip + len(assets)
@@ -348,7 +359,6 @@ async def selection_scope(request:Request,response:Response,filters:Annotated[As
 
 
 async def _selection_snapshot(db,user,filters,conditions,*,lock=False):
-    from sqlalchemy.orm import aliased
     digest=hashlib.sha256(f'{user.tenant_id}:{user.id}:'.encode())
     digest.update(filters.model_dump_json(exclude={'preview'}).encode())
     base=select(Asset.id).where(*conditions).order_by(Asset.id)
@@ -383,7 +393,7 @@ async def select_all_assets(selection=Depends(selection_scope),db:AsyncSession=D
     if filters.preview:
         preview,_=await _selection_snapshot(db,user,filters,conditions)
         return preview
-    ids=(await db.scalars(select(Asset.id).where(*conditions).order_by(*ASSET_ORDER))).all()
+    ids=(await db.scalars(ordered_assets(select(Asset.id).where(*conditions), filters.review_status))).all()
     return {'asset_ids':ids,'total':len(ids)}
 
 
@@ -446,7 +456,7 @@ async def asset_neighbors(asset_id: UUID, response:Response,quick:bool=False,
     asset,project=row
     require_annotation_asset(project,asset)
     conditions=await asset_conditions(db,project,'annotation',image_kind,q=q,platform_name=platform_name,device_name=device_name,label=label,review_status=review_status,collection_id=collection_id,
-        scene=scene,attributes=attributes,work_job_id=work_job_id,include_source_collections=True,annotation_kind=annotation_kind,annotation_source=annotation_source,ai_pending=ai_pending,crop_label=crop_label,annotation_filter=annotation_filter,keypoint_status=keypoint_status,seek=quick)
+        scene=scene,attributes=attributes,work_job_id=work_job_id,include_source_collections=True,annotation_kind=annotation_kind,annotation_source=annotation_source,ai_pending=ai_pending,crop_label=crop_label,annotation_filter=annotation_filter,keypoint_status=keypoint_status,seek=quick and review_status not in ('approved','rejected'))
     if crop_label:response.headers['X-Asset-Crop-Label-Filter']='1'
     if work_job_id:response.headers['X-Asset-Work-Filter']='1'
     if attributes.attribute_key:response.headers['X-Asset-Attribute-Filter']='1'
@@ -460,7 +470,16 @@ async def asset_neighbors(asset_id: UUID, response:Response,quick:bool=False,
     # Compare against the stored timestamp, including SQLite's legacy timestamp representation.
     anchor_created = select(Asset.created_at).where(Asset.id == asset.id).correlate(None).scalar_subquery()
     # Evaluate expensive workflow and keypoint filters once for counts and both neighbors.
-    if not quick and (work_job_id or keypoint_status != 'all'):
+    if review_status in ('approved', 'rejected'):
+        latest = aliased(Annotation)
+        anchor_created = select(Annotation.review_time()).where(
+            Annotation.asset_id == asset.id, Annotation.is_latest).correlate(None).scalar_subquery()
+        queue = (select(Asset.id, latest.review_time().label('review_time'))
+                 .join(latest, and_(latest.asset_id == Asset.id, latest.is_latest))
+                 .where(*conditions).cte('reviewed_queue'))
+        key, created = queue.c.id, queue.c.review_time
+        conditions = []
+    elif not quick and (work_job_id or keypoint_status != 'all'):
         queue = select(Asset.id, Asset.created_at).where(*conditions).cte('workflow_queue').prefix_with('MATERIALIZED')
         key, created = queue.c.id, queue.c.created_at
         conditions = []

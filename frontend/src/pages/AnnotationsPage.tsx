@@ -1,3 +1,4 @@
+import UndoReview from '../components/UndoReview';
 import { lazy, Suspense, useEffect, useImperativeHandle, useRef, useState, type Ref } from 'react';
 import { workflowTime } from '../utils/workflowTime';
 import { Link, useLocation, useSearchParams } from 'react-router-dom';
@@ -116,6 +117,7 @@ function ProjectAnnotations() {
   annotationSearch.set('stage','annotate');
   annotationSearch.set('image_kind',kindFilter);
   const status = statuses.some(item => item.value === params.get('review_status')) ? params.get('review_status')! : undefined;
+  const reviewed = status==='approved'||status==='rejected';
   const q = params.get('q')?.trim() || undefined;
   const label = params.get('label') || undefined;
   const annotationSource = sourceOptions.some(item => item.value === params.get('annotation_source')) ? params.get('annotation_source')! : undefined;
@@ -237,7 +239,10 @@ function ProjectAnnotations() {
         :tag(annotationReviewStatus(row,kind));
     }},
     { title: '标注来源', width: 100, render: (_, row) => row.annotation_source === 'manual' ? '手动' : row.annotation_source === 'auto' ? '自动' : sourceOptions.find(item=>item.value===row.annotation_source)?.label || row.annotation_source || '—' },
-    { title: '更新时间', width: 180, render: (_, row) => new Date(row.updated_at).toLocaleString('zh-CN') },
+    { title: reviewed?'审核时间 ↓':'更新时间', width: 180, render: (_, row) => {
+      const time=reviewed?row.reviewed_at:row.updated_at;
+      return time ? new Date(time).toLocaleString('zh-CN') : '—';
+    }},
     { title: '操作', width: narrow ? 64 : 150, fixed: 'right', render: (_, row) => {
       if (kind==='detection' && row.annotation_source==='import_json' && row.annotation_data.box_count==null && !Array.isArray(row.annotation_data.boxes))
         return <Typography.Text type="secondary">仅整图标注</Typography.Text>;
@@ -353,6 +358,7 @@ function ProjectAnnotations() {
       {reviewing&&<>
       <div className="page-toolbar">
         <div className="page-toolbar-fields project-review-filters">
+          {projectId&&<UndoReview key={projectId} projectId={projectId} onDone={()=>setReload(n=>n+1)}/>}
           <Select id="project-review-status" aria-label="项目审核状态" prefix="审核：" showSearch optionFilterProp="label" allowClear disabled={aiPending}
             placeholder="全部状态" value={status} options={statuses} style={{ width: 165, maxWidth: '100%' }}
             onChange={review_status => update({ review_status, page: 1 })} />

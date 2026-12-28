@@ -1,3 +1,4 @@
+import UndoReview from '../components/UndoReview';
 import {preloadWorkspaceAsset,queueSearch} from '../api/assets';
 import { useCallback,useEffect,useMemo,useRef,useState } from 'react';
 import AnnotationHistory from '../components/AnnotationHistory';
@@ -290,6 +291,7 @@ export default function ImageAnnotationWorkspace({asset,project,initialHistory,r
       <AnnotationLabelFilter schema={project.label_schema} value={annotationLabel}
         disabled={filtersDisabled} onChange={value=>void filterQueue({label:value})}/>
       <Select<Annotation['review_status']|''> aria-label="筛选审核状态" prefix="审核：" value={reviewStatus||''} style={{minWidth:170}} disabled={filtersDisabled} options={[{value:'',label:'全部状态'},{value:'pending',label:'待审核'},{value:'approved',label:'已通过'},{value:'rejected',label:'已驳回'}]} onChange={value=>void filterQueue({review_status:value||undefined})}/>
+      {(reviewStatus==='approved'||reviewStatus==='rejected')&&<Tag>最近审核优先</Tag>}
       </>}/>,
     [annotationLabel,collectionId,cropLabel,reviewStatus,imageKind,project.label_schema,filtersDisabled,filterQueue,collectionReload,collections,cropLabels]);
   const imageFields=<Space orientation="vertical" size="middle" style={{width:'100%'}}>
@@ -359,7 +361,10 @@ export default function ImageAnnotationWorkspace({asset,project,initialHistory,r
         title="保存后进入下一张，留待人工审核" onClick={()=>void save(true)}>保存并下一张（Ctrl / ⌘ + Enter）</Button>}
       <Space wrap><Button type={classification||attributeMode?'default':'primary'} onClick={()=>void save()} loading={busy} disabled={!canSave}>保存标注</Button>
         <Button disabled={reviewBlocked||dirty||!current||!hasImageAnnotation||annotationReviewStatus(current,'image')==='approved'} onClick={()=>review(true)}>审核通过</Button>
-        <Button danger disabled={reviewBlocked||dirty||!current||!hasImageAnnotation||annotationReviewStatus(current,'image')==='rejected'} onClick={()=>review(false)}>驳回</Button></Space>
+        <Button danger disabled={reviewBlocked||dirty||!current||!hasImageAnnotation||annotationReviewStatus(current,'image')==='rejected'} onClick={()=>review(false)}>驳回</Button>
+        <UndoReview key={project.id} projectId={project.id} disabled={busy||dirty||jumping||loading}
+          onDone={id=>{if(id===asset.id)setReadAttempt(n=>n+1);setNavigationReload(n=>n+1);}} />
+      </Space>
       <div className="image-annotation-review-meta"><Tag>{current&&hasImageAnnotation?`v${current.version} · ${{pending:'待审核',approved:'已通过',rejected:'已驳回'}[annotationReviewStatus(current,'image')]}`:'尚未保存'}</Tag>{dirty&&<Typography.Text type="warning">有未保存修改</Typography.Text>}<details><summary>审核意见（可选）</summary><Input aria-label="审核意见" value={comment} maxLength={2000} placeholder="审核意见（可选）" onChange={e=>setComment(e.target.value)}/></details></div>
     </div></div></div>
     <div className="image-annotation-source" title={asset.original_name}>{asset.original_name} · {asset.width} × {asset.height}{asset.source_type==='model_crop'?' · 模型裁剪图':''}{!!asset.device_info?.crop&&<> · 裁剪框：<code>{(asset.device_info.crop as {region:number[]}).region.join(', ')}</code></>}</div>

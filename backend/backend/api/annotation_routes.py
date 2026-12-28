@@ -14,7 +14,7 @@ from schemas.common import PaginatedResponse, PaginationParams
 from api.review_claim_routes import router as claims_router, reserve
 from schemas.annotation import ReviewResult
 from services.project_work import prioritize_review
-from services.annotations import check_claim, locked_annotation, save_annotation, review, remove
+from services.annotations import last_review, check_decision, undo_review, check_claim, locked_annotation, save_annotation, review, remove
 from services.annotation_scope import in_manual_queue, eligible_assets
 from services.project_read_counts import project_counts
 from services.project_access import project_condition
@@ -198,7 +198,20 @@ async def list_annotations(asset_id: UUID | None = None, project_id: UUID | None
     if project and latest_only and not asset_id and not after_id and pagination.skip > project.total_assets // 2:
         total = await db.scalar(count_query)
     # Apply access filters, sorting and pagination before fetching names or large JSON payloads.
-    page = (await _annotation_page(db, matches, pagination, after_id, total)).subquery()
+    if latest_only and review_status in ('approved','rejected'):
+        matches = matches.add_columns(Annotation.review_time().label('review_time'), Annotation.asset_id)
+        skip = pagination.skip
+        if after_id and skip:
+            anchor = (await db.execute(matches.where(Annotation.id == after_id))).first()
+            if anchor:
+                matches = matches.where(tuple_(Annotation.review_time(), Annotation.asset_id) <
+                                        tuple_(anchor.review_time, anchor.asset_id))
+                skip = 0
+        page = matches.order_by(Annotation.review_time().desc(), Annotation.asset_id.desc()).offset(skip).limit(pagination.limit).subquery()
+        order = (page.c.review_time.desc(), page.c.asset_id.desc())
+    else:
+        page = (await _annotation_page(db, matches, pagination, after_id, total)).subquery()
+        order = (page.c.created_at.desc(), page.c.version.desc(), page.c.id)
     history = summary_only and asset_id is not None and not latest_only
     compact = summary_only and not history and project is not None and project.task_type == 'detection'
     columns = list(Annotation.__table__.columns)
@@ -209,7 +222,7 @@ async def list_annotations(asset_id: UUID | None = None, project_id: UUID | None
     query = (select(*columns, Asset.original_name.label('asset_original_name'), Asset.source_type.label('asset_source_type'))
         .select_from(page).join(Annotation, Annotation.id == page.c.id)
         .outerjoin(Asset, Asset.id == Annotation.asset_id)
-        .order_by(page.c.created_at.desc(), page.c.version.desc(), page.c.id))
+        .order_by(*order))
     items = []
     for row in (await db.execute(query)).mappings():
         if history:
@@ -233,6 +246,32 @@ async def list_annotations(asset_id: UUID | None = None, project_id: UUID | None
             total = await db.scalar(count_query) or 0
     return PaginatedResponse(items=items, total=total, page=pagination.page, page_size=pagination.page_size)
 
+@router.get('/review/last')
+async def recent_decision(project_id: UUID, db: AsyncSession = Depends(get_db), user: User = Depends(get_current_user)):
+    from api.asset_routes import scoped_project
+    await scoped_project(db, project_id, user.tenant_id)
+    event = await last_review(db, project_id, user.id)
+    if not event or event.action == 'undo_review' or not event.detail.get('undo_state'):
+        return None
+    asset = await scoped_asset(db, event.asset_id, user.tenant_id)
+    annotation = await db.scalar(select(Annotation).where(Annotation.asset_id == asset.id, Annotation.is_latest))
+    check_decision(event, annotation, user.id)
+    before = event.detail['undo_state']
+    return dict(event_id=event.id, annotation_id=annotation.id, asset_id=asset.id, name=asset.original_name,
+                action=event.action, reviewed_at=annotation.reviewed_at.replace(tzinfo=timezone.utc),
+                restore=(before['by_kind'] or {}).get(event.detail.get('kind'), before['status']) or 'pending')
+
+
+@router.post('/{annotation_id}/undo-review', response_model=AnnotationResponse)
+async def undo_last_review(annotation_id: UUID, event_id: UUID, db: AsyncSession = Depends(get_db),
+                           user: User = Depends(get_current_user)):
+    annotation, asset = await locked_annotation(db, annotation_id, user.tenant_id)
+    await undo_review(db, annotation, asset, user.id, event_id)
+    result = AnnotationResponse.model_validate(annotation)
+    await db.commit()
+    return result
+
+
 @router.get('/assets/{asset_id}/events')
 async def annotation_events(asset_id: UUID, db: AsyncSession = Depends(get_db), user: User = Depends(get_current_user)):
     await scoped_asset(db, asset_id, user.tenant_id)
@@ -243,7 +282,7 @@ async def annotation_events(asset_id: UUID, db: AsyncSession = Depends(get_db), 
         .order_by(AnnotationEvent.created_at.desc(), AnnotationEvent.id)
     )
     return [dict(id=str(e.id), user_id=e.user_id, username=username, action=e.action,
-                 detail=e.detail, created_at=e.created_at.replace(tzinfo=timezone.utc))
+                 detail={k:v for k,v in e.detail.items() if k != "undo_state"}, created_at=e.created_at.replace(tzinfo=timezone.utc))
             for e, username in events]
 
 @router.post('', response_model=AnnotationResponse, status_code=201)
@@ -297,7 +336,7 @@ async def review_annotation(annotation_id: UUID, review_data: AnnotationReview,
         raise HTTPException(409, '此标注已审核，请刷新待审核列表')
     await review(db, annotation, asset, review_data.approved, review_data.review_comment, current_user.id,kind=review_data.kind,
                  claim_token=review_data.claim_token,expected_status=review_data.expected_status,
-                 work_session=review_data.work_session)
+                 work_session=review_data.work_session, undoable=True)
     result = ReviewResult.model_validate(annotation)
     await db.commit()
     if queue:

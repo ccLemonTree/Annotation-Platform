@@ -1,3 +1,4 @@
+import UndoReview from '../components/UndoReview';
 import {canSupplement, annotationFilters, readAnnotationFilter, noBoxes, type AnnotationFilter} from '../api/assets';
 import {preloadWorkspaceAsset,queueSearch} from '../api/assets';
 import { useEffect, useMemo, useRef, useState } from 'react';
@@ -33,7 +34,7 @@ function eventTitle(event: Event) {
   const { action, detail } = event;
   if (detail.source === 'bulk_label_delete') return '批量删除类别框';
   if (action === 'ai_review') return 'AI 审核';
-  const operation = {create:'创建标注',update:'修改标注',approve:'审核通过',reject:'驳回',delete:'删除标注'}[action] || action;
+  const operation = {create:'创建标注',update:'修改标注',approve:'审核通过',reject:'驳回',undo_review:'撤销审核',delete:'删除标注'}[action] || action;
   const prefix = detail.source === 'ai' ? 'AI ' : detail.source === 'auto' ? '自动' : '';
   return prefix + operation;
 }
@@ -603,6 +604,7 @@ export default function DetectionWorkspace({initial,cropLabels,imageView,setImag
           const review=value==='pending'||value==='approved'||value==='rejected'?value:undefined;
           void filterQueue(annotationLabel,review,collectionId,imageKind,cropLabel,keypointStatus,review?'all':value);
         }} disabled={!asset||loading||dirty||busy||drawing||jumping}/>
+      {(reviewStatus==='approved'||reviewStatus==='rejected')&&<Tag>最近审核优先</Tag>}
       {isAdmin && project && canSupplement(annotationFilter) && !workJobId && !collectionId && !cropLabel.length &&
         <Button disabled={dirty||drawing||busy||jumping||loading} onClick={()=>navigate('/annotations?'+new URLSearchParams({
           project_id:project.id,prepare:'1',supplement:annotationFilter,
@@ -638,6 +640,8 @@ export default function DetectionWorkspace({initial,cropLabels,imageView,setImag
         <Button danger aria-keyshortcuts="X" disabled={!canReject} onClick={() => void review(false)}>
           {dirty ? '保存并驳回（X）' : '驳回（X）'}
         </Button>
+        <UndoReview key={initial.project.id} projectId={initial.project.id} disabled={busy||drawing||jumping||loading||dirty}
+          onDone={id=>{if(id===assetId)setReadAttempt(n=>n+1);setNavigationReload(n=>n+1);}} />
       </Space>
       <Button aria-label="撤销标注操作" disabled={!draft.past.length || readonly || busy || drawing} onClick={undo}>撤销</Button>
       <Button aria-label="重做标注操作" disabled={!draft.future.length || readonly || busy || drawing} onClick={redo}>重做</Button>

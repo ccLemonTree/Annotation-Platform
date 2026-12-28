@@ -91,6 +91,11 @@ class Annotation(Base):
     def __repr__(self):
         return f"<Annotation(id={self.id}, asset_id={self.asset_id}, version={self.version})>"
 
+    @classmethod
+    def review_time(cls):
+        # Older imported decisions can lack a timestamp. Keep them at the end.
+        return func.coalesce(cls.reviewed_at, datetime(1970, 1, 1))
+
     def status_for(self, kind):
         return (self.review_by_kind or {}).get(kind, self.review_status)
 

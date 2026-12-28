@@ -121,7 +121,7 @@ async def locked_annotation(db, annotation_id, tenant_id):
 
 def record_event(db, asset, user_id, action, detail):
     db.add(AnnotationEvent(id=uuid4(), project_id=asset.project_id, asset_id=asset.id,
-                           user_id=user_id, action=action, detail=detail))
+                           user_id=user_id, action=action, detail=detail, created_at=datetime.utcnow()))
 
 async def sync_state(db, asset):
     await db.flush()
@@ -287,7 +287,7 @@ async def save_new_json_annotations(db, project, rows, user_id):
 
 
 async def review(db, annotation, asset, approved, comment, user_id, source='manual', kind=None,
-                 claim_token=None, expected_status=None, work_session=None):
+                 claim_token=None, expected_status=None, work_session=None, undoable=False):
     if source == 'manual':
         claim = await check_claim(db, asset.id, user_id, claim_token)
         status = annotation.status_for(kind)
@@ -319,6 +319,9 @@ async def review(db, annotation, asset, approved, comment, user_id, source='manu
         actor=await db.get(User,user_id)
         if source=='ai' or actor is None or actor.role!='admin':
             raise HTTPException(403,'AI转管理员的非负样本必须由管理员最终审核')
+    before = dict(status=annotation.review_status, by_kind=annotation.review_by_kind,
+                  reviewer=annotation.reviewer_id, comment=annotation.review_comment,
+                  at=annotation.reviewed_at.isoformat() if annotation.reviewed_at else None)
     status = 'approved' if approved else 'rejected'
     if len(kinds)>1 or annotation.review_by_kind:
         statuses={item:(status if item==kind else annotation.status_for(item) or 'pending') for item in kinds}
@@ -335,8 +338,46 @@ async def review(db, annotation, asset, approved, comment, user_id, source='manu
     annotation.updated_at = annotation.reviewed_at = datetime.utcnow()
     record_event(db, asset, user_id, 'approve' if approved else 'reject', {
         'annotation_id': str(annotation.id), 'version': annotation.version, 'comment': comment,'source':source,'kind':kind,
+        **({'undo_state': before, 'decision_at': annotation.reviewed_at.isoformat()} if undoable and source == 'manual' else {}),
         **({'work_session': work_session.model_dump(mode='json')} if work_session else {})})
     await sync_state(db, asset)
+
+async def last_review(db, project_id, user_id):
+    return await db.scalar(select(AnnotationEvent).where(
+        AnnotationEvent.project_id == project_id, AnnotationEvent.user_id == user_id,
+        AnnotationEvent.action.in_(('approve','reject','undo_review')),
+        AnnotationEvent.detail['source'].as_string() == 'manual'
+    ).order_by(AnnotationEvent.created_at.desc(), AnnotationEvent.id.desc()).limit(1))
+
+
+def check_decision(event, annotation, user_id):
+    if not event or event.action == 'undo_review' or not annotation or not annotation.is_latest:
+        raise HTTPException(409, '没有可撤销的最近审核')
+    detail = event.detail
+    if (not detail.get('undo_state') or annotation.reviewer_id != user_id
+            or detail.get('annotation_id') != str(annotation.id) or detail.get('version') != annotation.version
+            or not annotation.reviewed_at or detail.get('decision_at') != annotation.reviewed_at.isoformat()
+            or annotation.status_for(detail.get('kind')) != ('approved' if event.action == 'approve' else 'rejected')):
+        raise HTTPException(409, '审核已变化或缺少原状态，不能撤销')
+
+
+async def undo_review(db, annotation, asset, user_id, event_id):
+    await check_claim(db, asset.id, user_id)
+    event = await last_review(db, asset.project_id, user_id)
+    if not event or event.id != event_id or event.asset_id != asset.id:
+        raise HTTPException(409, '最近审核已变化，请重新确认')
+    check_decision(event, annotation, user_id)
+    before = event.detail['undo_state']
+    annotation.review_status = before['status']
+    annotation.review_by_kind = before['by_kind']
+    annotation.reviewer_id = before['reviewer']
+    annotation.review_comment = before['comment']
+    annotation.reviewed_at = datetime.fromisoformat(before['at']) if before['at'] else None
+    annotation.updated_at = datetime.utcnow()
+    record_event(db, asset, user_id, 'undo_review', dict(source='manual', event_id=str(event.id),
+        annotation_id=str(annotation.id), version=annotation.version, kind=event.detail.get('kind')))
+    await sync_state(db, asset)
+
 
 async def remove(db, annotation, asset, user_id):
     record_event(db, asset, user_id, 'delete', {'annotation_id': str(annotation.id),

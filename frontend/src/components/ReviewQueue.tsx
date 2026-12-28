@@ -1,3 +1,4 @@
+import UndoReview from './UndoReview';
 import { createContext, useContext, useEffect, useRef, useState, type ReactNode } from 'react';
 import { Alert, Button, Space, Spin, Tag, Typography } from 'antd';
 import { Link, useNavigate, useSearchParams } from 'react-router-dom';
@@ -61,6 +62,7 @@ function filters(search: string) {
   }
   return scope;
 }
+
 
 export default function ReviewQueue({assetId,projectId,ready,children}: {assetId:string;projectId:string;ready:boolean;children:ReactNode}) {
   const [params]=useSearchParams();
@@ -190,6 +192,7 @@ export default function ReviewQueue({assetId,projectId,ready,children}: {assetId
       <Tag color="blue">协同审核</Tag>
       <ReviewProgress projectId={projectId} key={paused ? 'paused' : message ? 'stopped' : 'active'}/>
       <Typography.Text type="secondary">空闲 5 分钟自动释放</Typography.Text>
+      {message&&!claim&&<UndoReview key={projectId} projectId={projectId} onDone={()=>setReload(n=>n+1)} />}
       <Link to={'/annotations?'+back}>返回待审核列表</Link>
     </Space>
     {(paused || message) && <Alert type={message?.type||'warning'} showIcon title={message?.title || '审核占用已失效，重新领取后可继续。'}
