@@ -199,6 +199,16 @@ def register_routes(app):
                     if row.get('stage') == 'platform-check' and row.get('check_task_id') in states:
                         check = states[row['check_task_id']]
                         row.update(progress=check.get('progress'), message=check.get('message'))
+        if request.args.get('compact') == '1':
+            for row in rows:
+                row.pop('collection_policies', None)
+                if row['kind'] == 'device-capture':
+                    results = row.pop('device_results', None)
+                    if results:
+                        row['capture_summary'] = dict(
+                            completed=sum(item.get('status') == 'completed' for item in results),
+                            failed=sum(item.get('status') == 'failed' for item in results),
+                            downloaded=sum(item.get('downloaded') or item.get('downloaded_count') or 0 for item in results))
         return jsonify(code=0, data=dict(items=runtime.with_project_names(rows, tenant), total=total))
 
     @app.route('/device-capture/schedules', methods=['GET', 'POST'])
@@ -210,6 +220,11 @@ def register_routes(app):
             project_id = request.args.get('project_id')
             rows = [_public(item) for item in _items(owner['tenant_id'])
                     if bool(item.get('vector_test')) == vector_test and (not vector_test or item['project_id'] == project_id)]
+            if request.args.get('compact') == '1':
+                for row in rows:
+                    row['device_count'] = len(row.pop('devices', []))
+                    row.pop('device_results', None)
+                    row.pop('collection_policies', None)
             return jsonify(code=0, data=get_runtime().with_project_names(rows, owner['tenant_id']))
         body = request.get_json(silent=True)
         if not isinstance(body, dict):

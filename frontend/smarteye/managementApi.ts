@@ -11,11 +11,13 @@ export interface Device {
   representative_url?: string; representative_checked_at?:string; representative_status?:string;representative_error?:string;updated_at?: string;
 }
 export interface CaptureSchedule {
+  device_count?: number;
   sched_id: string; name: string; devices: {plat_id:string;device_id:string}[];
   interval_minutes: number; interval_seconds?: number; project_id?: string; project_name?: string | null; collection_id?: string; enabled: boolean;
   running: boolean; last_task_id?: string; last_run?: number; next_run?: number; last_error?: string;
 }
 export interface ManagementTask {
+  capture_summary?: {completed:number;failed:number;downloaded:number};
   request?:{capture?:'only'|'classify';device_count?:number};
   task_id:string;kind:string;status:string;progress?:number;message?:string;project_id?:string;project_name?:string|null;
   platform_results?:TaskResult[];device_results?:TaskResult[];

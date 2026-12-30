@@ -13,6 +13,22 @@ import {openProjectAutomation} from '../projectActions';
 import ProjectSearchSelect from '../../src/components/ProjectSearchSelect';
 import {deviceKey,managementApi,sceneStatuses,taskKinds,taskStatuses,type CaptureSchedule,type Device,type ManagedPlatform,type ManagementTask} from '../managementApi';
 
+function CaptureDetails({task,children}:{task:ManagementTask;children:(row:ManagementTask)=>React.ReactNode}) {
+  const [detail,setDetail]=useState<ManagementTask>();
+  const hasSummary=!!task.capture_summary;
+  const [error,setError]=useState('');
+  useEffect(()=>{
+    if(!hasSummary)return;
+    let active=true;
+    void managementApi<ManagementTask>('/tasks/'+encodeURIComponent(task.task_id))
+      .then(data=>{if(active)setDetail(data);})
+      .catch(()=>{if(active)setError('设备明细加载失败，请收起后重试');});
+    return ()=>{active=false;};
+  },[task.task_id,task.updated_at,hasSummary]);
+  if(!task.capture_summary)return children(task);
+  return detail?children(detail):error||'正在加载设备明细…';
+}
+
 const isRefresh=(task:ManagementTask)=>task.kind==='device-scenes'&&!!task.request?.capture;
 const running=(task:ManagementTask)=>['pending','running','processing'].includes(task.status);
 function refreshCount(task:ManagementTask){
@@ -73,8 +89,8 @@ export default function DeviceCapturePage(){
   const taskScope=vectorTest?'vector_test=1&project_id='+encodeURIComponent(initialProject):'';
   const loadTasks=async(last=lastCapture)=>{
     const [nextSchedules,active]=await Promise.all([
-      managementApi<CaptureSchedule[]>('/device-capture/schedules?'+taskScope),
-      managementApi<{items:ManagementTask[]}>('/device-capture/tasks?'+taskScope+'&last='+encodeURIComponent(last)),
+      managementApi<CaptureSchedule[]>('/device-capture/schedules?compact=1&'+taskScope),
+      managementApi<{items:ManagementTask[]}>('/device-capture/tasks?compact=1&'+taskScope+'&last='+encodeURIComponent(last)),
     ]);
     setSchedules(nextSchedules);setTasks(active.items);
     return {items:active.items,schedules:nextSchedules};
@@ -82,6 +98,7 @@ export default function DeviceCapturePage(){
   useEffect(()=>{
     let active=true;
     const query=new URLSearchParams(taskScope);
+    query.set("compact","1");
     query.set('page',String(recordPage));
     if(!vectorTest&&projectFilter)query.set('project_id',projectFilter);
     setRecordsLoading(true);
@@ -216,6 +233,10 @@ export default function DeviceCapturePage(){
     if(isRefresh(task))return refreshCount(task).text;
     if(task.check_task_id&&task.message)return task.message;
     if(task.kind==='device-scenes')return task.processed_count===undefined?'等待分类结果':`已处理 ${task.processed_count} 台：${task.unmatched_count===undefined?'旧记录未区分是否匹配场景':`成功 ${task.processed_count-(task.failed_count||0)-task.unmatched_count} 台，未匹配 ${task.unmatched_count} 台`}，失败 ${task.failed_count||0} 台；跳过 ${task.skipped_count||0} 台`;
+    if(task.capture_summary){
+      const {completed,failed,downloaded}=task.capture_summary;
+      return `完成 ${completed} 台设备，失败 ${failed} 台；入库 / 复用 ${downloaded} 张图片`;
+    }
     const results=task.kind==='device-sync'?task.platform_results:task.device_results;
     if(!results?.length)return ['pending','running','processing'].includes(task.status)?'等待处理结果':'未记录处理数量';
     const success=results.filter(item=>item.status==='completed').length,failed=results.filter(item=>item.status==='failed').length;
@@ -309,7 +330,7 @@ export default function DeviceCapturePage(){
     </Space>
     {creatingProject&&<CreateProjectDialog onClose={()=>setCreatingProject(false)} onCreated={project=>{setFilteredProject(project);setProjectFilter(project.id);setCreatingProject(false);}}/>}
     <Table<CaptureSchedule> rowKey="sched_id" dataSource={schedules.filter(schedule=>!projectFilter||schedule.project_id===projectFilter)} scroll={{x:1200}} columns={[
-      {title:'名称',dataIndex:'name'}, {title:'设备数',render:(_,row)=>row.devices.length},
+      {title:'名称',dataIndex:'name'}, {title:'设备数',render:(_,row)=>row.device_count??row.devices.length},
       {title:'关联项目',render:(_,row)=>projectName(row)},
       {title:'入库位置',render:(_,row)=>vectorTest?'向量检索测试':collections.find(group=>group.id===row.collection_id)?.name||row.collection_id||'按平台归类'},
       {title:'间隔',render:(_,row)=>`${row.interval_seconds??row.interval_minutes*60} 秒`},
@@ -333,7 +354,7 @@ export default function DeviceCapturePage(){
     {!vectorTest && projectFilter && <p className="smarteye-destination-note">项目筛选仅适用于抓图记录。设备同步与分类记录跨项目共享。</p>}
     <Table<ManagementTask> rowKey="task_id" dataSource={records.items} loading={recordsLoading} scroll={{x:1100}}
       pagination={{current:recordPage,pageSize:10,total:records.total,showSizeChanger:false,onChange:setRecordPage}}
-      expandable={{expandRowByClick:true,expandIcon:({expanded,onExpand,record})=><Button type="link" size="small" onClick={event=>{event.stopPropagation();onExpand(record,event);}}>{expanded?'收起明细':'查看明细'}</Button>,columnWidth:100,expandedRowRender:row=><div>
+      expandable={{expandRowByClick:true,expandIcon:({expanded,onExpand,record})=><Button type="link" size="small" onClick={event=>{event.stopPropagation();onExpand(record,event);}}>{expanded?'收起明细':'查看明细'}</Button>,columnWidth:100,expandedRowRender:task=><CaptureDetails key={task.task_id} task={task}>{row=><div>
         <p>任务编号：{row.task_id}；最近更新：{row.updated_at?new Date(row.updated_at).toLocaleString('zh-CN'):'旧记录未记录时间'}</p>
         <p>执行说明：{row.kind==='device-capture'&&row.device_results?.length?taskSummary(row):row.message||'暂无补充说明'}</p>
         {row.platform_results?.length||row.device_results?.length?<Table size="small" pagination={{pageSize:10,showSizeChanger:false}} rowKey={(item,index)=>`${item.plat_id}:${item.device_id||''}:${index}`} dataSource={[...(row.platform_results||[]),...(row.device_results||[])].sort((a,b)=>Number(b.status==='failed')-Number(a.status==='failed'))}
@@ -344,7 +365,7 @@ export default function DeviceCapturePage(){
           {title:'处理数量',render:(_,item)=>row.kind==='device-sync'?`${item.count??0}${item.device_total!==undefined?` / ${item.device_total}`:''} 台设备${item.image_count!==undefined?`；代表图 ${item.image_count}（复用 ${item.image_reused_count||0}）、无图 ${item.image_missing_count||0}、取图失败 ${item.image_failed_count||0}`:''}`:row.kind==='device-scenes'?`已处理 ${item.processed_count??0} 台；${item.unmatched_count===undefined?'旧记录未区分是否匹配场景':`成功 ${item.success_count??0} 台；未匹配 ${item.unmatched_count} 台`}；失败 ${item.failed_count??0} 台；跳过 ${item.skipped_count??0} 台`:<div>入库 / 复用 {item.downloaded??item.downloaded_count??0} 张；规则过滤 {item.filtered??0} 张；无效记录 {item.skipped??0} 条</div>},
           {title:'失败原因',render:(_,item)=><span style={{whiteSpace:'normal'}}>{item.error==='平台登录失败'?'平台登录失败（旧记录未保存具体原因）':item.error||'—'}</span>},
         ]}/>:<p>此记录没有逐平台或设备明细，处理数量见摘要。</p>}
-      </div>}} columns={[
+      </div>}</CaptureDetails>}} columns={[
       {title:'开始时间',width:180,render:(_,row)=>row.created_at?new Date(row.created_at).toLocaleString('zh-CN'):'旧记录未记录时间'},
       {title:'执行内容',render:(_,row)=>isRefresh(row)?row.name:<div>{taskKinds[row.kind]}{row.name&&<small style={{display:'block'}}>{row.name}</small>}</div>},
       {title:'状态',render:(_,row)=><Tag color={row.status==='failed'?'error':row.status==='completed'?'success':['running','processing'].includes(row.status)?'processing':'default'}>{taskStatuses[row.status]||row.status}</Tag>},

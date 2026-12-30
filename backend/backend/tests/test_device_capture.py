@@ -389,5 +389,15 @@ def test_capture_task_pages_and_active_scope(capture_client):
     assert first['total'] == 13 and len(first['items']) == 10 and len(second['items']) == 3
     assert [r['task_id'] for r in first['items']+second['items']] == ['14']+[str(i) for i in range(12,0,-1)]
     assert read(page=1, project_id='other')['total'] == 1
+    with runtime.get_runtime().engine.begin() as conn:
+        conn.execute(update(runtime.jobs).where(runtime.jobs.c.task_id == '2').values(
+            payload={'device_results': [{'status':'completed', 'downloaded':3}, {'status':'failed'}]}))
+    compact = next(i for i in read(last='2', compact=1)['items'] if i['task_id']=='2')
+    assert compact['capture_summary'] == {'completed':1, 'failed':1, 'downloaded':3}
+    assert 'device_results' not in compact and len(runtime.get_runtime().get('2')['device_results']) == 2
+    assert schedule(capture_client).status_code == 201
+    plan = capture_client.get('/device-capture/schedules?compact=1').json['data'][0]
+    assert plan['device_count'] == 1 and 'devices' not in plan
+    assert len(capture_client.get('/device-capture/schedules').json['data'][0]['devices']) == 1
     for query in ('page=-1', 'page=bad', 'vector_test=1'):
         assert capture_client.get('/device-capture/tasks?'+query).status_code == 400
