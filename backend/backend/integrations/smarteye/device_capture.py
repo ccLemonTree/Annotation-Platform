@@ -13,11 +13,11 @@ from urllib.parse import urljoin
 
 import requests
 from flask import jsonify, request
-from sqlalchemy import delete, insert, select, tuple_, update
+from sqlalchemy import func, or_, delete, insert, select, tuple_, update
 
 from integrations.smarteye.management import get_device, get_platform, list_platforms_internal, ERRORS
 from integrations.smarteye.management_schema import capture_schedules, devices as device_registry
-from integrations.smarteye.runtime import ContextExecutor, actor, execution, get_runtime, response_bytes, tracked_run, device_source
+from integrations.smarteye.runtime import ContextExecutor, jobs, actor, execution, get_runtime, response_bytes, tracked_run, device_source
 
 _lock = threading.RLock()
 _active = set()
@@ -151,6 +151,56 @@ def _destination(body, owner):
 
 
 def register_routes(app):
+    @app.get('/device-capture/tasks')
+    @_admin
+    def capture_tasks():
+        tenant = actor.get()['tenant_id']
+        runtime = get_runtime()
+        project = request.args.get('project_id')
+        page = int(request.args.get('page', 0))
+        if page < 0 or page > 214748364:
+            raise ValueError('分页参数无效')
+        payload = jobs.c.payload
+        filters = [jobs.c.tenant_id == tenant, jobs.c.kind.in_(['device-capture', 'device-sync', 'device-scenes'])]
+        if not page:
+            active = jobs.c.status.in_(['pending', 'processing', 'running'])
+            if request.args.get('last'):
+                active = or_(active, jobs.c.task_id == request.args['last'])
+            filters.append(active)
+        if request.args.get('vector_test') == '1':
+            if not project:
+                raise ValueError('请选择项目')
+            filters.extend([jobs.c.kind == 'device-capture', jobs.c.project_id == project,
+                            payload['vector_test'].as_boolean().is_(True)])
+        else:
+            filters.append(payload['vector_test'].as_boolean().is_not(True))
+            if page and project:
+                filters.append(or_(jobs.c.kind != 'device-capture', jobs.c.project_id == project,
+                                   payload['check_task_id'].as_string().is_not(None)))
+        query = select(jobs).where(*filters)
+        total = None
+        with runtime.engine.connect() as conn:
+            if page:
+                query = query.add_columns(func.count().over().label("total"))
+                batch = jobs.c.status.in_(['pending', 'running', 'processing']) & payload['check_task_id'].as_string().is_not(None)
+                query = query.order_by(batch.desc(), payload['created_at'].as_string().desc().nulls_last(),
+                                       jobs.c.task_id).offset((page-1)*10).limit(10)
+            selected = conn.execute(query).mappings().all()
+            if page:
+                total = selected[0]['total'] if selected else (
+                    conn.scalar(select(func.count()).select_from(jobs).where(*filters)) if page > 1 else 0)
+            rows = [runtime._task(row) for row in selected]
+            checks = {r['check_task_id'] for r in rows if r.get('stage') == 'platform-check' and r.get('check_task_id')}
+            if checks:
+                check_query = select(jobs.c.task_id, jobs.c.payload).where(
+                    jobs.c.tenant_id == tenant, jobs.c.kind == 'platform-check', jobs.c.task_id.in_(checks))
+                states = dict(conn.execute(check_query).all())
+                for row in rows:
+                    if row.get('stage') == 'platform-check' and row.get('check_task_id') in states:
+                        check = states[row['check_task_id']]
+                        row.update(progress=check.get('progress'), message=check.get('message'))
+        return jsonify(code=0, data=dict(items=runtime.with_project_names(rows, tenant), total=total))
+
     @app.route('/device-capture/schedules', methods=['GET', 'POST'])
     @_admin
     def device_capture_schedules():

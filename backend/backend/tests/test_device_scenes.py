@@ -558,3 +558,20 @@ def test_large_selected_capture_and_classify(scenes, monkeypatch):
     for body in ({'capture':'classify'},{'devices':refs,'capture':'bad'},{'capture':'only','devices':[]}):
         assert client.post('/devices/classify',json=body).status_code==400
     assert len(submitted)==3
+
+
+def test_scaled_device_previews_keep_original(scenes):
+    from io import BytesIO
+    _, client, _, _ = scenes
+    path = runtime.get_runtime().root / 'wide.png'
+    Image.new('RGB', (1600, 800), 'blue').save(path)
+    original = path.read_bytes()
+    update_device(1, 'a', 'one', {'representative_blob': 'wide.png'})
+    url = '/devices/a/one/preview'
+    for size, edge in [('thumb', 256), ('screen', 1280)]:
+        result = client.get(url+'?size='+size+'&v=1')
+        assert result.status_code == 200 and result.mimetype == 'image/jpeg'
+        assert Image.open(BytesIO(result.data)).size == (edge, edge//2)
+        assert 'Authorization' in result.vary and result.cache_control.private
+    assert client.get(url+'?size=bad').status_code == 400
+    assert client.get(url).data == original == path.read_bytes()

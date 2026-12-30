@@ -50,12 +50,13 @@ export function AuthImage(props: React.ImgHTMLAttributes<HTMLImageElement>) {
       setSource(src); return;
     }
     setSource(undefined);
-    apiFetch(src).then(async response => {
+    const controller = new AbortController();
+    apiFetch(src, {signal:controller.signal}).then(async response => {
       if (!response.ok) throw new Error('图片读取失败');
       objectUrl = URL.createObjectURL(await response.blob());
       if (alive) setSource(objectUrl); else URL.revokeObjectURL(objectUrl);
     }).catch(() => { if (alive) setSource(undefined); });
-    return () => { alive = false; if (objectUrl) URL.revokeObjectURL(objectUrl); };
+    return () => { alive = false; controller.abort(); if (objectUrl) URL.revokeObjectURL(objectUrl); };
   }, [props.src]);
   return React.createElement('img', { ...props, src: source });
 }

@@ -362,7 +362,21 @@ def register_routes(app):
         path = (root / (device or {}).get('representative_blob', '')).resolve()
         if not device or not path.is_relative_to(root) or not path.is_file():
             return jsonify(code=404, message='设备代表图不存在'), 404
-        return send_file(path)
+        size = request.args.get('size')
+        if not size:
+            return send_file(path)
+        if size not in ('thumb', 'screen'):
+            return jsonify(code=400, message='预览尺寸无效'), 400
+        from api.asset_routes import image_preview
+        from flask import Response
+        try:
+            data = image_preview(path, 256 if size == 'thumb' else 1280)
+        except (OSError, ValueError):
+            return jsonify(code=422, message='代表图无法解码'), 422
+        response = Response(data, mimetype='image/jpeg')
+        response.headers['Cache-Control'] = 'private, max-age=300' if request.args.get('v') else 'private, no-cache'
+        response.vary.add('Authorization')
+        return response
 
     @app.post('/devices/classify')
     def classify_devices():

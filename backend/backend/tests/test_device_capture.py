@@ -368,3 +368,26 @@ def test_latest_capture_never_scans_older_failed_records(capture_client, monkeyp
     result = capture._get(item['sched_id'])
     assert calls == [1]
     assert result['device_results'][0]['skipped'] == 1 and result['cursors']
+
+
+def test_capture_task_pages_and_active_scope(capture_client):
+    def job(i, **changes):
+        values = dict(task_id=str(i), kind='device-capture', tenant_id=1, user_id=1, status='completed',
+                      project_id=None, payload={'created_at': f'2026-12-{i:02d}'})
+        return {**values, **changes}
+    with runtime.get_runtime().engine.begin() as conn:
+        conn.execute(runtime.jobs.insert(), [job(i) for i in range(1, 13)] + [
+            job(13, tenant_id=2, status='running'), job(14, kind='device-scenes', status='running'),
+            job(15, kind='tool', status='running'), job(16, payload={'vector_test': True})])
+    def read(**params):
+        result = capture_client.get('/device-capture/tasks', query_string=params)
+        assert result.status_code == 200, result.data
+        return result.json['data']
+    assert [item['task_id'] for item in read()['items']] == ['14']
+    assert len(read(last='2')['items']) == 2
+    first, second = read(page=1), read(page=2)
+    assert first['total'] == 13 and len(first['items']) == 10 and len(second['items']) == 3
+    assert [r['task_id'] for r in first['items']+second['items']] == ['14']+[str(i) for i in range(12,0,-1)]
+    assert read(page=1, project_id='other')['total'] == 1
+    for query in ('page=-1', 'page=bad', 'vector_test=1'):
+        assert capture_client.get('/device-capture/tasks?'+query).status_code == 400

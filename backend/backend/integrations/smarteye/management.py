@@ -75,19 +75,34 @@ def update_device(tenant_id,plat_id,device_id,changes,defer_classification=False
     return {**payload,'plat_id':plat_id,'device_id':device_id,'tenant_id':tenant_id}
 
 
-def _public_platform(platform):
-    status=_status(actor.get()['tenant_id'],platform['plat_id'])
+def _public_platforms(platforms):
+    tenant = actor.get()['tenant_id']
+    ids = [p['plat_id'] for p in platforms]
     with get_runtime().engine.connect() as conn:
-        state=devices.c.payload['scene_status'].as_string()
-        matched=has_scene_labels(devices.c.payload['scene_labels'],conn.dialect.name)
-        counts=conn.execute(select(func.count(),func.sum(case(((state=='completed')&matched,1),else_=0)),
-            func.sum(case((state=='failed',1),else_=0)),func.sum(case((state.in_(['pending','processing']),1),else_=0)),
-            func.sum(case(((state=='completed')&~matched,1),else_=0))).select_from(devices).where(
-            devices.c.tenant_id==actor.get()['tenant_id'],devices.c.plat_id==platform['plat_id'])).one()
-    return {**{key:platform.get(key,'') for key in PLATFORM_FIELDS},'has_password':bool(platform.get('password')),
-        'connection_status':status.get('connection_status','unchecked'),
-        'connection_error':status.get('connection_error'),'checked_at':status.get('checked_at'),'device_count':counts[0],
-        'classified_count':counts[1] or 0,'scene_failed_count':counts[2] or 0,'scene_pending_count':counts[3] or 0,'scene_unmatched_count':counts[4] or 0}
+        statuses = dict(conn.execute(select(platform_status.c.plat_id, platform_status.c.payload).where(
+            platform_status.c.tenant_id == tenant, platform_status.c.plat_id.in_(ids))).all())
+        state = devices.c.payload['scene_status'].as_string()
+        matched = has_scene_labels(devices.c.payload['scene_labels'], conn.dialect.name)
+        counts = {row[0]: row[1:] for row in conn.execute(select(devices.c.plat_id, func.count(),
+            func.sum(case(((state == 'completed') & matched, 1), else_=0)),
+            func.sum(case((state == 'failed', 1), else_=0)),
+            func.sum(case((state.in_(['pending','processing']), 1), else_=0)),
+            func.sum(case(((state == 'completed') & ~matched, 1), else_=0))).where(
+                devices.c.tenant_id == tenant, devices.c.plat_id.in_(ids)).group_by(devices.c.plat_id))}
+    result = []
+    for platform in platforms:
+        status = statuses.get(platform['plat_id'], {})
+        total, classified, failed, pending, unmatched = counts.get(platform['plat_id'], (0,)*5)
+        result.append({**{key: platform.get(key, '') for key in PLATFORM_FIELDS},
+            'has_password': bool(platform.get('password')), 'connection_status': status.get('connection_status','unchecked'),
+            'connection_error': status.get('connection_error'), 'checked_at': status.get('checked_at'),
+            'device_count': total, 'classified_count': classified, 'scene_failed_count': failed,
+            'scene_pending_count': pending, 'scene_unmatched_count': unmatched})
+    return result
+
+
+def _public_platform(platform):
+    return _public_platforms([platform])[0]
 
 
 def _validate_platform(data,old=None):
@@ -338,7 +353,7 @@ def register_routes(app):
 
     @app.get('/managed-platforms')
     @guarded()
-    def managed_platform_list():return jsonify(code=0,data=[_public_platform(p) for p in list_platforms_internal()])
+    def managed_platform_list():return jsonify(code=0,data=_public_platforms(list_platforms_internal()))
 
     @app.route('/managed-platforms/check-all',methods=['GET','POST'])
     @guarded(True)
